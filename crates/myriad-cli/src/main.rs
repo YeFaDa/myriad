@@ -2,11 +2,13 @@
 
 use std::io::Write;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use myriad_core::agent::{Agent, AgentEvent, AgentOptions};
 use myriad_core::config::Config;
 use myriad_core::prompt;
+use myriad_core::session::SessionTree;
 use myriad_tools::{ToolContext, ToolRegistry};
 use myriad_wire::Provider;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -81,13 +83,22 @@ async fn repl() -> anyhow::Result<()> {
         options.max_tool_rounds = rounds;
     }
 
-    let mut agent = Agent::new(provider, tools, ctx, options);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    let session_path = cwd
+        .join(".myriad/sessions")
+        .join(format!("session-{stamp}.jsonl"));
+    let session = SessionTree::open(&session_path)?;
+    let mut agent = Agent::new(provider, tools, ctx, options).with_session(session);
 
     println!(
         "myriad {} \u{2014} provider: {provider_name}, model: {model}, workspace: {}",
         env!("CARGO_PKG_VERSION"),
         cwd.display()
     );
+    println!("session: {}", session_path.display());
     println!("Type /help for commands, /exit to quit.");
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -104,8 +115,8 @@ async fn repl() -> anyhow::Result<()> {
         match input {
             "/exit" | "/quit" => break,
             "/clear" => {
-                agent.clear_history();
-                println!("history cleared");
+                agent.clear_history()?;
+                println!("history cleared (new root, old branches kept on disk)");
                 continue;
             }
             "/help" => {

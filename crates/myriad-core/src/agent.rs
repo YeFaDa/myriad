@@ -11,6 +11,9 @@ use myriad_wire::{
     ToolResult as WireToolResult, ToolSpec, Usage,
 };
 
+use crate::artifacts::ArtifactStore;
+use crate::session::SessionTree;
+
 /// Static options for an [`Agent`].
 #[derive(Debug, Clone)]
 pub struct AgentOptions {
@@ -63,7 +66,8 @@ pub struct Agent {
     tools: ToolRegistry,
     ctx: ToolContext,
     options: AgentOptions,
-    history: Vec<Message>,
+    session: SessionTree,
+    artifacts: ArtifactStore,
 }
 
 impl Agent {
@@ -73,21 +77,34 @@ impl Agent {
         ctx: ToolContext,
         options: AgentOptions,
     ) -> Self {
+        let artifacts = ArtifactStore::new(ctx.root().join(".myriad/artifacts"));
         Self {
             provider,
             tools,
             ctx,
             options,
-            history: Vec::new(),
+            session: SessionTree::in_memory(),
+            artifacts,
         }
     }
 
-    pub fn history(&self) -> &[Message] {
-        &self.history
+    /// Use a persistent (or pre-populated) session tree.
+    pub fn with_session(mut self, session: SessionTree) -> Self {
+        self.session = session;
+        self
     }
 
-    pub fn clear_history(&mut self) {
-        self.history.clear();
+    pub fn session(&self) -> &SessionTree {
+        &self.session
+    }
+
+    /// Active branch messages, oldest first.
+    pub fn history(&self) -> Vec<Message> {
+        self.session.active_history()
+    }
+
+    pub fn clear_history(&mut self) -> anyhow::Result<()> {
+        self.session.clear()
     }
 
     /// Run one user turn, following tool calls until the model stops.
@@ -96,7 +113,7 @@ impl Agent {
         input: impl Into<String>,
         mut on_event: impl FnMut(AgentEvent),
     ) -> anyhow::Result<TurnOutcome> {
-        self.history.push(Message::user(input.into()));
+        self.session.append(Message::user(input.into()))?;
 
         let mut rounds = 0;
         loop {
@@ -108,7 +125,7 @@ impl Agent {
             let request = ChatRequest {
                 model: self.options.model.clone(),
                 system: Some(self.options.system.clone()),
-                messages: self.history.clone(),
+                messages: self.session.active_history(),
                 tools: self
                     .tools
                     .specs()
@@ -200,7 +217,7 @@ impl Agent {
                     parse_error,
                 });
             }
-            self.history.push(Message::assistant(blocks));
+            self.session.append(Message::assistant(blocks))?;
 
             if calls.is_empty() {
                 return Ok(TurnOutcome {
@@ -232,13 +249,18 @@ impl Agent {
                     name: call.name.clone(),
                     result: result.clone(),
                 });
+                let stored = self
+                    .artifacts
+                    .externalize(&result.content)
+                    .unwrap_or_else(|_| result.content.clone());
                 result_blocks.push(ContentBlock::ToolResult(WireToolResult {
                     tool_call_id: call.id,
-                    content: result.content,
+                    content: stored,
                     is_error: result.is_error,
                 }));
             }
-            self.history.push(Message::new(Role::Tool, result_blocks));
+            self.session
+                .append(Message::new(Role::Tool, result_blocks))?;
         }
     }
 }
@@ -377,8 +399,8 @@ mod tests {
         );
         let outcome = agent.run_turn("go", |_| {}).await.unwrap();
         assert_eq!(outcome.stop_reason, StopReason::EndTurn);
-        let tool_message = agent
-            .history()
+        let history = agent.history();
+        let tool_message = history
             .iter()
             .find(|message| message.role == Role::Tool)
             .expect("tool result");

@@ -4,10 +4,14 @@
 //! and role/profile loading.
 
 pub mod agent;
+pub mod artifacts;
 pub mod config;
 pub mod prompt;
+pub mod session;
 
 pub use agent::{Agent, AgentEvent, AgentOptions, TurnOutcome};
+pub use artifacts::ArtifactStore;
 pub use config::{AgentConfig, Config, ProviderConfig, ProviderKind};
+pub use session::SessionTree;
 
 pub const CRATE_NAME: &str = "myriad-core";

@@ -1,6 +1,6 @@
 //! Provider-neutral conversation primitives shared by every backend.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Who produced a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +101,7 @@ pub enum StreamEvent {
 }
 
 /// One entry of the conversation sent to a provider.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: Vec<ContentBlock>,
@@ -118,5 +118,111 @@ impl Message {
 
     pub fn assistant(content: Vec<ContentBlock>) -> Self {
         Self::new(Role::Assistant, content)
+    }
+}
+
+/// Wire representation of [`ContentBlock`] (internally tagged by `type`).
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ContentBlockRepr {
+    Text {
+        text: String,
+    },
+    Thinking {
+        text: String,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    ToolResult {
+        tool_call_id: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+impl From<&ContentBlock> for ContentBlockRepr {
+    fn from(block: &ContentBlock) -> Self {
+        match block {
+            ContentBlock::Text(text) => Self::Text { text: text.clone() },
+            ContentBlock::Thinking(text) => Self::Thinking { text: text.clone() },
+            ContentBlock::ToolCall(call) => Self::ToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            },
+            ContentBlock::ToolResult(result) => Self::ToolResult {
+                tool_call_id: result.tool_call_id.clone(),
+                content: result.content.clone(),
+                is_error: result.is_error,
+            },
+        }
+    }
+}
+
+impl From<ContentBlockRepr> for ContentBlock {
+    fn from(repr: ContentBlockRepr) -> Self {
+        match repr {
+            ContentBlockRepr::Text { text } => Self::Text(text),
+            ContentBlockRepr::Thinking { text } => Self::Thinking(text),
+            ContentBlockRepr::ToolCall {
+                id,
+                name,
+                arguments,
+            } => Self::ToolCall(ToolCall {
+                id,
+                name,
+                arguments,
+            }),
+            ContentBlockRepr::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+            } => Self::ToolResult(ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+            }),
+        }
+    }
+}
+
+impl Serialize for ContentBlock {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ContentBlockRepr::from(self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(ContentBlockRepr::deserialize(deserializer)?.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_roundtrips_through_json() {
+        let message = Message::assistant(vec![
+            ContentBlock::Thinking("plan".into()),
+            ContentBlock::Text("hi".into()),
+            ContentBlock::ToolCall(ToolCall {
+                id: "call_1".into(),
+                name: "Read".into(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+            }),
+            ContentBlock::ToolResult(ToolResult {
+                tool_call_id: "call_1".into(),
+                content: "ok".into(),
+                is_error: false,
+            }),
+        ]);
+        let json = serde_json::to_string(&message).unwrap();
+        let back: Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(message, back);
     }
 }
