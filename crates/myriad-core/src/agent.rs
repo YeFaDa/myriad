@@ -68,6 +68,7 @@ pub struct Agent {
     options: AgentOptions,
     session: SessionTree,
     artifacts: ArtifactStore,
+    allowlist: Option<Vec<String>>,
 }
 
 impl Agent {
@@ -85,7 +86,13 @@ impl Agent {
             options,
             session: SessionTree::in_memory(),
             artifacts,
+            allowlist: None,
         }
+    }
+
+    /// Restrict which tools may run (used by Plan mode).
+    pub fn set_allowlist(&mut self, tools: Option<Vec<String>>) {
+        self.allowlist = tools;
     }
 
     /// Use a persistent (or pre-populated) session tree.
@@ -239,9 +246,19 @@ impl Agent {
                             id: call.id.clone(),
                             name: call.name.clone(),
                         });
-                        self.tools
-                            .execute(&self.ctx, &call.name, call.arguments)
-                            .await
+                        match &self.allowlist {
+                            Some(allowed) if !allowed.iter().any(|name| name == &call.name) => {
+                                LocalToolResult::error(format!(
+                                    "tool `{}` is disabled in the current mode",
+                                    call.name
+                                ))
+                            }
+                            _ => {
+                                self.tools
+                                    .execute(&self.ctx, &call.name, call.arguments)
+                                    .await
+                            }
+                        }
                     }
                 };
                 on_event(AgentEvent::ToolCallFinished {

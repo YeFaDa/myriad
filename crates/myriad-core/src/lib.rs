@@ -6,12 +6,14 @@
 pub mod agent;
 pub mod artifacts;
 pub mod config;
+pub mod orchestrator;
 pub mod prompt;
 pub mod session;
 
 pub use agent::{Agent, AgentEvent, AgentOptions, TurnOutcome};
 pub use artifacts::ArtifactStore;
 pub use config::{AgentConfig, Config, LimitsConfig, ProviderConfig, ProviderKind};
+pub use orchestrator::{Guardrails, Mode, Orchestrator, OrchestratorError};
 pub use session::SessionTree;
 
 pub const CRATE_NAME: &str = "myriad-core";

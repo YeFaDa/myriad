@@ -69,6 +69,8 @@ pub struct AgentConfig {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub max_tool_rounds: Option<usize>,
+    /// Role profile name loaded from `profiles/<name>.md`.
+    pub profile: Option<String>,
 }
 
 /// Global resource limits.

@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use myriad_core::agent::{Agent, AgentEvent, AgentOptions};
+use myriad_core::agent::{Agent, AgentEvent};
 use myriad_core::config::Config;
-use myriad_core::prompt;
+use myriad_core::orchestrator::{Guardrails, Orchestrator};
+use myriad_core::prompt::SystemPrompt;
 use myriad_core::session::SessionTree;
 use myriad_tools::{ToolContext, ToolRegistry};
 use myriad_wire::Provider;
@@ -21,7 +22,10 @@ Usage:
   myriad                 Start the interactive REPL.
 
 Commands inside the REPL:
-  /clear                 Reset the conversation history.
+  /plan <goal>           Enter Plan mode (read-only) and investigate the goal.
+  /execute               Approve the plan and switch to Execute mode.
+  /mode                  Show the current mode and guardrail counters.
+  /clear                 Reset the conversation (old branches stay on disk).
   /help                  Show this help.
   /exit, /quit           Leave the REPL.
 
@@ -51,6 +55,30 @@ async fn main() -> anyhow::Result<()> {
     repl().await
 }
 
+fn render_event(event: AgentEvent) {
+    match event {
+        AgentEvent::TextDelta(text) => {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        }
+        AgentEvent::ThinkingDelta(text) => {
+            eprint!("\x1b[2m{text}\x1b[0m");
+            let _ = std::io::stderr().flush();
+        }
+        AgentEvent::ToolCallStarted { name, .. } => {
+            eprintln!("\n[tool] {name} \u{2026}");
+        }
+        AgentEvent::ToolCallFinished { name, result, .. } => {
+            eprintln!(
+                "[tool] {name} -> {} ({} bytes{})",
+                if result.is_error { "error" } else { "ok" },
+                result.content.len(),
+                if result.is_error { ", see content" } else { "" }
+            );
+        }
+    }
+}
+
 async fn repl() -> anyhow::Result<()> {
     let config = Config::load_default()?;
     let config_path = Config::default_path();
@@ -76,8 +104,21 @@ async fn repl() -> anyhow::Result<()> {
     let ctx = ToolContext::new(&cwd);
     let tools = ToolRegistry::core();
 
-    let mut options = AgentOptions::new(&model);
-    options.system = prompt::CODING_AGENT.to_string();
+    // Three-layer system prompt: base, profile, project rules, dynamic context.
+    let mut system_prompt = SystemPrompt::new();
+    if let Some(profile) = &config.agent.profile {
+        match myriad_core::prompt::load_profile(cwd.join("profiles"), profile) {
+            Ok(instructions) => system_prompt = system_prompt.role(profile.clone(), instructions),
+            Err(error) => eprintln!("warning: {error}"),
+        }
+    }
+    if let Ok(rules) = std::fs::read_to_string(cwd.join("AGENTS.md")) {
+        system_prompt = system_prompt.project_rules(rules);
+    }
+    system_prompt = system_prompt.dynamic(format!("Workspace: {}", cwd.display()));
+
+    let mut options = myriad_core::agent::AgentOptions::new(&model);
+    options.system = system_prompt.render();
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
     if let Some(rounds) = config.agent.max_tool_rounds {
@@ -92,7 +133,8 @@ async fn repl() -> anyhow::Result<()> {
         .join(".myriad/sessions")
         .join(format!("session-{stamp}.jsonl"));
     let session = SessionTree::open(&session_path)?;
-    let mut agent = Agent::new(provider, tools, ctx, options).with_session(session);
+    let agent = Agent::new(provider, tools, ctx, options).with_session(session);
+    let mut orchestrator = Orchestrator::new(agent, Guardrails::default());
 
     println!(
         "myriad {} \u{2014} provider: {provider_name}, model: {model}, workspace: {}",
@@ -104,7 +146,7 @@ async fn repl() -> anyhow::Result<()> {
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
-        print!("\n\u{276f} ");
+        print!("\n[{}] \u{276f} ", orchestrator.mode());
         std::io::stdout().flush()?;
         let Some(line) = lines.next_line().await? else {
             break;
@@ -113,10 +155,37 @@ async fn repl() -> anyhow::Result<()> {
         if input.is_empty() {
             continue;
         }
+        if let Some(goal) = input.strip_prefix("/plan ") {
+            match orchestrator.plan(goal.trim(), render_event).await {
+                Ok(outcome) => {
+                    println!();
+                    eprintln!("[plan] stop: {:?}", outcome.stop_reason);
+                }
+                Err(error) => eprintln!("\nerror: {error}"),
+            }
+            continue;
+        }
         match input {
             "/exit" | "/quit" => break,
+            "/execute" => {
+                orchestrator.approve_plan();
+                println!("execute mode approved (step budget reset)");
+                continue;
+            }
+            "/mode" => {
+                println!(
+                    "mode: {}, execute steps: {}/{}, consecutive failures: {}/{}, session nodes: {}",
+                    orchestrator.mode(),
+                    orchestrator.steps(),
+                    orchestrator.guardrails().max_steps,
+                    orchestrator.consecutive_failures(),
+                    orchestrator.guardrails().max_consecutive_failures,
+                    orchestrator.agent().session().len(),
+                );
+                continue;
+            }
             "/clear" => {
-                agent.clear_history()?;
+                orchestrator.agent_mut().clear_history()?;
                 println!("history cleared (new root, old branches kept on disk)");
                 continue;
             }
@@ -127,39 +196,18 @@ async fn repl() -> anyhow::Result<()> {
             _ => {}
         }
 
-        let result = agent
-            .run_turn(input, |event| match event {
-                AgentEvent::TextDelta(text) => {
-                    print!("{text}");
-                    let _ = std::io::stdout().flush();
-                }
-                AgentEvent::ThinkingDelta(text) => {
-                    eprint!("\x1b[2m{text}\x1b[0m");
-                    let _ = std::io::stderr().flush();
-                }
-                AgentEvent::ToolCallStarted { name, .. } => {
-                    eprintln!("\n[tool] {name} \u{2026}");
-                }
-                AgentEvent::ToolCallFinished { name, result, .. } => {
-                    eprintln!(
-                        "[tool] {name} -> {} ({} bytes{})",
-                        if result.is_error { "error" } else { "ok" },
-                        result.content.len(),
-                        if result.is_error { ", see content" } else { "" }
-                    );
-                }
-            })
-            .await;
-
-        match result {
+        match orchestrator.turn(input, render_event).await {
             Ok(outcome) => {
                 println!();
                 eprintln!(
-                    "[turn] stop: {:?}, tokens: {} in / {} out",
-                    outcome.stop_reason, outcome.usage.input_tokens, outcome.usage.output_tokens
+                    "[turn] mode: {}, stop: {:?}, tokens: {} in / {} out",
+                    orchestrator.mode(),
+                    outcome.stop_reason,
+                    outcome.usage.input_tokens,
+                    outcome.usage.output_tokens
                 );
             }
-            Err(error) => eprintln!("\nerror: {error:#}"),
+            Err(error) => eprintln!("\nerror: {error}"),
         }
     }
     Ok(())
