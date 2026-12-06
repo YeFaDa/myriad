@@ -1,0 +1,17 @@
+[package]
+name = "myriad-daemon"
+description = "myriadd: the Myriad daemon providing a JSON-RPC 2.0 server over Unix sockets, SQLite persistence, and recovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "myriadd"
+path = "src/main.rs"
+
+[dependencies]
+myriad-wire.workspace = true
+myriad-tools.workspace = true
+myriad-core.workspace = true
+myriad-swarm.workspace = true

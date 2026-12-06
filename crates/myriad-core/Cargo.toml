@@ -1,0 +1,11 @@
+[package]
+name = "myriad-core"
+description = "Single-agent core for Myriad: turn loop, branching JSONL session tree, compaction, and profiles."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+myriad-wire.workspace = true
+myriad-tools.workspace = true

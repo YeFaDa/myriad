@@ -1,0 +1,172 @@
+# Myriad Handbook — 原生高性能 Coding & Cyber Swarm Agent 工程手册
+
+> **名称由来**：*Myriad*（万千协同之力）。CLI 二进制 `myriad`，后台守护进程 `myriadd`。  
+> **定位**：个人极客向、性能优先、开源（推荐 **Apache-2.0 / MIT**）的 **Rust 原生多 Agent 编排与蜂群（Orchestrator & Swarm）开发平台**，专注软件工程（Coding）与网络安全研究（Cybersecurity）。
+
+---
+
+## 1. 核心设计原则（Design Pillars）
+
+1. **Swarm 是一等公民，而非插件外挂**  
+   异步 Mailbox、可分支会话树、Git Worktree 池、单点打断（Steer）、模型热切换与并发熔断全部内建于内核，不寄生于任何单会话 CLI 宿主。
+2. **性能与极低内存占用优先**  
+   采用 **Rust**（`tokio` + `ratatui` + SQLite）构建单二进制与轻量常驻守护进程，支持同时并发 5–10 个 Worker Session 而无明显内存与启动开销。
+3. **内核与 UI 彻底解耦**  
+   `myriadd` 守护进程通过 Unix Domain Socket / `stdio` 暴露 JSON-RPC 2.0 事件流；TUI、Web 看板、自动化脚本均为无状态客户端。
+4. **多模型平等适配与异构混编**  
+   原生一等支持 DeepSeek（完整处理 Thinking-while-tool-calling）、Claude、GPT 及本地模型；支持“强模型规划/审查 + 高性价比模型并行执行”的混合编排。
+5. **单兵极简，复杂度留在编排层**  
+   单兵工具克制精简（6 个核心工具 + MCP + 按需 LSP），避免在单兵雕花上消耗过多精力，把工程重心放在可靠性、隔离与多 Agent 协同体验上。
+
+---
+
+## 2. 三层总体架构
+
+```text
++-------------------------------------------------------------------+
+| L3: 无状态前端层 (Clients via JSON-RPC 2.0 / WebSocket)            |
+|  - myriad-tui (ratatui 单兵视图 + Swarm 看板 + 单 Worker 实时流)    |
+|  - myriad-cli (无头批处理 / 脚本触发 / 监控命令)                    |
+|  - myriad-web (可选：轻量多 Agent 看板与 Diff 审查界面)             |
++-------------------------------------------------------------------+
+                                 │ Unix Socket / stdio (JSON-RPC 2.0)
+                                 ▼
++-------------------------------------------------------------------+
+| L2: 原生 Swarm Runtime & Daemon (myriadd)                         |
+|  - Task DAG & 状态机 (pending/running/waiting/verifying/merged)   |
+|  - Reactive Mailbox (异步事件总线、@mention 唤醒、单点 Steer)      |
+|  - Branching Session Tree (JSONL 会话树、Context Fork、热切模型)   |
+|  - Workspace Pool (Git Worktree 自动创建、冲突检测、合并与回收)     |
+|  - Verifier 门禁 (基于真实 diff/test/lint/异构审查，拒绝口头完工)   |
+|  - Sandbox & Hooks (Linux Landlock / macOS sandbox-exec + Hooks)  |
+|  - SQLite 状态持久化与崩溃断点恢复                                 |
++-------------------------------------------------------------------+
+                                 │
+                                 ▼
++-------------------------------------------------------------------+
+| L1: 薄 Wire Provider & 资源治理层 (myriad-wire)                    |
+|  - 统一核心线协议 (OpenAI Completions/Responses, Anthropic, Gemini)|
+|  - DeepSeek reasoning_content & Tool Call 多轮状态衔接             |
+|  - 全局 Token Bucket 限流 / 429 指数退避 / 成本预算熔断器          |
+|  - Prompt Caching 前缀保护                                         |
++-------------------------------------------------------------------+
+```
+
+---
+
+## 3. 核心原语设计
+
+### 3.1 单兵最小工具集（对齐高胜率训练分布）
+单兵默认只暴露 6 个清晰、低认知负担的核心工具，其余能力通过 **MCP** 与 **按需 LSP** 扩展：
+- `Read`：按范围读取文件（附行号与截断保护）
+- `Edit`：基于上下文片段的精确局部替换（避免整文件重写与行号错位）
+- `Write`：新建或完整写入文件
+- `Bash`：受沙箱与审批策略约束的终端命令执行（支持超时与流式输出）
+- `Grep` / `Glob`：基于 `ripgrep` / `ignore` crate 的原生高速代码检索
+- **大输出外置句柄（RLM 思路）**：超过阈值的命令输出、日志或大文件不直接灌入上下文，自动落盘为外部文件并仅返回摘要 + 句柄路径，由模型按需用 `Read` / `Grep` 或脚本切片读取，防止上下文污染与爆窗
+
+### 3.2 原生 Swarm 编排原语（5 个核心动作）
+- **`swarm_spawn`**：派生单个 Worker 或分片 Worker 组，显式指定：
+  - `model`（支持异构模型）
+  - `workspace`：`inherit`（只读/调研/验证）或 `worktree`（并行写代码强制隔离）
+  - `fork_from`（可选：从 Coordinator 或其他 Worker 的会话节点分叉上下文）
+- **`swarm_message`**：异步写入共享 Mailbox，支持定向 `@worker` 唤醒，不阻塞发送方主循环；默认采用 **Nuclear Family 拓扑权限约束**（仅允许父节点、同父兄弟节点与直接子节点通信/观测，拒绝跨枝远亲互发，避免 `O(N^2)` 通信风暴与上下文串台）。
+- **`swarm_steer`**：对运行中的单个 Worker 实施**单点打断 / 注入纠偏指令 / 保留历史热切模型**。
+- **`swarm_verify`**：对指定 Worker 的 Worktree 执行结果门禁（真实 `git diff` 检查、编译/单测命令、可选异构 Reviewer 复核），通过后才合并回主分支。
+- **`swarm_status` / `swarm_kill`**：查看全局状态与 Token 消耗，或终止 Worker 并自动清理其临时 Worktree。
+
+### 3.3 通信协议（Daemon ↔ Client）
+借鉴 Codex `app-server`，使用 newline-delimited **JSON-RPC 2.0** over Unix Domain Socket（本地）或 `stdio`（嵌入式）：
+- 核心对象：`swarm` → `worker` → `thread` → `turn` → `item`（text / thinking / tool_call / tool_result / diff / mailbox_event）。
+- 支持客户端随时 `attach` / `detach` 到任意正在后台运行的 Swarm，断开终端不影响任务执行。
+
+---
+
+## 4. 推荐 Rust Workspace 目录结构
+
+```text
+myriad/
+├── Cargo.toml                  # Rust workspace 根配置
+├── README.md                   # 项目简介与快速入口
+├── HANDBOOK.md                 # 本文档（架构设计与工程实施手册）
+├── crates/
+│   ├── myriad-wire/            # L1: 多协议 LLM 流式客户端、Thinking/Tool 适配、限流与熔断
+│   ├── myriad-tools/           # 6 核心工具、精确 Edit/Diff、文件 Checkpoint、OS 沙箱、MCP、LSP
+│   ├── myriad-core/            # 单兵 Turn Loop、JSONL Branching Session Tree、Compaction、Profile
+│   ├── myriad-swarm/           # L2: Task DAG、Reactive Mailbox、Worktree 池、Verifier、Steer/Hot-Swap
+│   ├── myriad-daemon/          # myriadd: Unix Socket JSON-RPC Server、SQLite 持久化、恢复引擎
+│   ├── myriad-tui/             # L3: ratatui TUI（单兵 + Swarm 看板 + 单点切入打断）
+│   └── myriad-cli/             # 统一命令行入口 `myriad`
+├── profiles/                   # 内置角色与提示词模板（architect / coder / cyber / verifier）
+└── docs/                       # 协议规范、ADR（架构决策记录）与基准测试记录
+```
+
+> **依赖纪律**：所有 crate 严格保持单向依赖（`myriad-wire` → `myriad-tools` → `myriad-core` → `myriad-swarm` → `myriad-daemon` → `myriad-tui` / `myriad-cli`），杜绝循环依赖，保证增量编译速度与模块边界清晰。
+
+---
+
+## 5. 开源参考矩阵（按模块精准借鉴）
+
+| 子系统 | 标杆项目 | 借鉴重点 | 注意事项 |
+| :--- | :--- | :--- | :--- |
+| Rust Swarm 标杆 + 通信边界 + 自演进 | `PrimeIntellect-ai/prime-agent` (Rust, MIT) | 严格单向依赖的多 Crate 分层、Daemon 托管可重连 Session、**Nuclear Family** 通信权限边界、RLM 大上下文外置、Continual Harness (`/refine`) 与差分门禁 | 保留原生 6 工具轻量通道，不强制绑定 IPython REPL；预算熔断需更保守 |
+| 内核协议 + OS 沙箱 | `openai/codex` (Rust) | `app-server` JSON-RPC (`thread/turn/item`)、`Landlock`/`sandbox-exec`、SQLite 持久化 | 保持精简，不照搬其重型桌面耦合层 |
+| Coding & Cyber 单兵 TUI | `linuztx/alter-zero` (Rust, Apache-2.0) | `ratatui` 交互体验、语法高亮 Diff、文件 Checkpoint、权限审批与 Hooks | 单兵为主，Swarm 调度需自建 |
+| 后台 Daemon + 跨会话 | `miyu-agent/miyu` (Rust, AGPL) | Daemon 常驻、跨会话通信与多端解耦思路 | **AGPL 协议，仅借鉴架构思想，勿直接复制源码** |
+| 极简循环 + 会话树 | `badlogic/pi-mono` (`pi`, TS) | `<500` 行透明核心循环、`pi-ai` 线协议抽象、Branching JSONL Session Tree | 吸收极简反臃肿理念，用 Rust 重写 |
+| Subagent 原语 + DeepSeek 适配 | `deepseek-ai/deepseek-harness` (`dsh`) | `subagent / control / report` 三件套拆分、DeepSeek Thinking + Tool 衔接 | 可参考其多后端桥接思路 |
+| Swarm 调度 / LSP / 门禁 | `cosmix/loom`、`charmbracelet/crush`、`zai-org/ZCode` | 本地 Worktree 防踩踏、按需 LSP 诊断、`PreToolUse` Hook、`Plan/Build/Auto` 与 Verifier 闭环 | 按需引入，避免早期过重 |
+
+---
+
+## 6. 分阶段实施路线图（防烂尾 MVP）
+
+### Phase 0：最小高性能单兵闭环（第 1 周）
+- [ ] 初始化 Rust Workspace 与基础配置加载（`~/.config/myriad/config.toml`）。
+- [ ] 实现 `myriad-wire`：先打通 OpenAI Compatible（覆盖 DeepSeek）与 Anthropic Messages 两条流式协议，验证 DeepSeek 边思考边调工具无格式错乱。
+- [ ] 实现 `myriad-tools` 的 6 个核心工具 + 基础文件 Checkpoint。
+- [ ] 实现最简 CLI REPL，跑通端到端“读代码 → 局部改代码 → 跑测试验证”。
+
+### Phase 1：会话树、外置句柄、限流熔断与 Prompt Profile（第 2–3 周）
+- [ ] 实现 `myriad-core` 的 **Branching JSONL Session Tree**（支持会话持久化、回溯与 `fork`）与**大输出自动外置句柄（Handle）**。
+- [ ] 在 `myriad-wire` 加入**全局并发限流（Token Bucket）、429/503 退避与 Token 预算熔断**。
+- [ ] 支持按角色加载简洁的 Profile（`architect` / `coder` / `cyber` / `verifier`）与项目级规则文件。
+
+### Phase 2：原生 Swarm 内核 v1 — 核心价值里程碑（第 4–5 周）
+- [ ] 实现 `myriadd` 守护进程 + Unix Socket JSON-RPC 协议 + SQLite 任务状态持久化（支持断线后随时 `attach`）。
+- [ ] 实现带 **Nuclear Family 权限边界** 的 **Reactive Mailbox**（Worker 异步消息与事件唤醒）与 **单点 Steer / 模型热切换**。
+- [ ] 实现 **Git Worktree 池**（自动创建、隔离执行、合并与回收）+ **Outcome-based Verifier 门禁**（真实 diff/测试/协议与差分回归检查）。
+- [ ] 端到端验证目标场景：**强模型拆解规划 → 3 个 DeepSeek Worker 在独立 Worktree 并行编码 → Verifier 跑测试并交叉审查 → 自动合并主分支**。
+
+### Phase 3：极客 TUI 看板、OS 沙箱与生态扩展（第 6–7 周）
+- [ ] 用 `ratatui` 打造 `myriad-tui`：左侧 Worker 状态与预算栏、主视图实时流式输出与语法高亮 Diff、快捷键一键切入任意 Worker 插话/暂停/换模型。
+- [ ] 集成 Linux `Landlock`（及 macOS `sandbox-exec`）沙箱与 `PreToolUse` Hooks。
+- [ ] 接入 MCP Client 与按需 LSP 诊断。
+
+### Phase 4：进阶编排与异构兼容（长期演进）
+- [ ] 完整 Task DAG 自动依赖调度与失败自动重试/降级策略。
+- [ ] **Continual Harness (`/refine`)**：基于真实失败轨迹与用户纠偏证据，半自动提炼并迭代仓库规则、Skills 与模型 Profile。
+- [ ] 增强 Cyber 安全研究工作流（受控测试隔离、审计日志、专用工具模板）。
+- [ ] 可选：轻量 Web Swarm 看板；以及外部 CLI Worker Adapter（按需把 Claude Code / Codex / OpenCode 纳管为异构 Worker）。
+
+---
+
+## 7. 关键工程纪律与避坑清单
+
+1. **不要在 Phase 0 雕花 UI**：先把 `myriad-wire` + 单兵闭环 + Swarm 内核跑稳，再打磨炫酷 TUI。
+2. **禁止信任 Worker 的口头完工**：所有代码产出必须经过 Verifier（真实 `git diff` + 构建/测试命令返回码）验证，不靠解析模型自述判断成功。
+3. **强制读写工作区隔离**：只读调研/审查 Worker 共享主目录（零拷贝），任何写代码 Worker 必须分配独立 `git worktree`。
+4. **保护 Prompt Caching**：System Prompt 与工具 Schema 前缀保持静态稳定，时间、Git 状态、Mailbox 动态消息一律追加在后部，避免并发时缓存全部失效。
+5. **保持协议与许可证纯净**：项目推荐采用 **Apache-2.0** 或 **MIT**；参考 AGPL 项目时只学习架构思想，确保核心代码自主编写。
+
+---
+
+## 8. 下一步启动命令建议
+
+完成需求确认后，可直接在当前目录启动 Phase 0 骨架初始化：
+
+```bash
+cd ~/myriad
+git init
+# 随后创建 Cargo.toml workspace 与 crates/myriad-wire 最小原型
+```
