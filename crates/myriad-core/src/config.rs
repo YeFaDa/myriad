@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use myriad_wire::Provider;
 use myriad_wire::providers::{Anthropic, OpenAiCompat};
+use myriad_wire::resilience::{Budget, Resilience, TokenBucket};
 use serde::Deserialize;
 
 /// Provider protocol family.
@@ -30,10 +31,19 @@ pub struct ProviderConfig {
 impl ProviderConfig {
     /// Instantiate the streaming provider described by this entry.
     pub fn build(&self) -> anyhow::Result<Box<dyn Provider>> {
+        self.build_with(Resilience::new())
+    }
+
+    /// Build with shared rate limiting, retries and token budget.
+    pub fn build_with(&self, resilience: Resilience) -> anyhow::Result<Box<dyn Provider>> {
         let api_key = self.api_key()?;
         Ok(match self.kind {
-            ProviderKind::OpenAi => Box::new(OpenAiCompat::new(&self.base_url, api_key)),
-            ProviderKind::Anthropic => Box::new(Anthropic::new(&self.base_url, api_key)),
+            ProviderKind::OpenAi => {
+                Box::new(OpenAiCompat::new(&self.base_url, api_key).with_resilience(resilience))
+            }
+            ProviderKind::Anthropic => {
+                Box::new(Anthropic::new(&self.base_url, api_key).with_resilience(resilience))
+            }
         })
     }
 
@@ -61,11 +71,44 @@ pub struct AgentConfig {
     pub max_tool_rounds: Option<usize>,
 }
 
+/// Global resource limits.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    /// Sustained requests per second (disables limiting when absent).
+    pub requests_per_sec: Option<f64>,
+    /// Burst capacity (defaults to the rate).
+    pub burst: Option<f64>,
+    /// Hard token budget for the whole process.
+    pub token_budget: Option<u64>,
+    /// Retries for 429/503/5xx responses.
+    pub max_retries: Option<u32>,
+}
+
+impl LimitsConfig {
+    /// Build the shared resilience configuration.
+    pub fn resilience(&self) -> Resilience {
+        let mut resilience = Resilience::new();
+        if let Some(rate) = self.requests_per_sec.filter(|rate| *rate > 0.0) {
+            resilience = resilience
+                .with_limiter(TokenBucket::new(self.burst.unwrap_or(rate.max(1.0)), rate));
+        }
+        if let Some(budget) = self.token_budget {
+            resilience = resilience.with_budget(Budget::new(budget));
+        }
+        if let Some(retries) = self.max_retries {
+            resilience.retry.max_retries = retries;
+        }
+        resilience
+    }
+}
+
 /// Root configuration document.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub agent: AgentConfig,
+    pub limits: LimitsConfig,
     pub providers: BTreeMap<String, ProviderConfig>,
 }
 
@@ -141,6 +184,11 @@ kind = "anthropic"
 base_url = "https://api.anthropic.com"
 api_key_env = "ANTHROPIC_API_KEY"
 model = "claude-sonnet"
+
+[limits]
+requests_per_sec = 2.0
+burst = 4.0
+token_budget = 100000
 "#;
         let config: Config = toml::from_str(text).unwrap();
         assert_eq!(config.providers.len(), 2);
@@ -149,6 +197,9 @@ model = "claude-sonnet"
         let (name, provider) = config.selected_provider().unwrap();
         assert_eq!(name, "deepseek");
         assert_eq!(provider.model, "deepseek-chat");
+        let resilience = config.limits.resilience();
+        assert!(resilience.limiter.is_some());
+        assert!(resilience.budget.is_some());
     }
 
     #[test]

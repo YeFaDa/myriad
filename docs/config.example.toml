@@ -18,3 +18,10 @@ kind = "anthropic"      # Anthropic Messages protocol
 base_url = "https://api.anthropic.com"
 api_key_env = "ANTHROPIC_API_KEY"
 model = "claude-sonnet-4-5"
+
+[limits]
+# Global token bucket, retry and budget policy (optional).
+requests_per_sec = 2.0
+burst = 4.0
+token_budget = 1000000
+max_retries = 3

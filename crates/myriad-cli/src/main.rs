@@ -64,7 +64,8 @@ async fn repl() -> anyhow::Result<()> {
     }
 
     let (provider_name, provider_config) = config.selected_provider()?;
-    let provider: Arc<dyn Provider> = Arc::from(provider_config.build()?);
+    let provider: Arc<dyn Provider> =
+        Arc::from(provider_config.build_with(config.limits.resilience())?);
     let model = config
         .agent
         .model

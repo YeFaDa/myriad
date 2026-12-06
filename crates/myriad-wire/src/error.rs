@@ -19,6 +19,9 @@ pub enum WireError {
 
     #[error("unsupported provider: {0}")]
     UnsupportedProvider(String),
+
+    #[error("token budget exhausted: {spent}/{limit} tokens spent")]
+    BudgetExceeded { spent: u64, limit: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, WireError>;

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::error::{Result, WireError};
 use crate::protocol::{ContentBlock, Role, StopReason, StreamEvent, Usage};
 use crate::provider::{ChatRequest, EventStream, Provider};
+use crate::resilience::Resilience;
 use crate::sse::SseDecoder;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -20,6 +21,7 @@ pub struct Anthropic {
     base_url: String,
     api_key: String,
     client: reqwest::Client,
+    resilience: Resilience,
 }
 
 impl Anthropic {
@@ -28,7 +30,14 @@ impl Anthropic {
             base_url: base_url.into(),
             api_key: api_key.into(),
             client: reqwest::Client::new(),
+            resilience: Resilience::new(),
         }
+    }
+
+    /// Share rate limiting, retries and budget across providers.
+    pub fn with_resilience(mut self, resilience: Resilience) -> Self {
+        self.resilience = resilience;
+        self
     }
 
     /// Anthropic's hosted API.
@@ -50,19 +59,15 @@ impl Provider for Anthropic {
     async fn stream(&self, request: ChatRequest) -> Result<EventStream> {
         let body = build_body(&request);
         let response = self
-            .client
-            .post(self.endpoint())
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&body)
-            .send()
+            .resilience
+            .send(|| {
+                self.client
+                    .post(self.endpoint())
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .json(&body)
+            })
             .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(WireError::Provider(format!("{status}: {text}")));
-        }
 
         let mut bytes = response.bytes_stream();
         let stream = async_stream::try_stream! {
@@ -90,6 +95,13 @@ impl Provider for Anthropic {
             }
             yield state.finish();
         };
+        let resilience = self.resilience.clone();
+        let stream = stream.map(move |event| {
+            if let Ok(StreamEvent::Done { usage, .. }) = &event {
+                resilience.record_usage(usage);
+            }
+            event
+        });
         Ok(Box::pin(stream))
     }
 }

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::error::{Result, WireError};
 use crate::protocol::{ContentBlock, Role, StopReason, StreamEvent, Usage};
 use crate::provider::{ChatRequest, EventStream, Provider};
+use crate::resilience::Resilience;
 use crate::sse::SseDecoder;
 
 /// OpenAI-compatible provider (OpenAI, DeepSeek, local servers).
@@ -21,6 +22,7 @@ pub struct OpenAiCompat {
     base_url: String,
     api_key: String,
     client: reqwest::Client,
+    resilience: Resilience,
 }
 
 impl OpenAiCompat {
@@ -29,7 +31,14 @@ impl OpenAiCompat {
             base_url: base_url.into(),
             api_key: api_key.into(),
             client: reqwest::Client::new(),
+            resilience: Resilience::new(),
         }
+    }
+
+    /// Share rate limiting, retries and budget across providers.
+    pub fn with_resilience(mut self, resilience: Resilience) -> Self {
+        self.resilience = resilience;
+        self
     }
 
     /// DeepSeek's hosted API.
@@ -51,18 +60,14 @@ impl Provider for OpenAiCompat {
     async fn stream(&self, request: ChatRequest) -> Result<EventStream> {
         let body = build_body(&request);
         let response = self
-            .client
-            .post(self.endpoint())
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
+            .resilience
+            .send(|| {
+                self.client
+                    .post(self.endpoint())
+                    .bearer_auth(&self.api_key)
+                    .json(&body)
+            })
             .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(WireError::Provider(format!("{status}: {text}")));
-        }
 
         let mut bytes = response.bytes_stream();
         let stream = async_stream::try_stream! {
@@ -86,6 +91,13 @@ impl Provider for OpenAiCompat {
             }
             yield state.finish();
         };
+        let resilience = self.resilience.clone();
+        let stream = stream.map(move |event| {
+            if let Ok(StreamEvent::Done { usage, .. }) = &event {
+                resilience.record_usage(usage);
+            }
+            event
+        });
         Ok(Box::pin(stream))
     }
 }

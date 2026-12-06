@@ -11,7 +11,7 @@ pub mod session;
 
 pub use agent::{Agent, AgentEvent, AgentOptions, TurnOutcome};
 pub use artifacts::ArtifactStore;
-pub use config::{AgentConfig, Config, ProviderConfig, ProviderKind};
+pub use config::{AgentConfig, Config, LimitsConfig, ProviderConfig, ProviderKind};
 pub use session::SessionTree;
 
 pub const CRATE_NAME: &str = "myriad-core";
