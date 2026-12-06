@@ -98,7 +98,14 @@ pub fn build_body(request: &ChatRequest) -> Value {
         messages.push(json!({ "role": "system", "content": system }));
     }
 
-    for message in &request.messages {
+    // DeepSeek only needs `reasoning_content` echoed back inside the current
+    // user turn's tool-call loop; older turns are dropped to keep input small.
+    let last_user = request
+        .messages
+        .iter()
+        .rposition(|message| message.role == Role::User);
+
+    for (index, message) in request.messages.iter().enumerate() {
         match message.role {
             Role::System => {
                 let text = concat_text(&message.content);
@@ -142,7 +149,7 @@ pub fn build_body(request: &ChatRequest) -> Value {
                     "role": "assistant",
                     "content": if text.is_empty() { Value::Null } else { Value::String(text) },
                 });
-                if !reasoning.is_empty() {
+                if !reasoning.is_empty() && last_user.is_none_or(|last_user| index > last_user) {
                     entry["reasoning_content"] = Value::String(reasoning);
                 }
                 if !calls.is_empty() {
@@ -406,5 +413,23 @@ mod tests {
         assert_eq!(body["messages"][3]["role"], "tool");
         assert_eq!(body["tools"][0]["function"]["name"], "Read");
         assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn drops_reasoning_from_previous_turns() {
+        let request = ChatRequest {
+            model: "deepseek-reasoner".into(),
+            messages: vec![
+                Message::user("first"),
+                Message::assistant(vec![ContentBlock::Thinking("old plan".into())]),
+                Message::user("second"),
+                Message::assistant(vec![ContentBlock::Thinking("new plan".into())]),
+            ],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages[1].get("reasoning_content").is_none());
+        assert_eq!(messages[3]["reasoning_content"], "new plan");
     }
 }

@@ -95,15 +95,18 @@ impl Provider for Anthropic {
 }
 
 /// Build the JSON request body for the Messages API.
+///
+/// Adjacent messages with the same role are merged: the API rejects
+/// consecutive `user` turns (parallel tool results are one user turn).
 pub fn build_body(request: &ChatRequest) -> Value {
-    let mut messages: Vec<Value> = Vec::new();
+    let mut raw: Vec<(&'static str, Vec<Value>)> = Vec::new();
 
     for message in &request.messages {
         match message.role {
             Role::System => {
                 let text = concat_text(&message.content);
                 if !text.is_empty() {
-                    messages.push(json!({ "role": "user", "content": text }));
+                    raw.push(("user", vec![json!({ "type": "text", "text": text })]));
                 }
             }
             Role::User => {
@@ -121,7 +124,7 @@ pub fn build_body(request: &ChatRequest) -> Value {
                     }));
                 }
                 if !blocks.is_empty() {
-                    messages.push(json!({ "role": "user", "content": blocks }));
+                    raw.push(("user", blocks));
                 }
             }
             Role::Assistant => {
@@ -141,7 +144,7 @@ pub fn build_body(request: &ChatRequest) -> Value {
                     }
                 }
                 if !blocks.is_empty() {
-                    messages.push(json!({ "role": "assistant", "content": blocks }));
+                    raw.push(("assistant", blocks));
                 }
             }
             Role::Tool => {
@@ -157,11 +160,37 @@ pub fn build_body(request: &ChatRequest) -> Value {
                     })
                     .collect();
                 if !blocks.is_empty() {
-                    messages.push(json!({ "role": "user", "content": blocks }));
+                    raw.push(("user", blocks));
                 }
             }
         }
     }
+
+    let mut merged: Vec<(&'static str, Vec<Value>)> = Vec::new();
+    for (role, blocks) in raw {
+        if let Some((last_role, last_blocks)) = merged.last_mut()
+            && *last_role == role
+        {
+            if role == "user"
+                && blocks
+                    .first()
+                    .is_some_and(|block| block["type"] == "tool_result")
+            {
+                // `tool_result` blocks must precede other content.
+                let mut combined = blocks;
+                combined.append(last_blocks);
+                *last_blocks = combined;
+            } else {
+                last_blocks.extend(blocks);
+            }
+            continue;
+        }
+        merged.push((role, blocks));
+    }
+    let messages: Vec<Value> = merged
+        .into_iter()
+        .map(|(role, blocks)| json!({ "role": role, "content": blocks }))
+        .collect();
 
     let mut body = json!({
         "model": request.model,
@@ -402,5 +431,52 @@ mod tests {
         assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "tool_1");
+    }
+
+    #[test]
+    fn merges_parallel_tool_results_into_one_user_turn() {
+        let request = ChatRequest {
+            model: "claude".into(),
+            system: None,
+            messages: vec![
+                Message::user("run two tools"),
+                Message::assistant(vec![
+                    ContentBlock::ToolCall(crate::protocol::ToolCall {
+                        id: "tool_1".into(),
+                        name: "Read".into(),
+                        arguments: json!({}),
+                    }),
+                    ContentBlock::ToolCall(crate::protocol::ToolCall {
+                        id: "tool_2".into(),
+                        name: "Glob".into(),
+                        arguments: json!({}),
+                    }),
+                ]),
+                Message::new(
+                    Role::Tool,
+                    vec![ContentBlock::ToolResult(ToolResult {
+                        tool_call_id: "tool_1".into(),
+                        content: "a".into(),
+                        is_error: false,
+                    })],
+                ),
+                Message::new(
+                    Role::Tool,
+                    vec![ContentBlock::ToolResult(ToolResult {
+                        tool_call_id: "tool_2".into(),
+                        content: "b".into(),
+                        is_error: false,
+                    })],
+                ),
+            ],
+            tools: vec![],
+            max_tokens: None,
+            temperature: None,
+        };
+        let body = build_body(&request);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3, "user, assistant, merged tool results");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"].as_array().unwrap().len(), 2);
     }
 }

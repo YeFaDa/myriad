@@ -210,6 +210,10 @@ impl Agent {
                 });
             }
 
+            // All tool results of this round go into a single message:
+            // Anthropic rejects consecutive `user` messages, so parallel
+            // tool calls must not produce one message per result.
+            let mut result_blocks = Vec::new();
             for call in calls {
                 let result = match call.parse_error {
                     Some(error) => LocalToolResult::error(error),
@@ -228,15 +232,13 @@ impl Agent {
                     name: call.name.clone(),
                     result: result.clone(),
                 });
-                self.history.push(Message::new(
-                    Role::Tool,
-                    vec![ContentBlock::ToolResult(WireToolResult {
-                        tool_call_id: call.id,
-                        content: result.content,
-                        is_error: result.is_error,
-                    })],
-                ));
+                result_blocks.push(ContentBlock::ToolResult(WireToolResult {
+                    tool_call_id: call.id,
+                    content: result.content,
+                    is_error: result.is_error,
+                }));
             }
+            self.history.push(Message::new(Role::Tool, result_blocks));
         }
     }
 }
