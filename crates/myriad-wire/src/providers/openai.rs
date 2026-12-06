@@ -1,0 +1,410 @@
+//! OpenAI-compatible chat-completions backend.
+//!
+//! Covers OpenAI, DeepSeek, and any server speaking the same streaming
+//! protocol. DeepSeek `reasoning_content` deltas are surfaced as
+//! [`StreamEvent::ThinkingDelta`] and echoed back on later turns.
+
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+
+use crate::error::{Result, WireError};
+use crate::protocol::{ContentBlock, Role, StopReason, StreamEvent, Usage};
+use crate::provider::{ChatRequest, EventStream, Provider};
+use crate::sse::SseDecoder;
+
+/// OpenAI-compatible provider (OpenAI, DeepSeek, local servers).
+#[derive(Debug, Clone)]
+pub struct OpenAiCompat {
+    base_url: String,
+    api_key: String,
+    client: reqwest::Client,
+}
+
+impl OpenAiCompat {
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            client: reqwest::Client::new(),
+        }
+    }
+
+    /// DeepSeek's hosted API.
+    pub fn deepseek(api_key: impl Into<String>) -> Self {
+        Self::new("https://api.deepseek.com", api_key)
+    }
+
+    fn endpoint(&self) -> String {
+        format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+    }
+}
+
+#[async_trait]
+impl Provider for OpenAiCompat {
+    fn name(&self) -> &str {
+        "openai"
+    }
+
+    async fn stream(&self, request: ChatRequest) -> Result<EventStream> {
+        let body = build_body(&request);
+        let response = self
+            .client
+            .post(self.endpoint())
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(WireError::Provider(format!("{status}: {text}")));
+        }
+
+        let mut bytes = response.bytes_stream();
+        let stream = async_stream::try_stream! {
+            let mut decoder = SseDecoder::new();
+            let mut state = OpenAiState::default();
+            while let Some(chunk) = bytes.next().await {
+                let chunk = chunk?;
+                for event in decoder.feed(&chunk) {
+                    if event.data.trim() == "[DONE]" {
+                        yield state.finish();
+                        return;
+                    }
+                    let value: Value = serde_json::from_str(&event.data)?;
+                    if let Some(error) = value.get("error") {
+                        Err(WireError::Provider(error.to_string()))?;
+                    }
+                    for ev in state.handle(&value) {
+                        yield ev;
+                    }
+                }
+            }
+            yield state.finish();
+        };
+        Ok(Box::pin(stream))
+    }
+}
+
+/// Build the JSON request body for a chat completion.
+pub fn build_body(request: &ChatRequest) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+
+    if let Some(system) = &request.system {
+        messages.push(json!({ "role": "system", "content": system }));
+    }
+
+    for message in &request.messages {
+        match message.role {
+            Role::System => {
+                let text = concat_text(&message.content);
+                if !text.is_empty() {
+                    messages.push(json!({ "role": "system", "content": text }));
+                }
+            }
+            Role::User => {
+                let text = concat_text(&message.content);
+                if !text.is_empty() {
+                    messages.push(json!({ "role": "user", "content": text }));
+                }
+                for result in tool_results(&message.content) {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": result.tool_call_id,
+                        "content": result.content,
+                    }));
+                }
+            }
+            Role::Assistant => {
+                let text = concat_text(&message.content);
+                let reasoning = concat_thinking(&message.content);
+                let calls: Vec<Value> = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolCall(call) => Some(json!({
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": call.arguments.to_string(),
+                            },
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+
+                let mut entry = json!({
+                    "role": "assistant",
+                    "content": if text.is_empty() { Value::Null } else { Value::String(text) },
+                });
+                if !reasoning.is_empty() {
+                    entry["reasoning_content"] = Value::String(reasoning);
+                }
+                if !calls.is_empty() {
+                    entry["tool_calls"] = Value::Array(calls);
+                }
+                messages.push(entry);
+            }
+            Role::Tool => {
+                for result in tool_results(&message.content) {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": result.tool_call_id,
+                        "content": result.content,
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut body = json!({
+        "model": request.model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if let Some(max_tokens) = request.max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if let Some(temperature) = request.temperature {
+        body["temperature"] = json!(temperature);
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = Value::Array(
+            request
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.input_schema,
+                        },
+                    })
+                })
+                .collect(),
+        );
+    }
+    body
+}
+
+fn concat_text(content: &[ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn concat_thinking(content: &[ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Thinking(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn tool_results(content: &[ContentBlock]) -> Vec<&crate::protocol::ToolResult> {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Streaming accumulator for OpenAI-style chunks.
+#[derive(Debug, Default)]
+pub struct OpenAiState {
+    stop_reason: Option<StopReason>,
+    usage: Usage,
+    tool_ids: HashMap<u64, String>,
+}
+
+impl OpenAiState {
+    /// Translate one streamed chunk into zero or more events.
+    pub fn handle(&mut self, value: &Value) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+
+        if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
+            if let Some(tokens) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                self.usage.input_tokens = tokens;
+            }
+            if let Some(tokens) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                self.usage.output_tokens = tokens;
+            }
+        }
+
+        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+            return events;
+        };
+        for choice in choices {
+            if let Some(delta) = choice.get("delta") {
+                if let Some(text) = delta.get("content").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    events.push(StreamEvent::TextDelta {
+                        text: text.to_string(),
+                    });
+                }
+                if let Some(text) = delta.get("reasoning_content").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    events.push(StreamEvent::ThinkingDelta {
+                        text: text.to_string(),
+                    });
+                }
+                if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+                        let id = call.get("id").and_then(Value::as_str);
+                        let name = call.pointer("/function/name").and_then(Value::as_str);
+                        let arguments = call
+                            .pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+
+                        let entry = self.tool_ids.entry(index).or_default();
+                        if let Some(id) = id {
+                            *entry = id.to_string();
+                        }
+                        let call_id = entry.clone();
+                        if let Some(name) = name {
+                            events.push(StreamEvent::ToolCallStart {
+                                id: call_id.clone(),
+                                name: name.to_string(),
+                            });
+                        }
+                        if !arguments.is_empty() {
+                            events.push(StreamEvent::ToolCallDelta {
+                                id: call_id,
+                                arguments_delta: arguments.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                self.stop_reason = Some(match reason {
+                    "tool_calls" | "function_call" => StopReason::ToolUse,
+                    "stop" => StopReason::EndTurn,
+                    "length" => StopReason::MaxTokens,
+                    other => StopReason::Other(other.to_string()),
+                });
+            }
+        }
+        events
+    }
+
+    /// Terminal event summarising the turn.
+    pub fn finish(&mut self) -> StreamEvent {
+        StreamEvent::Done {
+            stop_reason: self.stop_reason.take().unwrap_or(StopReason::EndTurn),
+            usage: std::mem::take(&mut self.usage),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Message, ToolSpec};
+
+    #[test]
+    fn accumulates_text_reasoning_and_tool_calls() {
+        let mut state = OpenAiState::default();
+        let chunks = [
+            json!({"choices":[{"delta":{"reasoning_content":"think "},"index":0}]}),
+            json!({"choices":[{"delta":{"content":"hi"},"index":0}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Read","arguments":"{\"pa"}}]},"index":0}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a\"}"}}]},"index":0}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls","index":0}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+        ];
+        let mut events = Vec::new();
+        for chunk in &chunks {
+            events.extend(state.handle(chunk));
+        }
+        assert!(matches!(&events[0], StreamEvent::ThinkingDelta { text } if text == "think "));
+        assert!(matches!(&events[1], StreamEvent::TextDelta { text } if text == "hi"));
+        assert!(
+            matches!(&events[2], StreamEvent::ToolCallStart { id, name } if id == "call_1" && name == "Read")
+        );
+        assert!(
+            matches!(&events[3], StreamEvent::ToolCallDelta { arguments_delta, .. } if arguments_delta == "{\"pa")
+        );
+        assert!(
+            matches!(&events[4], StreamEvent::ToolCallDelta { arguments_delta, .. } if arguments_delta == "th\":\"a\"}")
+        );
+
+        match state.finish() {
+            StreamEvent::Done { stop_reason, usage } => {
+                assert_eq!(stop_reason, StopReason::ToolUse);
+                assert_eq!(
+                    usage,
+                    Usage {
+                        input_tokens: 10,
+                        output_tokens: 5
+                    }
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn builds_request_with_tool_history() {
+        let request = ChatRequest {
+            model: "deepseek-chat".into(),
+            system: Some("be brief".into()),
+            messages: vec![
+                Message::user("read a file"),
+                Message::assistant(vec![
+                    ContentBlock::Thinking("plan".into()),
+                    ContentBlock::ToolCall(crate::protocol::ToolCall {
+                        id: "call_1".into(),
+                        name: "Read".into(),
+                        arguments: json!({"path":"a.txt"}),
+                    }),
+                ]),
+                Message::new(
+                    Role::Tool,
+                    vec![ContentBlock::ToolResult(crate::protocol::ToolResult {
+                        tool_call_id: "call_1".into(),
+                        content: "hello".into(),
+                        is_error: false,
+                    })],
+                ),
+            ],
+            tools: vec![ToolSpec {
+                name: "Read".into(),
+                description: "read".into(),
+                input_schema: json!({"type":"object"}),
+            }],
+            max_tokens: Some(100),
+            temperature: None,
+        };
+        let body = build_body(&request);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][2]["reasoning_content"], "plan");
+        assert_eq!(body["messages"][3]["role"], "tool");
+        assert_eq!(body["tools"][0]["function"]["name"], "Read");
+        assert_eq!(body["stream"], true);
+    }
+}

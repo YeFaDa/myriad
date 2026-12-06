@@ -1,0 +1,388 @@
+//! The single-agent turn loop.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures_util::StreamExt;
+use myriad_tools::registry::ToolResult as LocalToolResult;
+use myriad_tools::{ToolContext, ToolRegistry};
+use myriad_wire::{
+    ChatRequest, ContentBlock, Message, Provider, Role, StopReason, StreamEvent, ToolCall,
+    ToolResult as WireToolResult, ToolSpec, Usage,
+};
+
+/// Static options for an [`Agent`].
+#[derive(Debug, Clone)]
+pub struct AgentOptions {
+    pub model: String,
+    pub system: String,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub max_tool_rounds: usize,
+}
+
+impl AgentOptions {
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            system: crate::prompt::CODING_AGENT.to_string(),
+            max_tokens: None,
+            temperature: None,
+            max_tool_rounds: 16,
+        }
+    }
+}
+
+/// Incremental notifications emitted during a turn.
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    TextDelta(String),
+    ThinkingDelta(String),
+    ToolCallStarted {
+        id: String,
+        name: String,
+    },
+    ToolCallFinished {
+        id: String,
+        name: String,
+        result: LocalToolResult,
+    },
+}
+
+/// Result of a completed turn.
+#[derive(Debug, Clone)]
+pub struct TurnOutcome {
+    pub text: String,
+    pub usage: Usage,
+    pub stop_reason: StopReason,
+}
+
+/// A conversational agent bound to one provider, tool set and workspace.
+pub struct Agent {
+    provider: Arc<dyn Provider>,
+    tools: ToolRegistry,
+    ctx: ToolContext,
+    options: AgentOptions,
+    history: Vec<Message>,
+}
+
+impl Agent {
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        tools: ToolRegistry,
+        ctx: ToolContext,
+        options: AgentOptions,
+    ) -> Self {
+        Self {
+            provider,
+            tools,
+            ctx,
+            options,
+            history: Vec::new(),
+        }
+    }
+
+    pub fn history(&self) -> &[Message] {
+        &self.history
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
+    /// Run one user turn, following tool calls until the model stops.
+    pub async fn run_turn(
+        &mut self,
+        input: impl Into<String>,
+        mut on_event: impl FnMut(AgentEvent),
+    ) -> anyhow::Result<TurnOutcome> {
+        self.history.push(Message::user(input.into()));
+
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            if rounds > self.options.max_tool_rounds {
+                anyhow::bail!("exceeded {} tool rounds", self.options.max_tool_rounds);
+            }
+
+            let request = ChatRequest {
+                model: self.options.model.clone(),
+                system: Some(self.options.system.clone()),
+                messages: self.history.clone(),
+                tools: self
+                    .tools
+                    .specs()
+                    .into_iter()
+                    .map(|spec| ToolSpec {
+                        name: spec.name,
+                        description: spec.description,
+                        input_schema: spec.input_schema,
+                    })
+                    .collect(),
+                max_tokens: self.options.max_tokens,
+                temperature: self.options.temperature,
+            };
+            let mut stream = self.provider.stream(request).await?;
+
+            let mut text = String::new();
+            let mut thinking = String::new();
+            let mut pending: Vec<PendingCall> = Vec::new();
+            let mut by_id: HashMap<String, usize> = HashMap::new();
+            let mut usage = Usage::default();
+            let mut stop_reason = StopReason::EndTurn;
+
+            while let Some(event) = stream.next().await {
+                match event? {
+                    StreamEvent::TextDelta { text: delta } => {
+                        text.push_str(&delta);
+                        on_event(AgentEvent::TextDelta(delta));
+                    }
+                    StreamEvent::ThinkingDelta { text: delta } => {
+                        thinking.push_str(&delta);
+                        on_event(AgentEvent::ThinkingDelta(delta));
+                    }
+                    StreamEvent::ToolCallStart { id, name } => {
+                        by_id.insert(id.clone(), pending.len());
+                        pending.push(PendingCall {
+                            id,
+                            name,
+                            arguments: String::new(),
+                        });
+                    }
+                    StreamEvent::ToolCallDelta {
+                        id,
+                        arguments_delta,
+                    } => {
+                        if let Some(index) = by_id.get(&id) {
+                            pending[*index].arguments.push_str(&arguments_delta);
+                        }
+                    }
+                    StreamEvent::Done {
+                        stop_reason: reason,
+                        usage: reported,
+                    } => {
+                        stop_reason = reason;
+                        usage = reported;
+                    }
+                }
+            }
+
+            let mut blocks = Vec::new();
+            if !thinking.is_empty() {
+                blocks.push(ContentBlock::Thinking(thinking));
+            }
+            if !text.is_empty() {
+                blocks.push(ContentBlock::Text(text.clone()));
+            }
+
+            let mut calls = Vec::new();
+            for call in pending {
+                let (arguments, parse_error) = if call.arguments.trim().is_empty() {
+                    (serde_json::json!({}), None)
+                } else {
+                    match serde_json::from_str(&call.arguments) {
+                        Ok(value) => (value, None),
+                        Err(error) => (
+                            serde_json::json!({}),
+                            Some(format!("invalid tool arguments: {error}")),
+                        ),
+                    }
+                };
+                blocks.push(ContentBlock::ToolCall(ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: arguments.clone(),
+                }));
+                calls.push(Call {
+                    id: call.id,
+                    name: call.name,
+                    arguments,
+                    parse_error,
+                });
+            }
+            self.history.push(Message::assistant(blocks));
+
+            if calls.is_empty() {
+                return Ok(TurnOutcome {
+                    text,
+                    usage,
+                    stop_reason,
+                });
+            }
+
+            for call in calls {
+                let result = match call.parse_error {
+                    Some(error) => LocalToolResult::error(error),
+                    None => {
+                        on_event(AgentEvent::ToolCallStarted {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                        });
+                        self.tools
+                            .execute(&self.ctx, &call.name, call.arguments)
+                            .await
+                    }
+                };
+                on_event(AgentEvent::ToolCallFinished {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    result: result.clone(),
+                });
+                self.history.push(Message::new(
+                    Role::Tool,
+                    vec![ContentBlock::ToolResult(WireToolResult {
+                        tool_call_id: call.id,
+                        content: result.content,
+                        is_error: result.is_error,
+                    })],
+                ));
+            }
+        }
+    }
+}
+
+struct PendingCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+struct Call {
+    id: String,
+    name: String,
+    arguments: serde_json::Value,
+    parse_error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use myriad_wire::{EventStream, Result as WireResult};
+
+    use super::*;
+
+    /// Provider that replays scripted event sequences.
+    struct ScriptedProvider {
+        scripts: Mutex<VecDeque<Vec<StreamEvent>>>,
+    }
+
+    #[async_trait]
+    impl Provider for ScriptedProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        async fn stream(&self, _request: ChatRequest) -> WireResult<EventStream> {
+            let events = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+            let stream = futures_util::stream::iter(events.into_iter().map(Ok));
+            Ok(Box::pin(stream))
+        }
+    }
+
+    fn agent_with(scripts: Vec<Vec<StreamEvent>>, dir: &std::path::Path) -> Agent {
+        let provider = Arc::new(ScriptedProvider {
+            scripts: Mutex::new(scripts.into()),
+        });
+        Agent::new(
+            provider,
+            ToolRegistry::core(),
+            ToolContext::new(dir),
+            AgentOptions::new("test-model"),
+        )
+    }
+
+    #[tokio::test]
+    async fn executes_tool_calls_and_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let mut agent = agent_with(
+            vec![
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: "call_1".into(),
+                        name: "Read".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id: "call_1".into(),
+                        arguments_delta: "{\"path\":\"a.txt\"}".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ],
+                vec![
+                    StreamEvent::TextDelta {
+                        text: "The file says hello.".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: Usage {
+                            input_tokens: 5,
+                            output_tokens: 4,
+                        },
+                    },
+                ],
+            ],
+            dir.path(),
+        );
+
+        let mut tool_finished = false;
+        let outcome = agent
+            .run_turn("read a.txt", |event| {
+                if let AgentEvent::ToolCallFinished { result, .. } = event {
+                    tool_finished = !result.is_error;
+                }
+            })
+            .await
+            .unwrap();
+
+        assert!(tool_finished);
+        assert_eq!(outcome.text, "The file says hello.");
+        assert_eq!(outcome.usage.total(), 9);
+        // user, assistant(tool call), tool result, assistant(text)
+        assert_eq!(agent.history().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn reports_invalid_tool_arguments_as_error_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = agent_with(
+            vec![
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: "call_1".into(),
+                        name: "Read".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id: "call_1".into(),
+                        arguments_delta: "{oops".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ],
+                vec![StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: Usage::default(),
+                }],
+            ],
+            dir.path(),
+        );
+        let outcome = agent.run_turn("go", |_| {}).await.unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+        let tool_message = agent
+            .history()
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool result");
+        match &tool_message.content[0] {
+            ContentBlock::ToolResult(result) => assert!(result.is_error),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

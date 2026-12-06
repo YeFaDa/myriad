@@ -3,4 +3,13 @@
 //! Provides the 6 core tools (Read, Edit, Write, Bash, Grep, Glob),
 //! file checkpoints, sandbox integration, MCP, and on-demand LSP support.
 
+pub mod checkpoint;
+pub mod context;
+pub mod registry;
+pub mod tools;
+
+pub use checkpoint::CheckpointStore;
+pub use context::ToolContext;
+pub use registry::{ToolRegistry, ToolResult, ToolSpec};
+
 pub const CRATE_NAME: &str = "myriad-tools";

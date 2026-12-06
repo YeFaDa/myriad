@@ -12,5 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 myriad-core.workspace = true
+myriad-tools.workspace = true
 myriad-swarm.workspace = true
 myriad-tui.workspace = true
+myriad-wire.workspace = true
+tokio.workspace = true
+anyhow.workspace = true

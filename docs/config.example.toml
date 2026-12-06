@@ -1,0 +1,20 @@
+# Myriad configuration example.
+# Copy to ~/.config/myriad/config.toml (or set MYRIAD_CONFIG).
+
+[agent]
+provider = "deepseek"   # default provider entry
+max_tokens = 8192
+temperature = 0.2
+max_tool_rounds = 16
+
+[providers.deepseek]
+kind = "openai"         # OpenAI-compatible protocol
+base_url = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+model = "deepseek-chat"
+
+[providers.anthropic]
+kind = "anthropic"      # Anthropic Messages protocol
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+model = "claude-sonnet-4-5"

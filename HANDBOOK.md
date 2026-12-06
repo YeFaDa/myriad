@@ -32,14 +32,15 @@
                                  │ Unix Socket / stdio (JSON-RPC 2.0)
                                  ▼
 +-------------------------------------------------------------------+
-| L2: 原生 Swarm Runtime & Daemon (myriadd)                         |
-|  - Task DAG & 状态机 (pending/running/waiting/verifying/merged)   |
-|  - Reactive Mailbox (异步事件总线、@mention 唤醒、单点 Steer)      |
+| L2: 原生双轴编排 Runtime & Daemon (myriadd)                       |
+|  - Vertical Orchestrator (同会话 Plan↔Exec 双模接力 + 三道硬护栏)  |
+|  - Horizontal Swarm (DAG + Swarm Board 游标增量 + Nuclear Family) |
 |  - Branching Session Tree (JSONL 会话树、Context Fork、热切模型)   |
-|  - Workspace Pool (Git Worktree 自动创建、冲突检测、合并与回收)     |
-|  - Verifier 门禁 (基于真实 diff/test/lint/异构审查，拒绝口头完工)   |
+|  - Workspace Pool (Git Worktree + preserved/* 分支保护 + 合并)    |
+|  - Verifier 门禁 (diff/test/lint + Hunt→Refute→Verify 审计闭环)   |
+|  - Layered Prompt & Self-Optimizer (三层缓存提示词 + Playbook)    |
 |  - Sandbox & Hooks (Linux Landlock / macOS sandbox-exec + Hooks)  |
-|  - SQLite 状态持久化与崩溃断点恢复                                 |
+|  - SQLite 状态持久化、指标采集与崩溃断点恢复                       |
 +-------------------------------------------------------------------+
                                  │
                                  ▼
@@ -65,17 +66,36 @@
 - `Grep` / `Glob`：基于 `ripgrep` / `ignore` crate 的原生高速代码检索
 - **大输出外置句柄（RLM 思路）**：超过阈值的命令输出、日志或大文件不直接灌入上下文，自动落盘为外部文件并仅返回摘要 + 句柄路径，由模型按需用 `Read` / `Grep` 或脚本切片读取，防止上下文污染与爆窗
 
-### 3.2 原生 Swarm 编排原语（5 个核心动作）
-- **`swarm_spawn`**：派生单个 Worker 或分片 Worker 组，显式指定：
-  - `model`（支持异构模型）
-  - `workspace`：`inherit`（只读/调研/验证）或 `worktree`（并行写代码强制隔离）
-  - `fork_from`（可选：从 Coordinator 或其他 Worker 的会话节点分叉上下文）
-- **`swarm_message`**：异步写入共享 Mailbox，支持定向 `@worker` 唤醒，不阻塞发送方主循环；默认采用 **Nuclear Family 拓扑权限约束**（仅允许父节点、同父兄弟节点与直接子节点通信/观测，拒绝跨枝远亲互发，避免 `O(N^2)` 通信风暴与上下文串台）。
-- **`swarm_steer`**：对运行中的单个 Worker 实施**单点打断 / 注入纠偏指令 / 保留历史热切模型**。
-- **`swarm_verify`**：对指定 Worker 的 Worktree 执行结果门禁（真实 `git diff` 检查、编译/单测命令、可选异构 Reviewer 复核），通过后才合并回主分支。
-- **`swarm_status` / `swarm_kill`**：查看全局状态与 Token 消耗，或终止 Worker 并自动清理其临时 Worktree。
+### 3.2 垂直双模编排（Vertical Orchestrator — 继承自 opencode-agy-orchestrator）
+- **同会话零损耗切换**：`Planner(strong:high)` ↔ `Executor(fast:low)` 共享同一上下文，支持 `provider/model:variant` 两步选择与持久化。
+- **三道硬护栏**：
+  1. **Plan 期只读隔离**：Plan Mode 下隐藏并硬拦截所有写工具（`Edit` / `Write` / `Patch` / `Delete` 等）。
+  2. **显式双向交接**：`exit_plan_mode({ plan })` 同轮切到 Executor；`enter_plan_mode({ report })` 允许 Executor 遇阻主动交回控制权。
+  3. **自动回退**：连续工具失败 `>= 2` 次熔断、定时步数复审（`reviewEverySteps`，默认 `12`），或用户发来新消息立即打断并切回 Planner（新轮进入 Plan 时清理陈旧 `<plan_review>` 防状态泄漏）。
+- **与水平 Swarm 正交**：默认仅作用于 Root/Lead 会话（`root_sessions_only = true`），避免干扰普通 Worker 指定模型；同时允许为单个重型 Worker 按需启用。
 
-### 3.3 通信协议（Daemon ↔ Client）
+### 3.3 水平蜂群编排（Horizontal Swarm — 继承自 opencode-ensemble 与 prime-agent）
+- **5 个原生编排原语**：
+  - **`swarm_spawn`**：派生单个 Worker 或分片 Worker 组，显式指定 `model`（支持异构）、`workspace`（`inherit` 只读共享 / `worktree` 并行写强制隔离）与可选 `fork_from`（从会话树节点分叉上下文）。
+  - **`swarm_message`**：异步写入共享 Mailbox，支持定向 `@worker` 唤醒，不阻塞发送方主循环；默认采用 **Nuclear Family 拓扑权限约束**（仅允许父节点、同父兄弟节点与直接子节点通信/观测，拒绝跨枝远亲互发，避免 `O(N^2)` 通信风暴与上下文串台）。
+  - **`swarm_steer`**：对运行中的单个 Worker 实施**单点打断 / 注入纠偏指令 / 保留历史热切模型**。
+  - **`swarm_verify`**：对指定 Worker 的 Worktree 执行结果门禁（真实 `git diff` 检查、编译/单测命令、可选异构 Reviewer 复核），通过后才合并回主分支。
+  - **`swarm_status` / `swarm_kill`**：查看全局状态与 Token 消耗，或终止 Worker 并自动清理其临时 Worktree。
+- **Swarm Board 与缓存友好的增量同步**：单调序列号 `seq` + 游标 `get_board_delta` + `@mention` 提取唤醒；支持 `team_state_mode = off | state-only | full`，避免高频动态状态刷新打穿 Provider Prefix Cache。
+- **Worktree 隔离与强制分支保护**：写代码 Worker 强制独立 Worktree；任何中止/清理路径先将分支备份到 `myriad/preserved/*`，合并默认以 unstaged diff 回到主工作区方便审查。
+- **Cyber / 审计内置模板（`Hunt → Refute → Verify`）**：先由 Scout/Hunter 并发挖掘疑点，再由独立 Refuter 对抗反证去误报，最后由 Verifier 实操复现/跑通验证。
+
+### 3.4 三层 System Prompt 组装与自我优化闭环（Self-Optimization）
+- **三层严格解耦（保护 Prefix Cache）**：
+  - **Layer A — 静态基础人设层（缓存锚点）**：默认内置 `coding-cyber` 基线（源自 `deepseek-claude.md`：CLI 工具分布对齐、Coding & Cyber 专长、先读后改、极简改动、验证闭环、确认即干活无废话、被打断立即转向、禁“不是……而是……”对比句式）。
+  - **Layer B — 协议与版本化经验层**：当前阶段协议（`<orchestrator_plan_mode>` / `<orchestrator_execute_mode>`）、Swarm 角色规范、以及当前激活版本的 **Playbook Lessons**。
+  - **Layer C — 动态增量层（严格置于末尾/单次消费）**：当前 `<plan>`、单次消费即清空的 `<plan_review>`、Board Delta、大输出外置 Handle 摘要。
+- **三线自我实现优化闭环**：
+  1. **Orchestrator 自优化**：基于 SQLite 运行指标（`switch_count`、连续失败回退率、Executor 返工率、单次任务 Token/耗时），自动评估并建议调整 `review_every_steps` 与 Planner/Executor 模型档位配对。
+  2. **Swarm 自优化（Playbook 演进）**：每次 Swarm 结束自动从真实轨迹（干净完成的 `agent + model` 配置、Provider 429/重试/卡顿告警、失败模式、被 Refuter 证伪的误报）提炼带版本号的 `PlaybookEntry`（evidence-backed lessons），按项目持久化、支持回滚并自动注入后续团队。
+  3. **System Prompt 自优化（`/refine-prompt`）**：采集模型违纪与摩擦事件（Plan 期越权调用写工具、格式错乱、废话开场、过度触发工具、无故拒答、被打断后未转向），生成面向 `profiles/` 的最小 diff 补丁，通过回归用例验证后再升级激活版本。
+
+### 3.5 通信协议（Daemon ↔ Client）
 借鉴 Codex `app-server`，使用 newline-delimited **JSON-RPC 2.0** over Unix Domain Socket（本地）或 `stdio`（嵌入式）：
 - 核心对象：`swarm` → `worker` → `thread` → `turn` → `item`（text / thinking / tool_call / tool_result / diff / mailbox_event）。
 - 支持客户端随时 `attach` / `detach` 到任意正在后台运行的 Swarm，断开终端不影响任务执行。
@@ -109,6 +129,8 @@ myriad/
 
 | 子系统 | 标杆项目 | 借鉴重点 | 注意事项 |
 | :--- | :--- | :--- | :--- |
+| 自有原型：垂直双模编排 | `opencode-agy-orchestrator` (TS, MIT) | 同会话 Plan↔Execute 双模状态机、三道硬护栏、`model:variant` 两步选择器、`/orch` 交互菜单与单测用例 | 可直接翻译为 Rust 作为垂直编排内核 |
+| 自有原型：水平蜂群团队 | `opencode-ensemble` fork (TS, MIT) | Swarm Board 游标增量、`family.ts` Nuclear Family、`playbook.ts` 轨迹提炼、`preserved/*` 分支保护、`Hunt → Refute → Verify` 审计模板、TUI 侧栏与面板 | 将宿主插件逻辑沉淀为原生 `myriad-swarm` 一等公民 |
 | Rust Swarm 标杆 + 通信边界 + 自演进 | `PrimeIntellect-ai/prime-agent` (Rust, MIT) | 严格单向依赖的多 Crate 分层、Daemon 托管可重连 Session、**Nuclear Family** 通信权限边界、RLM 大上下文外置、Continual Harness (`/refine`) 与差分门禁 | 保留原生 6 工具轻量通道，不强制绑定 IPython REPL；预算熔断需更保守 |
 | 内核协议 + OS 沙箱 | `openai/codex` (Rust) | `app-server` JSON-RPC (`thread/turn/item`)、`Landlock`/`sandbox-exec`、SQLite 持久化 | 保持精简，不照搬其重型桌面耦合层 |
 | Coding & Cyber 单兵 TUI | `linuztx/alter-zero` (Rust, Apache-2.0) | `ratatui` 交互体验、语法高亮 Diff、文件 Checkpoint、权限审批与 Hooks | 单兵为主，Swarm 调度需自建 |
@@ -127,25 +149,28 @@ myriad/
 - [ ] 实现 `myriad-tools` 的 6 个核心工具 + 基础文件 Checkpoint。
 - [ ] 实现最简 CLI REPL，跑通端到端“读代码 → 局部改代码 → 跑测试验证”。
 
-### Phase 1：会话树、外置句柄、限流熔断与 Prompt Profile（第 2–3 周）
+### Phase 1：会话树、垂直双模、三层提示词与限流熔断（第 2–3 周）
 - [ ] 实现 `myriad-core` 的 **Branching JSONL Session Tree**（支持会话持久化、回溯与 `fork`）与**大输出自动外置句柄（Handle）**。
+- [ ] 实现 **Vertical Orchestrator**（同会话 Plan↔Execute 双模接力 + 三道硬护栏 + `model:variant` 持久化）。
+- [ ] 实现 **三层 System Prompt 组装器**（内置 `coding-cyber` 基线、协议层、末尾动态增量层，保护 Prefix Cache）。
 - [ ] 在 `myriad-wire` 加入**全局并发限流（Token Bucket）、429/503 退避与 Token 预算熔断**。
 - [ ] 支持按角色加载简洁的 Profile（`architect` / `coder` / `cyber` / `verifier`）与项目级规则文件。
 
 ### Phase 2：原生 Swarm 内核 v1 — 核心价值里程碑（第 4–5 周）
 - [ ] 实现 `myriadd` 守护进程 + Unix Socket JSON-RPC 协议 + SQLite 任务状态持久化（支持断线后随时 `attach`）。
-- [ ] 实现带 **Nuclear Family 权限边界** 的 **Reactive Mailbox**（Worker 异步消息与事件唤醒）与 **单点 Steer / 模型热切换**。
-- [ ] 实现 **Git Worktree 池**（自动创建、隔离执行、合并与回收）+ **Outcome-based Verifier 门禁**（真实 diff/测试/协议与差分回归检查）。
+- [ ] 实现带 **Nuclear Family 权限边界** 的 **Reactive Mailbox / Swarm Board 游标增量**（Worker 异步消息与事件唤醒）与 **单点 Steer / 模型热切换**。
+- [ ] 实现 **Git Worktree 池**（自动创建、隔离执行、`myriad/preserved/*` 分支保护、unstaged diff 合并与回收）+ **Outcome-based Verifier 门禁**（真实 diff/测试/协议与差分回归检查）。
+- [ ] 内置 **Playbook 轨迹自动提炼** 与 **`Hunt → Refute → Verify` Cyber 审计模板**。
 - [ ] 端到端验证目标场景：**强模型拆解规划 → 3 个 DeepSeek Worker 在独立 Worktree 并行编码 → Verifier 跑测试并交叉审查 → 自动合并主分支**。
 
 ### Phase 3：极客 TUI 看板、OS 沙箱与生态扩展（第 6–7 周）
-- [ ] 用 `ratatui` 打造 `myriad-tui`：左侧 Worker 状态与预算栏、主视图实时流式输出与语法高亮 Diff、快捷键一键切入任意 Worker 插话/暂停/换模型。
+- [ ] 用 `ratatui` 打造 `myriad-tui`：底部 `[ORCH]` 双模状态栏与两步模型/思考档位选择器、Swarm Board 侧栏/全屏面板、左侧 Worker 状态与预算栏、主视图实时流式输出与语法高亮 Diff、快捷键一键切入任意 Worker 插话/暂停/换模型。
 - [ ] 集成 Linux `Landlock`（及 macOS `sandbox-exec`）沙箱与 `PreToolUse` Hooks。
 - [ ] 接入 MCP Client 与按需 LSP 诊断。
 
-### Phase 4：进阶编排与异构兼容（长期演进）
+### Phase 4：进阶编排、三线自优化与异构兼容（长期演进）
 - [ ] 完整 Task DAG 自动依赖调度与失败自动重试/降级策略。
-- [ ] **Continual Harness (`/refine`)**：基于真实失败轨迹与用户纠偏证据，半自动提炼并迭代仓库规则、Skills 与模型 Profile。
+- [ ] **三线指标驱动的自优化闭环**：Orchestrator 档位/步数自动调优 + Playbook 版本回滚/A-B + **`/refine-prompt`**（基于违纪与摩擦日志生成 `profiles/` 最小补丁并回归验证）。
 - [ ] 增强 Cyber 安全研究工作流（受控测试隔离、审计日志、专用工具模板）。
 - [ ] 可选：轻量 Web Swarm 看板；以及外部 CLI Worker Adapter（按需把 Claude Code / Codex / OpenCode 纳管为异构 Worker）。
 
