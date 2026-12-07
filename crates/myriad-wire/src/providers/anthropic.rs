@@ -22,6 +22,7 @@ pub struct Anthropic {
     api_key: String,
     client: reqwest::Client,
     resilience: Resilience,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl Anthropic {
@@ -31,7 +32,14 @@ impl Anthropic {
             api_key: api_key.into(),
             client: reqwest::Client::new(),
             resilience: Resilience::new(),
+            extra_headers: Vec::new(),
         }
+    }
+
+    /// Add a static header to every request.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
     }
 
     /// Share rate limiting, retries and budget across providers.
@@ -61,11 +69,16 @@ impl Provider for Anthropic {
         let response = self
             .resilience
             .send(|| {
-                self.client
+                let mut builder = self
+                    .client
                     .post(self.endpoint())
                     .header("x-api-key", &self.api_key)
                     .header("anthropic-version", ANTHROPIC_VERSION)
-                    .json(&body)
+                    .json(&body);
+                for (name, value) in &self.extra_headers {
+                    builder = builder.header(name.as_str(), value.as_str());
+                }
+                builder
             })
             .await?;
 

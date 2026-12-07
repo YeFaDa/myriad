@@ -26,6 +26,9 @@ pub struct ProviderConfig {
     /// Environment variable holding the API key.
     pub api_key_env: String,
     pub model: String,
+    /// Extra static headers (e.g. `x-opencode-session`).
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 impl ProviderConfig {
@@ -39,10 +42,20 @@ impl ProviderConfig {
         let api_key = self.api_key()?;
         Ok(match self.kind {
             ProviderKind::OpenAi => {
-                Box::new(OpenAiCompat::new(&self.base_url, api_key).with_resilience(resilience))
+                let mut provider =
+                    OpenAiCompat::new(&self.base_url, api_key).with_resilience(resilience);
+                for (name, value) in &self.headers {
+                    provider = provider.with_header(name.clone(), value.clone());
+                }
+                Box::new(provider)
             }
             ProviderKind::Anthropic => {
-                Box::new(Anthropic::new(&self.base_url, api_key).with_resilience(resilience))
+                let mut provider =
+                    Anthropic::new(&self.base_url, api_key).with_resilience(resilience);
+                for (name, value) in &self.headers {
+                    provider = provider.with_header(name.clone(), value.clone());
+                }
+                Box::new(provider)
             }
         })
     }

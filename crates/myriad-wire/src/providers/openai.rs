@@ -23,6 +23,7 @@ pub struct OpenAiCompat {
     api_key: String,
     client: reqwest::Client,
     resilience: Resilience,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl OpenAiCompat {
@@ -32,7 +33,14 @@ impl OpenAiCompat {
             api_key: api_key.into(),
             client: reqwest::Client::new(),
             resilience: Resilience::new(),
+            extra_headers: Vec::new(),
         }
+    }
+
+    /// Add a static header (e.g. `x-opencode-session`) to every request.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
     }
 
     /// Share rate limiting, retries and budget across providers.
@@ -62,10 +70,15 @@ impl Provider for OpenAiCompat {
         let response = self
             .resilience
             .send(|| {
-                self.client
+                let mut builder = self
+                    .client
                     .post(self.endpoint())
                     .bearer_auth(&self.api_key)
-                    .json(&body)
+                    .json(&body);
+                for (name, value) in &self.extra_headers {
+                    builder = builder.header(name.as_str(), value.as_str());
+                }
+                builder
             })
             .await?;
 
@@ -159,7 +172,9 @@ pub fn build_body(request: &ChatRequest) -> Value {
 
                 let mut entry = json!({
                     "role": "assistant",
-                    "content": if text.is_empty() { Value::Null } else { Value::String(text) },
+                    // Some gateways reject `content: null` on assistant
+                    // messages carrying tool calls; an empty string is safe.
+                    "content": Value::String(text),
                 });
                 if !reasoning.is_empty() && last_user.is_none_or(|last_user| index > last_user) {
                     entry["reasoning_content"] = Value::String(reasoning);
