@@ -5,11 +5,13 @@
 
 pub mod checkpoint;
 pub mod context;
+pub mod hooks;
 pub mod registry;
 pub mod tools;
 
 pub use checkpoint::CheckpointStore;
 pub use context::ToolContext;
+pub use hooks::{HookDecision, Hooks};
 pub use registry::{ToolRegistry, ToolResult, ToolSpec};
 
 pub const CRATE_NAME: &str = "myriad-tools";

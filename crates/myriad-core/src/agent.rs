@@ -2,6 +2,19 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn new_session_id() -> String {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("myriad-{stamp:x}-{seq:04x}")
+}
 
 use futures_util::StreamExt;
 use myriad_tools::registry::ToolResult as LocalToolResult;
@@ -66,6 +79,7 @@ pub struct Agent {
     tools: ToolRegistry,
     ctx: ToolContext,
     options: AgentOptions,
+    session_id: String,
     session: SessionTree,
     artifacts: ArtifactStore,
     allowlist: Option<Vec<String>>,
@@ -84,10 +98,20 @@ impl Agent {
             tools,
             ctx,
             options,
+            session_id: new_session_id(),
             session: SessionTree::in_memory(),
             artifacts,
             allowlist: None,
         }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = session_id.into();
+        self
     }
 
     /// Restrict which tools may run and are advertised (used by Plan mode).
@@ -131,6 +155,7 @@ impl Agent {
     }
 
     pub fn clear_history(&mut self) -> anyhow::Result<()> {
+        self.session_id = new_session_id();
         self.session.clear()
     }
 
@@ -171,6 +196,7 @@ impl Agent {
                     .collect(),
                 max_tokens: self.options.max_tokens,
                 temperature: self.options.temperature,
+                session_id: Some(self.session_id.clone()),
             };
             let mut stream = self.provider.stream(request).await?;
 

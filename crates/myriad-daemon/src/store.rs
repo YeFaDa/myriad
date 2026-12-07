@@ -16,6 +16,7 @@ impl Store {
         Ok(store)
     }
 
+    #[cfg(test)]
     pub fn in_memory() -> anyhow::Result<Self> {
         let store = Self {
             conn: Connection::open_in_memory()?,

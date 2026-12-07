@@ -677,6 +677,7 @@ dependencies = [
  "myriad-tools",
  "myriad-tui",
  "myriad-wire",
+ "serde_json",
  "tokio",
 ]
 

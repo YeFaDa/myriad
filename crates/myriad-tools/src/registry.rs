@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::context::ToolContext;
+use crate::hooks::HookDecision;
 
 /// Description of a tool exposed to the model.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +72,9 @@ impl ToolRegistry {
 
     /// Execute `name` with `input`, returning an error result when unknown.
     pub async fn execute(&self, ctx: &ToolContext, name: &str, input: Value) -> ToolResult {
+        if let HookDecision::Deny(reason) = ctx.hooks().run_pre_tool_use(name, &input) {
+            return ToolResult::error(format!("blocked by PreToolUse hook: {reason}"));
+        }
         match self.tools.iter().find(|tool| tool.spec().name == name) {
             Some(tool) => tool.run(ctx, input).await,
             None => ToolResult::error(format!("unknown tool `{name}`")),

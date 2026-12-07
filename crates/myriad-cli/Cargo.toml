@@ -16,5 +16,6 @@ myriad-tools.workspace = true
 myriad-swarm.workspace = true
 myriad-tui.workspace = true
 myriad-wire.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 anyhow.workspace = true

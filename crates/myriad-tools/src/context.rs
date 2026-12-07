@@ -3,12 +3,14 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::checkpoint::CheckpointStore;
+use crate::hooks::Hooks;
 
 /// Per-run context: workspace root plus checkpoint storage.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     root: PathBuf,
     checkpoints: CheckpointStore,
+    hooks: Hooks,
 }
 
 impl ToolContext {
@@ -16,7 +18,21 @@ impl ToolContext {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let checkpoints = CheckpointStore::new(root.join(".myriad/checkpoints"));
-        Self { root, checkpoints }
+        Self {
+            root,
+            checkpoints,
+            hooks: Hooks::new(),
+        }
+    }
+
+    /// Attach `PreToolUse` hooks.
+    pub fn with_hooks(mut self, hooks: Hooks) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    pub fn hooks(&self) -> &Hooks {
+        &self.hooks
     }
 
     pub fn root(&self) -> &Path {

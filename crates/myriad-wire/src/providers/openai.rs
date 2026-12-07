@@ -67,6 +67,8 @@ impl Provider for OpenAiCompat {
 
     async fn stream(&self, request: ChatRequest) -> Result<EventStream> {
         let body = build_body(&request);
+        let dynamic_headers =
+            crate::provider::attribution_headers(&self.base_url, request.session_id.as_deref());
         let response = self
             .resilience
             .send(|| {
@@ -75,6 +77,15 @@ impl Provider for OpenAiCompat {
                     .post(self.endpoint())
                     .bearer_auth(&self.api_key)
                     .json(&body);
+                for (name, value) in &dynamic_headers {
+                    if !self
+                        .extra_headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(name))
+                    {
+                        builder = builder.header(*name, value.as_str());
+                    }
+                }
                 for (name, value) in &self.extra_headers {
                     builder = builder.header(name.as_str(), value.as_str());
                 }
@@ -432,6 +443,7 @@ mod tests {
             }],
             max_tokens: Some(100),
             temperature: None,
+            session_id: None,
         };
         let body = build_body(&request);
         assert_eq!(body["messages"].as_array().unwrap().len(), 4);

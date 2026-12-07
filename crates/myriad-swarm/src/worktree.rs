@@ -136,13 +136,6 @@ impl WorktreePool {
     }
 }
 
-fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or_default()
-}
-
 fn sanitize(branch: &str) -> String {
     branch
         .chars()

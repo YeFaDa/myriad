@@ -31,7 +31,6 @@ impl AgentWorker {
             ..
         } = ctx;
         let mut prompt = prompt.into();
-        let mut last_text = String::new();
 
         loop {
             let turn = self.agent.run_turn(prompt, |_| {});
@@ -39,7 +38,7 @@ impl AgentWorker {
                 result = turn => result?,
                 _ = kill.changed() => bail!("worker killed"),
             };
-            last_text = outcome.text;
+            let last_text = outcome.text;
 
             let mut next = None;
             while let Ok(envelope) = mailbox.try_recv() {

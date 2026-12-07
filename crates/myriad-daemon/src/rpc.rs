@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use myriad_swarm::{CheckSpec, SwarmRuntime, TaskGraph, TaskStatus, Verifier};
+use myriad_swarm::{CheckSpec, SwarmRuntime, TaskStatus, Verifier};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -70,6 +70,7 @@ impl DaemonState {
         })
     }
 
+    #[allow(dead_code)]
     pub fn runtime(&self) -> &SwarmRuntime {
         &self.runtime
     }

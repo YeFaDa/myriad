@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use myriad_wire::Provider;
 use myriad_wire::providers::{Anthropic, OpenAiCompat, Responses};
 use myriad_wire::resilience::{Budget, Resilience, TokenBucket};
+use myriad_wire::{CatalogAuth, ModelInfo, Provider};
 use serde::Deserialize;
 
 /// Provider protocol family.
@@ -28,7 +28,7 @@ pub struct ProviderConfig {
     /// Environment variable holding the API key.
     pub api_key_env: String,
     pub model: String,
-    /// Extra static headers (e.g. `x-opencode-session`).
+    /// Extra static headers sent with every request (optional overrides).
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
@@ -41,27 +41,74 @@ impl ProviderConfig {
 
     /// Build with shared rate limiting, retries and token budget.
     pub fn build_with(&self, resilience: Resilience) -> anyhow::Result<Box<dyn Provider>> {
+        self.build_endpoint(self.kind, &self.base_url, resilience)
+    }
+
+    /// Resolve the wire protocol and base URL for `model_id` using a live model
+    /// catalog (auto-routing `chat-completions`, `responses`, and `messages`).
+    pub fn resolve_route(
+        &self,
+        model_id: &str,
+        catalog: &[ModelInfo],
+    ) -> anyhow::Result<(ProviderKind, String)> {
+        let Some(info) = catalog.iter().find(|m| m.id == model_id) else {
+            return Ok((self.kind, self.base_url.clone()));
+        };
+        let Some(rec) = info.recommended_api.as_deref() else {
+            return Ok((self.kind, self.base_url.clone()));
+        };
+        let kind = match rec {
+            "chat-completions" => ProviderKind::OpenAi,
+            "responses" => ProviderKind::Responses,
+            "messages" => ProviderKind::Anthropic,
+            other => anyhow::bail!(
+                "model `{model_id}` requires unsupported protocol `{other}` (supported: chat-completions, responses, messages)"
+            ),
+        };
+        let base_url = info
+            .api_endpoints
+            .get(rec)
+            .cloned()
+            .unwrap_or_else(|| self.base_url.clone());
+        Ok((kind, base_url))
+    }
+
+    /// Instantiate a provider auto-routed for `model_id` using `catalog`.
+    pub fn build_for_model(
+        &self,
+        model_id: &str,
+        catalog: &[ModelInfo],
+        resilience: Resilience,
+    ) -> anyhow::Result<(Box<dyn Provider>, ProviderKind, String)> {
+        let (kind, base_url) = self.resolve_route(model_id, catalog)?;
+        let provider = self.build_endpoint(kind, &base_url, resilience)?;
+        Ok((provider, kind, base_url))
+    }
+
+    fn build_endpoint(
+        &self,
+        kind: ProviderKind,
+        base_url: &str,
+        resilience: Resilience,
+    ) -> anyhow::Result<Box<dyn Provider>> {
         let api_key = self.api_key()?;
-        Ok(match self.kind {
+        Ok(match kind {
             ProviderKind::OpenAi => {
-                let mut provider =
-                    OpenAiCompat::new(&self.base_url, api_key).with_resilience(resilience);
+                let mut provider = OpenAiCompat::new(base_url, api_key).with_resilience(resilience);
                 for (name, value) in &self.headers {
                     provider = provider.with_header(name.clone(), value.clone());
                 }
                 Box::new(provider)
             }
             ProviderKind::Responses => {
-                let mut provider =
-                    Responses::new(&self.base_url, api_key).with_resilience(resilience);
+                let mut provider = Responses::new(base_url, api_key).with_resilience(resilience);
                 for (name, value) in &self.headers {
                     provider = provider.with_header(name.clone(), value.clone());
                 }
                 Box::new(provider)
             }
             ProviderKind::Anthropic => {
-                let mut provider =
-                    Anthropic::new(&self.base_url, api_key).with_resilience(resilience);
+                let mut provider = Anthropic::new(base_url, api_key).with_resilience(resilience);
                 for (name, value) in &self.headers {
                     provider = provider.with_header(name.clone(), value.clone());
                 }
@@ -78,6 +125,21 @@ impl ProviderConfig {
                 self.api_key_env
             )
         })
+    }
+
+    /// Fetch the live model catalog from this provider's `/models` endpoint.
+    pub async fn fetch_models(&self, resilience: &Resilience) -> anyhow::Result<Vec<ModelInfo>> {
+        let api_key = self.api_key()?;
+        let auth = match self.kind {
+            ProviderKind::Anthropic => CatalogAuth::AnthropicKey,
+            ProviderKind::OpenAi | ProviderKind::Responses => CatalogAuth::Bearer,
+        };
+        let headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Ok(myriad_wire::fetch_models(&self.base_url, &api_key, auth, &headers, resilience).await?)
     }
 }
 
@@ -232,5 +294,102 @@ token_budget = 100000
         let config = Config::load("/nonexistent/myriad/config.toml").unwrap();
         assert!(config.providers.is_empty());
         assert!(config.selected_provider().is_err());
+    }
+
+    #[test]
+    fn auto_routes_models_by_recommended_api_and_endpoint() {
+        let provider = ProviderConfig {
+            kind: ProviderKind::OpenAi,
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            api_key_env: "OPENCODE_API_KEY".into(),
+            model: "deepseek-v4.1-flash".into(),
+            headers: BTreeMap::new(),
+        };
+        let catalog = vec![
+            ModelInfo {
+                id: "deepseek-v4.1-flash".into(),
+                name: None,
+                owned_by: None,
+                recommended_api: Some("chat-completions".into()),
+                context_limit: Some(1_000_000),
+                output_limit: None,
+                reasoning_efforts: vec![],
+                api_endpoints: BTreeMap::from([(
+                    "chat-completions".into(),
+                    "https://opencode.ai/inference/go/openai/v1".into(),
+                )]),
+            },
+            ModelInfo {
+                id: "gpt-6-luna".into(),
+                name: None,
+                owned_by: None,
+                recommended_api: Some("responses".into()),
+                context_limit: Some(1_050_000),
+                output_limit: None,
+                reasoning_efforts: vec![],
+                api_endpoints: BTreeMap::from([(
+                    "responses".into(),
+                    "https://opencode.ai/inference/go/openai/v1".into(),
+                )]),
+            },
+            ModelInfo {
+                id: "claude-haiku-5-5".into(),
+                name: None,
+                owned_by: None,
+                recommended_api: Some("messages".into()),
+                context_limit: Some(1_000_000),
+                output_limit: None,
+                reasoning_efforts: vec![],
+                api_endpoints: BTreeMap::from([(
+                    "messages".into(),
+                    "https://opencode.ai/inference/go/anthropic/v1".into(),
+                )]),
+            },
+            ModelInfo {
+                id: "text-embedding-3-small".into(),
+                name: None,
+                owned_by: None,
+                recommended_api: Some("embeddings".into()),
+                context_limit: None,
+                output_limit: None,
+                reasoning_efforts: vec![],
+                api_endpoints: BTreeMap::new(),
+            },
+        ];
+
+        assert_eq!(
+            provider
+                .resolve_route("deepseek-v4.1-flash", &catalog)
+                .unwrap(),
+            (
+                ProviderKind::OpenAi,
+                "https://opencode.ai/inference/go/openai/v1".into()
+            )
+        );
+        assert_eq!(
+            provider.resolve_route("gpt-6-luna", &catalog).unwrap(),
+            (
+                ProviderKind::Responses,
+                "https://opencode.ai/inference/go/openai/v1".into()
+            )
+        );
+        assert_eq!(
+            provider
+                .resolve_route("claude-haiku-5-5", &catalog)
+                .unwrap(),
+            (
+                ProviderKind::Anthropic,
+                "https://opencode.ai/inference/go/anthropic/v1".into()
+            )
+        );
+        assert_eq!(
+            provider.resolve_route("custom-unlisted", &catalog).unwrap(),
+            (ProviderKind::OpenAi, "https://opencode.ai/zen/go/v1".into())
+        );
+        assert!(
+            provider
+                .resolve_route("text-embedding-3-small", &catalog)
+                .is_err()
+        );
     }
 }
