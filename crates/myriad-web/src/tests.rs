@@ -53,7 +53,7 @@ fn orchestrator(scripts: Vec<Vec<StreamEvent>>, dir: &Path) -> Orchestrator {
         ToolContext::new(dir),
         AgentOptions::new("test-model"),
     );
-    Orchestrator::new(agent, Guardrails::default())
+    Orchestrator::new(agent, Guardrails::default()).with_enabled(false)
 }
 
 fn state(dir: &Path, orchestrator: Option<Orchestrator>) -> Arc<Mutex<WebState>> {
@@ -298,6 +298,43 @@ async fn plan_prefix_switches_mode_and_streams_diff_events() {
         .find(|event| event["type"] == "mode")
         .unwrap();
     assert_eq!(last_mode["mode"], "plan", "plan() keeps plan mode");
+}
+
+#[tokio::test]
+async fn orch_enabled_always_routes_user_messages_to_planner() {
+    let dir = tempfile::tempdir().unwrap();
+    let planner = Arc::new(ScriptedProvider {
+        scripts: StdMutex::new(
+            vec![
+                tool_round("c1", "exit_plan_mode", r#"{"plan":"step 1"}"#),
+                text_round("handing off"),
+                text_round("planner reply 2"),
+            ]
+            .into(),
+        ),
+    });
+    let executor = Arc::new(ScriptedProvider {
+        scripts: StdMutex::new(vec![text_round("executor done")].into()),
+    });
+    let agent = Agent::new(
+        planner.clone(),
+        ToolRegistry::core(),
+        ToolContext::new(dir.path()),
+        AgentOptions::new("planner-m"),
+    );
+    let orch = Orchestrator::new(agent, Guardrails::default()).with_roles(
+        myriad_core::orchestrator::ModelSlot::new(planner, "planner-m"),
+        myriad_core::orchestrator::ModelSlot::new(executor, "executor-m"),
+    );
+    let state = state(dir.path(), Some(orch));
+
+    let (_, _, resp1) = call("POST", "/api/chat", json!({ "message": "build feature" }), &state).await;
+    assert_eq!(resp1["reply"], "executor done");
+    assert_eq!(resp1["mode"], "plan", "returns to plan mode after execute");
+
+    let (_, _, resp2) = call("POST", "/api/chat", json!({ "message": "follow up" }), &state).await;
+    assert_eq!(resp2["reply"], "planner reply 2");
+    assert_eq!(resp2["model"], "planner-m");
 }
 
 #[tokio::test]

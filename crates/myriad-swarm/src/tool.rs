@@ -25,9 +25,10 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 use crate::agent_worker::AgentWorker;
-use crate::board::Board;
+use crate::board::{Board, BoardEvent};
 use crate::mailbox::Mailbox;
 use crate::runtime::{SwarmRuntime, WorkerContext, WorkerLog};
+use crate::task::TaskStatus;
 use crate::verifier::{CheckSpec, Verifier};
 use crate::worktree::Worktree;
 
@@ -97,6 +98,129 @@ pub fn build_swarm_directive(
     lines.join("\n")
 }
 
+/// Live snapshot of one worker's metadata, session log, and diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmWorkerSnapshot {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub status: TaskStatus,
+    pub worktree: Option<String>,
+    pub paused: bool,
+    pub log: Vec<String>,
+    pub diff: String,
+}
+
+/// Live snapshot of an in-process [`SwarmTool`] run (workers + board events).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SwarmSnapshot {
+    pub workers: Vec<SwarmWorkerSnapshot>,
+    pub board: Vec<BoardEvent>,
+}
+
+/// Read-only live handle for observing an in-process [`SwarmTool`].
+#[derive(Clone)]
+pub struct SwarmMonitor {
+    runtime: Arc<SwarmRuntime>,
+    in_place_board: Arc<Board>,
+    in_place_workers: Arc<Mutex<HashMap<String, InPlaceHandle>>>,
+    worktree_models: Arc<Mutex<HashMap<String, String>>>,
+    outcomes: Arc<Mutex<HashMap<String, WorkerState>>>,
+}
+
+impl SwarmMonitor {
+    /// Capture the current workers (with session logs & diffs) and board events.
+    pub fn snapshot(&self) -> SwarmSnapshot {
+        let outcomes = self.outcomes.lock().unwrap().clone();
+        let wt_models = self.worktree_models.lock().unwrap().clone();
+        let tasks = {
+            let g = self.runtime.graph();
+            g.tasks().cloned().collect::<Vec<_>>()
+        };
+
+        let mut workers = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+
+        for task in tasks {
+            seen.insert(task.id.clone());
+            let (log, live_model, paused) = self
+                .runtime
+                .worker_log(&task.id, 0)
+                .unwrap_or_else(|| (Vec::new(), String::new(), false));
+            let model = if !live_model.is_empty() {
+                live_model
+            } else {
+                wt_models.get(&task.id).cloned().unwrap_or_default()
+            };
+            let diff = self.runtime.worker_diff(&task.id).unwrap_or_default();
+            let status = match outcomes.get(&task.id) {
+                Some(WorkerState::Failed(_)) => TaskStatus::Failed,
+                Some(WorkerState::Done(_)) if task.status != TaskStatus::Merged => {
+                    TaskStatus::Waiting
+                }
+                Some(WorkerState::Running) => TaskStatus::Running,
+                _ => task.status,
+            };
+            workers.push(SwarmWorkerSnapshot {
+                id: task.id,
+                title: task.title,
+                model,
+                status,
+                worktree: task.worktree,
+                paused,
+                log,
+                diff,
+            });
+        }
+
+        let in_place_items: Vec<(String, String, String, Vec<String>)> = {
+            let map = self.in_place_workers.lock().unwrap();
+            map.iter()
+                .map(|(id, handle)| {
+                    (
+                        id.clone(),
+                        handle.title.clone(),
+                        handle.model.clone(),
+                        handle.log.snapshot(0),
+                    )
+                })
+                .collect()
+        };
+        for (id, title, model, log) in in_place_items {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let status = match outcomes.get(&id) {
+                Some(WorkerState::Running) => TaskStatus::Running,
+                Some(WorkerState::Done(_)) => TaskStatus::Merged,
+                Some(WorkerState::Failed(_)) => TaskStatus::Failed,
+                None => TaskStatus::Pending,
+            };
+            workers.push(SwarmWorkerSnapshot {
+                id,
+                title,
+                model,
+                status,
+                worktree: Some("in-place".into()),
+                paused: false,
+                log,
+                diff: String::new(),
+            });
+        }
+
+        workers.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut board = self.runtime.board_delta(0);
+        board.extend(self.in_place_board.delta(0));
+        board.sort_by_key(|e| e.seq);
+        for (idx, event) in board.iter_mut().enumerate() {
+            event.seq = (idx + 1) as u64;
+        }
+
+        SwarmSnapshot { workers, board }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum WorkerState {
     Running,
@@ -105,6 +229,8 @@ enum WorkerState {
 }
 
 struct InPlaceHandle {
+    title: String,
+    model: String,
     kill: watch::Sender<bool>,
     mailbox: Mailbox,
     log: WorkerLog,
@@ -126,6 +252,7 @@ pub struct SwarmTool {
     runtime: Arc<SwarmRuntime>,
     in_place_board: Arc<Board>,
     in_place_workers: Arc<Mutex<HashMap<String, InPlaceHandle>>>,
+    worktree_models: Arc<Mutex<HashMap<String, String>>>,
     outcomes: Arc<Mutex<HashMap<String, WorkerState>>>,
 }
 
@@ -151,8 +278,20 @@ impl SwarmTool {
             runtime,
             in_place_board: Arc::new(Board::new()),
             in_place_workers: Arc::new(Mutex::new(HashMap::new())),
+            worktree_models: Arc::new(Mutex::new(HashMap::new())),
             outcomes: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Return a cloneable [`SwarmMonitor`] for live UI observation.
+    pub fn monitor(&self) -> SwarmMonitor {
+        SwarmMonitor {
+            runtime: Arc::clone(&self.runtime),
+            in_place_board: Arc::clone(&self.in_place_board),
+            in_place_workers: Arc::clone(&self.in_place_workers),
+            worktree_models: Arc::clone(&self.worktree_models),
+            outcomes: Arc::clone(&self.outcomes),
+        }
     }
 
     /// Attach a cross-provider / auto-routed model resolver for spawned workers.
@@ -264,9 +403,12 @@ impl SwarmTool {
         let (_model_tx, model_rx) = watch::channel(agent.model().to_string());
         let log = WorkerLog::default();
 
+        let title: String = prompt.chars().take(60).collect();
         self.in_place_workers.lock().unwrap().insert(
             task_id.clone(),
             InPlaceHandle {
+                title,
+                model: model_label.clone(),
                 kill: kill_tx,
                 mailbox,
                 log: log.clone(),
@@ -341,6 +483,10 @@ impl SwarmTool {
         }
         let branch = format!("worker/{task_id}");
         let model_label = slot.display_label();
+        self.worktree_models
+            .lock()
+            .unwrap()
+            .insert(task_id.clone(), model_label.clone());
         let profile_dirs = self.profile_dirs.clone();
         let outcomes = Arc::clone(&self.outcomes);
         let id_for_outcome = task_id.clone();
@@ -583,12 +729,21 @@ impl Tool for SwarmTool {
                     return ToolResult::error("`steer` requires `instruction`");
                 };
                 let mut delivered = self.runtime.steer(task_id, instruction);
+                let mut is_in_place = false;
                 if !delivered
                     && let Some(handle) = self.in_place_workers.lock().unwrap().get(task_id)
                 {
                     delivered = handle.mailbox.steer(task_id, "lead", instruction) > 0;
+                    is_in_place = delivered;
                 }
                 if delivered {
+                    if is_in_place {
+                        self.in_place_board.publish(
+                            "worker.steer",
+                            Some(task_id),
+                            format!("lead → {task_id}: {instruction}"),
+                        );
+                    }
                     ToolResult::ok(format!("steered `{task_id}`"))
                 } else {
                     ToolResult::error(format!("no running worker `{task_id}`"))
@@ -869,5 +1024,49 @@ mod tests {
         let req = switched.requests.lock().unwrap();
         assert_eq!(req[0].model, "new-live-model");
         assert_eq!(req[0].reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn swarm_monitor_captures_workers_logs_and_board_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let prov = Arc::new(Scripted {
+            scripts: Mutex::new(
+                vec![vec![
+                    StreamEvent::TextDelta {
+                        text: "scout result".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: myriad_wire::StopReason::EndTurn,
+                        usage: Usage::default(),
+                    },
+                ]]
+                .into(),
+            ),
+            requests: Mutex::new(Vec::new()),
+        });
+        let plan_flag = Arc::new(AtomicBool::new(true));
+        let tool = SwarmTool::new(dir.path(), prov, "deepseek-chat", vec![], plan_flag).unwrap();
+        let monitor = tool.monitor();
+        let ctx = ToolContext::new(dir.path());
+
+        let res = tool
+            .run(
+                &ctx,
+                json!({ "action": "spawn", "task_id": "scout-1", "prompt": "inspect src" }),
+            )
+            .await;
+        assert!(!res.is_error, "{}", res.content);
+
+        let wait = tool
+            .run(&ctx, json!({ "action": "wait", "timeout_secs": 5 }))
+            .await;
+        assert!(!wait.is_error);
+
+        let snap = monitor.snapshot();
+        assert_eq!(snap.workers.len(), 1);
+        assert_eq!(snap.workers[0].id, "scout-1");
+        assert_eq!(snap.workers[0].model, "deepseek-chat");
+        assert!(!snap.workers[0].log.is_empty());
+        assert!(!snap.board.is_empty());
     }
 }

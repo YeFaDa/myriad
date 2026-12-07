@@ -627,6 +627,43 @@ impl Orchestrator {
         self.pending_review_note = None;
         self.set_mode(Mode::Execute);
     }
+
+    /// Ensure every new user message in `/orch` mode starts on the Planner model,
+    /// clearing any stale `<plan_review>` except an immediate post-interrupt review.
+    pub fn begin_user_turn(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        if self.pending_review_reason.as_deref() != Some("user_interrupt") {
+            self.pending_review_reason = None;
+            self.pending_review_note = None;
+        }
+        self.mode = Mode::Plan;
+        self.apply_mode();
+    }
+
+    /// Immediately return to Planner when the user interrupts an in-flight turn.
+    pub fn on_user_interrupt(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        if self.mode == Mode::Execute {
+            self.pending_review_reason = Some("user_interrupt".into());
+            self.pending_review_note = Some(
+                "The user interrupted execution mid-turn. Inspect what was already completed, address the user's new message, and either answer directly or hand off an updated continuation plan via `exit_plan_mode`.".into(),
+            );
+        }
+        self.set_mode(Mode::Plan);
+    }
+
+    /// Return idle `/orch` state back to Planner after execution completes so
+    /// subsequent messages never land on the cheaper Executor model.
+    pub fn finish_user_turn(&mut self) {
+        if self.enabled && self.mode == Mode::Execute {
+            self.mode = Mode::Plan;
+            self.apply_mode();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -998,5 +1035,81 @@ mod tests {
         assert_eq!(live.read().unwrap().model, "exec-a");
         orch.set_mode(Mode::Plan);
         assert_eq!(live.read().unwrap().model, "planner-b");
+    }
+
+    #[tokio::test]
+    async fn orch_user_turn_and_interrupt_always_land_on_planner() {
+        let dir = tempfile::tempdir().unwrap();
+        let planner_prov = Arc::new(ScriptedProvider::new(
+            "planner",
+            vec![
+                // Turn 1: planner hands off to executor (tool_call + post-tool text)
+                tool_round("c1", EXIT_PLAN_MODE, r#"{"plan":"edit main.rs"}"#),
+                text_round("handing off"),
+                // Turn 2: next user message starts on planner again
+                text_round("planner answered directly"),
+                // Turn 3: after user_interrupt, planner sees <plan_review reason="user_interrupt">
+                text_round("handled interrupt"),
+                // Turn 4: stale interrupt review is cleared
+                text_round("clean turn"),
+            ],
+        ));
+        let executor_prov = Arc::new(ScriptedProvider::new(
+            "executor",
+            vec![text_round("executor finished")],
+        ));
+
+        let agent = Agent::new(
+            planner_prov.clone(),
+            ToolRegistry::core(),
+            ToolContext::new(dir.path()),
+            AgentOptions::new("planner-m"),
+        );
+        let mut orch = Orchestrator::new(agent, Guardrails::default()).with_roles(
+            ModelSlot::new(planner_prov.clone(), "planner-m"),
+            ModelSlot::new(executor_prov.clone(), "executor-m"),
+        );
+
+        // Turn 1: user message -> Planner -> exit_plan_mode -> Executor -> finish_user_turn
+        orch.begin_user_turn();
+        assert_eq!(orch.mode(), Mode::Plan);
+        assert_eq!(orch.agent().model(), "planner-m");
+        orch.turn("implement X", |_| {}).await.unwrap();
+        assert_eq!(orch.take_last_handoff(), Some(Mode::Execute));
+        assert_eq!(orch.agent().model(), "executor-m");
+        orch.turn("execute", |_| {}).await.unwrap();
+        orch.finish_user_turn();
+        assert_eq!(orch.mode(), Mode::Plan);
+        assert_eq!(orch.agent().model(), "planner-m");
+
+        // Turn 2: next user message hits Planner, NOT Executor
+        orch.begin_user_turn();
+        let out2 = orch.turn("why did you do that?", |_| {}).await.unwrap();
+        assert_eq!(out2.text, "planner answered directly");
+        assert_eq!(executor_prov.requests.lock().unwrap().len(), 1);
+
+        // Simulate mid-execution interrupt -> must return to Planner with user_interrupt review
+        orch.set_mode(Mode::Execute);
+        assert_eq!(orch.agent().model(), "executor-m");
+        orch.on_user_interrupt();
+        assert_eq!(orch.mode(), Mode::Plan);
+        assert_eq!(orch.agent().model(), "planner-m");
+
+        orch.begin_user_turn();
+        orch.turn("stop and check tests instead", |_| {}).await.unwrap();
+        {
+            let reqs = planner_prov.requests.lock().unwrap();
+            let sys = reqs.last().unwrap().system.as_deref().unwrap();
+            assert!(sys.contains("reason=\"user_interrupt\""), "{sys}");
+        }
+
+        // Subsequent turn clears the consumed user_interrupt review
+        orch.begin_user_turn();
+        orch.turn("next question", |_| {}).await.unwrap();
+        {
+            let reqs = planner_prov.requests.lock().unwrap();
+            let sys = reqs.last().unwrap().system.as_deref().unwrap();
+            assert!(!sys.contains("<plan_review"), "{sys}");
+        }
     }
 }

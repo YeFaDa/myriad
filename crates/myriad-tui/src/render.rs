@@ -12,7 +12,7 @@ use ratatui::widgets::{
 
 use crate::app::{
     App, EFFORT_LEVELS, Focus, HitAction, Item, LOGIN_PROVIDERS, Modal, NoticeLevel, PickerTarget,
-    ToolState, WorkerView,
+    ScrollZone, ToolState, WorkerView,
 };
 use crate::diff::highlight_diff;
 use crate::theme;
@@ -29,15 +29,17 @@ const SPINNER: [&str; 10] = [
     "\u{2807}", "\u{280f}",
 ];
 
-/// Clickable terminal regions recorded during each render pass.
+/// Clickable terminal regions and scrollable zones recorded during each render pass.
 #[derive(Debug, Default)]
 pub struct HitMap {
     entries: Vec<(Rect, HitAction)>,
+    scroll_zones: Vec<(Rect, ScrollZone)>,
 }
 
 impl HitMap {
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.scroll_zones.clear();
     }
 
     pub fn push(&mut self, rect: Rect, action: HitAction) {
@@ -46,10 +48,23 @@ impl HitMap {
         }
     }
 
+    pub fn push_scroll_zone(&mut self, rect: Rect, zone: ScrollZone) {
+        if rect.width > 0 && rect.height > 0 {
+            self.scroll_zones.push((rect, zone));
+        }
+    }
+
     pub fn hit(&self, col: u16, row: u16) -> Option<HitAction> {
         self.entries.iter().rev().find_map(|(r, action)| {
             (col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height)
                 .then(|| action.clone())
+        })
+    }
+
+    pub fn scroll_zone(&self, col: u16, row: u16) -> Option<ScrollZone> {
+        self.scroll_zones.iter().rev().find_map(|(r, zone)| {
+            (col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height)
+                .then_some(*zone)
         })
     }
 }
@@ -84,7 +99,7 @@ pub fn draw_with_hits(frame: &mut Frame, app: &App, hits: &mut HitMap) {
         let columns =
             Layout::horizontal([Constraint::Min(24), Constraint::Length(RAIL_WIDTH)]).split(rows[0]);
         draw_transcript(frame, app, columns[0]);
-        draw_rail(frame, app, columns[1]);
+        draw_rail(frame, app, columns[1], hits);
     } else {
         draw_transcript(frame, app, rows[0]);
     }
@@ -504,7 +519,7 @@ fn indent(line: Line<'static>) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_rail(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_rail(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     let block = Block::default()
         .borders(Borders::LEFT)
         .border_style(Style::default().fg(theme::BORDER))
@@ -514,36 +529,55 @@ fn draw_rail(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(block, area);
 
     if app.rail.inspector {
-        draw_inspector(frame, app, inner);
+        draw_inspector(frame, app, inner, hits);
         return;
     }
 
-    let rows = Layout::vertical([Constraint::Min(4), Constraint::Length(8)]).split(inner);
-    draw_workers(frame, app, rows[0]);
-    draw_board(frame, app, rows[1]);
+    let rows =
+        Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(inner);
+    draw_workers(frame, app, rows[0], hits);
+    draw_board(frame, app, rows[1], hits);
 }
 
-fn draw_workers(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_workers(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     let running = app
         .rail
         .workers
         .iter()
         .filter(|worker| worker.status == crate::app::WorkerStatus::Running)
         .count();
+    let header_note = if app.rail.workers.is_empty() {
+        format!("  0 tasks")
+    } else {
+        format!(
+            "  {} tasks \u{00b7} {running} run \u{00b7} click",
+            app.rail.workers.len()
+        )
+    };
     let header = Line::from(vec![
         Span::styled("SWARM", theme::bold(theme::muted())),
-        Span::styled(
-            format!("  {} tasks \u{00b7} {running} running", app.rail.workers.len()),
-            theme::dim(),
-        ),
+        Span::styled(header_note, theme::dim()),
     ]);
 
+    let max_rows = area.height.saturating_sub(1) as usize;
     let rows: Vec<ListItem> = app
         .rail
         .workers
         .iter()
         .enumerate()
-        .map(|(index, worker)| worker_row(worker, index == app.rail.selected, app.focus))
+        .take(max_rows)
+        .map(|(index, worker)| {
+            hits.push(
+                Rect {
+                    x: area.x,
+                    y: area.y + 1 + index as u16,
+                    width: area.width,
+                    height: 1,
+                },
+                HitAction::SelectWorker(index),
+            );
+            worker_row(worker, index == app.rail.selected, app.focus)
+        })
         .collect();
 
     let mut items = vec![ListItem::new(header)];
@@ -576,6 +610,13 @@ fn worker_row(worker: &WorkerView, selected: bool, focus: Focus) -> ListItem<'st
     if worker.paused {
         spans.push(Span::styled(" paused", Style::default().fg(theme::PLAN)));
     }
+    if !worker.model.is_empty() {
+        let short_model = worker.model.rsplit('/').next().unwrap_or(&worker.model);
+        spans.push(Span::styled(
+            format!(" ({})", truncate_str(short_model, 14)),
+            theme::dim(),
+        ));
+    }
     let title = if worker.title.is_empty() {
         worker.last_message.clone()
     } else {
@@ -596,43 +637,71 @@ fn worker_row(worker: &WorkerView, selected: bool, focus: Focus) -> ListItem<'st
     item
 }
 
-fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
-    let mut lines = vec![Line::from(Span::styled(
-        "BOARD",
-        theme::bold(theme::muted()),
-    ))];
-    let height = area.height.saturating_sub(1) as usize;
-    let events: Vec<_> = app.rail.board.iter().rev().take(height).rev().collect();
-    if events.is_empty() {
-        lines.push(Line::from(Span::styled("no events", theme::dim())));
+fn draw_board(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
+    hits.push_scroll_zone(area, ScrollZone::RailBoard);
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
+
+    let mut hdr_spans = vec![
+        Span::styled("BOARD", theme::bold(theme::muted())),
+        Span::styled(format!("  {}", app.rail.board.len()), theme::dim()),
+    ];
+    if app.rail.board_scroll > 0 {
+        hdr_spans.push(Span::styled(
+            format!("  \u{2191}{}", app.rail.board_scroll),
+            theme::accent(),
+        ));
+    } else if !app.rail.board.is_empty() {
+        hdr_spans.push(Span::styled("  \u{00b7} wheel", theme::dim()));
     }
-    for event in events {
-        lines.push(Line::from(vec![
-            Span::styled(format!("{:>4} ", event.seq), theme::dim()),
-            Span::styled(
-                format!("{} ", event.kind),
-                theme::status_style(board_kind_status(&event.kind)),
-            ),
-            Span::styled(event.message.clone(), theme::muted()),
-        ]));
+    frame.render_widget(Paragraph::new(Line::from(hdr_spans)), rows[0]);
+
+    if app.rail.board.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled("no events", theme::dim()))),
+            rows[1],
+        );
+        return;
     }
-    frame.render_widget(Paragraph::new(lines), area);
+
+    let raw_lines: Vec<Line<'static>> = app
+        .rail
+        .board
+        .iter()
+        .map(|event| {
+            Line::from(vec![
+                Span::styled(format!("{:>3} ", event.seq), theme::dim()),
+                Span::styled(
+                    format!("{} ", event.kind),
+                    theme::status_style(board_kind_status(&event.kind)),
+                ),
+                Span::styled(event.message.clone(), theme::muted()),
+            ])
+        })
+        .collect();
+    let wrapped = wrap_lines(&raw_lines, rows[1].width.max(1) as usize);
+    let view_h = rows[1].height as usize;
+    let max_scroll = wrapped.len().saturating_sub(view_h);
+    let offset = max_scroll.saturating_sub(app.rail.board_scroll.min(max_scroll));
+    frame.render_widget(
+        Paragraph::new(Text::from(wrapped)).scroll((offset as u16, 0)),
+        rows[1],
+    );
 }
 
 fn board_kind_status(kind: &str) -> &'static str {
     match kind {
         "worker.spawned" => "running",
-        "verify.merged" => "merged",
-        "verify.failed" | "worker.killed" => "failed",
+        "verify.merged" | "worker.done" => "merged",
+        "verify.failed" | "worker.killed" | "worker.failed" => "failed",
         _ => "pending",
     }
 }
 
-fn draw_inspector(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_inspector(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     let rows = Layout::vertical([
         Constraint::Length(6),
-        Constraint::Min(4),
-        Constraint::Length(8),
+        Constraint::Percentage(38),
+        Constraint::Min(5),
     ])
     .split(area);
 
@@ -644,16 +713,49 @@ fn draw_inspector(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let header = vec![
-        Line::from(vec![
-            Span::styled("\u{25cf} ", theme::status_style(worker.status.label())),
-            Span::styled(worker.id.clone(), theme::bold(theme::text())),
-            Span::styled(
-                format!("  {}", worker.status.label()),
-                theme::status_style(worker.status.label()),
-            ),
-        ]),
-        Line::from(vec![
+    let header_rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(rows[0]);
+
+    // Row 0: status + id + clickable "← back"
+    let back_label = "\u{2190} back";
+    let back_w = width_of(back_label) as u16;
+    if header_rows[0].width > back_w + 4 {
+        hits.push(
+            Rect {
+                x: header_rows[0].x + header_rows[0].width - back_w,
+                y: header_rows[0].y,
+                width: back_w,
+                height: 1,
+            },
+            HitAction::CloseInspector,
+        );
+    }
+    let mut top_spans = vec![
+        Span::styled("\u{25cf} ", theme::status_style(worker.status.label())),
+        Span::styled(worker.id.clone(), theme::bold(theme::text())),
+        Span::styled(
+            format!("  {}", worker.status.label()),
+            theme::status_style(worker.status.label()),
+        ),
+    ];
+    let top_used: usize = top_spans.iter().map(|s| width_of(&s.content)).sum();
+    if header_rows[0].width as usize > top_used + back_w as usize {
+        top_spans.push(Span::raw(
+            " ".repeat(header_rows[0].width as usize - top_used - back_w as usize),
+        ));
+        top_spans.push(Span::styled(back_label, theme::accent()));
+    }
+    frame.render_widget(Paragraph::new(Line::from(top_spans)), header_rows[0]);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
             Span::styled("model  ", theme::dim()),
             Span::styled(
                 if worker.model.is_empty() {
@@ -663,25 +765,44 @@ fn draw_inspector(frame: &mut Frame, app: &App, area: Rect) {
                 },
                 theme::muted(),
             ),
-        ]),
-        Line::from(vec![
+        ])),
+        header_rows[1],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
             Span::styled("worktree  ", theme::dim()),
             Span::styled(
                 worker.worktree.clone().unwrap_or_else(|| "-".into()),
                 theme::muted(),
             ),
-        ]),
-        Line::from(Span::styled(
-            "s steer \u{00b7} p pause \u{00b7} m model",
-            theme::dim(),
-        )),
-        Line::from(Span::styled(
-            "v verify \u{00b7} x kill \u{00b7} esc back",
-            theme::dim(),
-        )),
-        Line::from(""),
-    ];
-    frame.render_widget(Paragraph::new(header), rows[0]);
+        ])),
+        header_rows[2],
+    );
+
+    render_hint_row(
+        frame,
+        header_rows[3],
+        &[
+            ("s steer", theme::dim(), None),
+            (" \u{00b7} ", theme::dim(), None),
+            ("p pause", theme::dim(), Some(HitAction::RailPauseToggle)),
+            (" \u{00b7} ", theme::dim(), None),
+            ("m model", theme::dim(), Some(HitAction::RailCycleModel)),
+        ],
+        hits,
+    );
+    render_hint_row(
+        frame,
+        header_rows[4],
+        &[
+            ("v verify", theme::dim(), Some(HitAction::RailVerify)),
+            (" \u{00b7} ", theme::dim(), None),
+            ("x kill", theme::dim(), Some(HitAction::RailKill)),
+            (" \u{00b7} ", theme::dim(), None),
+            ("esc back", theme::accent(), Some(HitAction::CloseInspector)),
+        ],
+        hits,
+    );
 
     let mut diff_lines = vec![Line::from(Span::styled("DIFF", theme::bold(theme::muted())))];
     if app.rail.diff.trim().is_empty() {
@@ -692,16 +813,44 @@ fn draw_inspector(frame: &mut Frame, app: &App, area: Rect) {
     }
     frame.render_widget(Paragraph::new(diff_lines), rows[1]);
 
-    let mut log_lines = vec![Line::from(Span::styled("STREAM", theme::bold(theme::muted())))];
-    let height = rows[2].height.saturating_sub(1) as usize;
-    let tail: Vec<&String> = app.rail.log.iter().rev().take(height).rev().collect();
-    if tail.is_empty() {
-        log_lines.push(Line::from(Span::styled("no output yet", theme::dim())));
+    // Session / stream history with wheel scroll
+    hits.push_scroll_zone(rows[2], ScrollZone::RailStream);
+    let stream_rows = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(rows[2]);
+    let mut stream_hdr = vec![
+        Span::styled("SESSION", theme::bold(theme::muted())),
+        Span::styled(format!("  {} lines", app.rail.log.len()), theme::dim()),
+    ];
+    if app.rail.log_scroll > 0 {
+        stream_hdr.push(Span::styled(
+            format!("  \u{2191}{}", app.rail.log_scroll),
+            theme::accent(),
+        ));
+    } else if !app.rail.log.is_empty() {
+        stream_hdr.push(Span::styled("  \u{00b7} wheel", theme::dim()));
     }
-    for line in tail {
-        log_lines.push(Line::from(Span::styled(line.clone(), theme::muted())));
+    frame.render_widget(Paragraph::new(Line::from(stream_hdr)), stream_rows[0]);
+
+    if app.rail.log.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled("no output yet", theme::dim()))),
+            stream_rows[1],
+        );
+    } else {
+        let raw: Vec<Line<'static>> = app
+            .rail
+            .log
+            .iter()
+            .map(|line| Line::from(Span::styled(line.clone(), theme::muted())))
+            .collect();
+        let wrapped = wrap_lines(&raw, stream_rows[1].width.max(1) as usize);
+        let view_h = stream_rows[1].height as usize;
+        let max_scroll = wrapped.len().saturating_sub(view_h);
+        let offset = max_scroll.saturating_sub(app.rail.log_scroll.min(max_scroll));
+        frame.render_widget(
+            Paragraph::new(Text::from(wrapped)).scroll((offset as u16, 0)),
+            stream_rows[1],
+        );
     }
-    frame.render_widget(Paragraph::new(log_lines), rows[2]);
 }
 
 /// Lay out `text` into display-width-bounded lines without stripping trailing
@@ -752,7 +901,7 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     let planning = app.mode == "plan";
     let rule_style = if !focused {
         Style::default().fg(theme::BORDER)
-    } else if planning && app.rail.steer_target().is_none() {
+    } else if planning && app.orch_summary.is_none() && app.rail.steer_target().is_none() {
         Style::default().fg(theme::PLAN)
     } else {
         theme::dim()
@@ -881,14 +1030,50 @@ fn draw_palette(frame: &mut Frame, app: &App, composer: Rect, hits: &mut HitMap)
     };
 
     frame.render_widget(Clear, area);
+    let apply_hint = " \u{21b5} apply ";
+    let esc_hint = " esc close ";
+    let bottom_hints = Line::from(vec![
+        Span::styled(apply_hint, theme::accent()),
+        Span::styled("\u{00b7}", theme::dim()),
+        Span::styled(esc_hint, theme::muted()),
+    ])
+    .right_aligned();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::BORDER))
         .title(Span::styled(app.palette_title(), theme::muted()))
+        .title_bottom(bottom_hints)
         .style(Style::default().bg(theme::MODAL_BG));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+
+    let bottom_y = area.y + area.height.saturating_sub(1);
+    let esc_w = width_of(esc_hint) as u16;
+    let apply_w = width_of(apply_hint) as u16;
+    let right_edge = area.x + area.width.saturating_sub(1);
+    if right_edge > area.x + esc_w + apply_w + 1 {
+        let esc_x = right_edge - esc_w;
+        let apply_x = esc_x - 1 - apply_w;
+        hits.push(
+            Rect {
+                x: apply_x,
+                y: bottom_y,
+                width: apply_w,
+                height: 1,
+            },
+            HitAction::ConfirmPalette,
+        );
+        hits.push(
+            Rect {
+                x: esc_x,
+                y: bottom_y,
+                width: esc_w,
+                height: 1,
+            },
+            HitAction::CloseOverlay,
+        );
+    }
 
     let list_height = inner.height.max(1) as usize;
     let start = selected
@@ -1163,12 +1348,21 @@ fn draw_model_picker(
         frame.render_widget(List::new(items), rows[3]);
     }
 
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            "tab target \u{00b7} \u{2190}\u{2192} effort \u{00b7} \u{2191}\u{2193} select \u{00b7} \u{21b5} apply \u{00b7} esc close",
-            theme::dim(),
-        ))),
+    render_hint_row(
+        frame,
         rows[4],
+        &[
+            ("tab target", theme::dim(), Some(HitAction::CyclePickerTarget)),
+            (" \u{00b7} ", theme::dim(), None),
+            ("\u{2190}\u{2192} effort", theme::dim(), Some(HitAction::CycleEffort)),
+            (" \u{00b7} ", theme::dim(), None),
+            ("\u{2191}\u{2193} select", theme::dim(), None),
+            (" \u{00b7} ", theme::dim(), None),
+            ("\u{21b5} apply", theme::accent(), Some(HitAction::ConfirmModal)),
+            (" \u{00b7} ", theme::dim(), None),
+            ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
+        ],
+        hits,
     );
 
     let cursor_x = rows[1].x + width_of("Filter: ") as u16 + width_of(query) as u16;
@@ -1176,6 +1370,33 @@ fn draw_model_picker(
         cursor_x.min(rows[1].x + rows[1].width.saturating_sub(1)),
         rows[1].y,
     ));
+}
+
+fn render_hint_row(
+    frame: &mut Frame,
+    row: Rect,
+    segments: &[(&str, Style, Option<HitAction>)],
+    hits: &mut HitMap,
+) {
+    let mut x = row.x;
+    let mut spans = Vec::with_capacity(segments.len());
+    for (text, style, action) in segments {
+        let w = width_of(text) as u16;
+        if let Some(act) = action {
+            hits.push(
+                Rect {
+                    x,
+                    y: row.y,
+                    width: w,
+                    height: 1,
+                },
+                act.clone(),
+            );
+        }
+        x = x.saturating_add(w);
+        spans.push(Span::styled((*text).to_string(), *style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), row);
 }
 
 fn slot_matches_model(slot_label: &str, model_id: &str) -> bool {
@@ -1264,12 +1485,28 @@ fn draw_login_modal(
         Line::from(""),
         Line::from(vec![Span::styled("API Key:  ", theme::dim()), masked]),
         Line::from(""),
-        Line::from(Span::styled(
-            "tab provider \u{00b7} \u{21b5} save & connect \u{00b7} esc close",
-            theme::dim(),
-        )),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
+
+    if inner.height > 6 {
+        render_hint_row(
+            frame,
+            Rect {
+                x: inner.x,
+                y: inner.y + 6,
+                width: inner.width,
+                height: 1,
+            },
+            &[
+                ("tab provider", theme::dim(), Some(HitAction::CycleLoginProvider)),
+                (" \u{00b7} ", theme::dim(), None),
+                ("\u{21b5} save & connect", theme::accent(), Some(HitAction::ConfirmModal)),
+                (" \u{00b7} ", theme::dim(), None),
+                ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
+            ],
+            hits,
+        );
+    }
 
     if inner.height > 4 {
         let cursor_x = inner.x + width_of("API Key:  ") as u16 + key_dots as u16;
@@ -1301,34 +1538,53 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     let mut spans = vec![Span::styled(" ", theme::dim())];
     let mut x = area.x + 1;
 
-    // Clickable Permission pill (Shift+Tab)
-    let perm_label = if planning {
-        " PLAN\u{00b7}RO "
+    // Left pill: ORCH badge in /orch mode, or clickable Permission pill (Shift+Tab) in manual mode
+    if orch_on {
+        let orch_label = " ORCH ";
+        let orch_w = width_of(orch_label) as u16;
+        hits.push(
+            Rect {
+                x,
+                y: area.y,
+                width: orch_w,
+                height: 1,
+            },
+            HitAction::OpenModelPicker(default_target),
+        );
+        x += orch_w;
+        spans.push(Span::styled(
+            orch_label,
+            theme::pill(ratatui::style::Color::Black, theme::ACCENT),
+        ));
     } else {
-        " EXEC\u{00b7}RW "
-    };
-    let perm_w = width_of(perm_label) as u16;
-    hits.push(
-        Rect {
-            x,
-            y: area.y,
-            width: perm_w,
-            height: 1,
-        },
-        HitAction::ToggleMode,
-    );
-    x += perm_w;
-    spans.push(if planning {
-        Span::styled(
-            perm_label,
-            theme::pill(ratatui::style::Color::Black, theme::PLAN),
-        )
-    } else {
-        Span::styled(
-            perm_label,
-            theme::pill(ratatui::style::Color::Black, theme::RUNNING),
-        )
-    });
+        let perm_label = if planning {
+            " PLAN\u{00b7}RO "
+        } else {
+            " EXEC\u{00b7}RW "
+        };
+        let perm_w = width_of(perm_label) as u16;
+        hits.push(
+            Rect {
+                x,
+                y: area.y,
+                width: perm_w,
+                height: 1,
+            },
+            HitAction::ToggleMode,
+        );
+        x += perm_w;
+        spans.push(if planning {
+            Span::styled(
+                perm_label,
+                theme::pill(ratatui::style::Color::Black, theme::PLAN),
+            )
+        } else {
+            Span::styled(
+                perm_label,
+                theme::pill(ratatui::style::Color::Black, theme::RUNNING),
+            )
+        });
+    }
 
     // Clickable Agent badge (Tab)
     let agent_label = format!(" Agent:{agent_name}");
@@ -1348,9 +1604,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     // Clickable Model / [ORCH] slots
     if orch_on {
         if let Some(summary) = &app.orch_summary {
-            let prefix = "  [ORCH] ";
+            let prefix = "  \u{00b7}  ";
             x += width_of(prefix) as u16;
-            spans.push(Span::styled(prefix, theme::muted()));
+            spans.push(Span::styled(prefix, theme::dim()));
             if let Some((plan_part, exec_part)) = summary.split_once(" | ") {
                 let plan_w = width_of(plan_part) as u16;
                 hits.push(
@@ -1461,9 +1717,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
             right_segments.push(("verbose \u{00b7} ".to_string(), theme::dim(), None));
         }
         right_segments.push((
-            "\u{21e7}Tab mode".to_string(),
+            "^B swarm".to_string(),
             theme::dim(),
-            Some(HitAction::ToggleMode),
+            Some(HitAction::ToggleRail),
         ));
         right_segments.push((" \u{00b7} ".to_string(), theme::dim(), None));
         right_segments.push((
@@ -1567,8 +1823,22 @@ fn draw_help(frame: &mut Frame, area: Rect, hits: &mut HitMap) {
     )));
 
     let width = inner.width as usize;
+    let wrapped_help = wrap_lines(&lines, width);
+    if let Some(close_row) = wrapped_help.len().checked_sub(1)
+        && (close_row as u16) < inner.height
+    {
+        hits.push(
+            Rect {
+                x: inner.x,
+                y: inner.y + close_row as u16,
+                width: inner.width,
+                height: 1,
+            },
+            HitAction::CloseOverlay,
+        );
+    }
     frame.render_widget(
-        Paragraph::new(Text::from(wrap_lines(&lines, width))).alignment(Alignment::Left),
+        Paragraph::new(Text::from(wrapped_help)).alignment(Alignment::Left),
         inner,
     );
 }
@@ -1797,5 +2067,120 @@ mod tests {
             app.handle_hit(hits.hit(row2_hit.0, row2_hit.1).unwrap()),
             Some(crate::Effect::SelectModel("claude-sonnet-4-5".into()))
         );
+
+        // Login modal: clicking "↵ save & connect" submits Effect::Login, clicking "esc close" closes it
+        app.open_login_modal();
+        app.handle_key(crate::UiKey::Char('s'));
+        app.handle_key(crate::UiKey::Char('k'));
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+        let save_pos = (0..24)
+            .find_map(|y| (0..110).find_map(|x| matches!(hits.hit(x, y), Some(HitAction::ConfirmModal)).then_some((x, y))))
+            .expect("save & connect hit target");
+        let esc_pos = (0..24)
+            .find_map(|y| (0..110).find_map(|x| matches!(hits.hit(x, y), Some(HitAction::CloseOverlay)).then_some((x, y))))
+            .expect("esc close hit target");
+        assert_eq!(
+            app.handle_hit(hits.hit(save_pos.0, save_pos.1).unwrap()),
+            Some(crate::Effect::Login {
+                provider: "deepseek".into(),
+                key: "sk".into(),
+            })
+        );
+        app.handle_hit(hits.hit(esc_pos.0, esc_pos.1).unwrap());
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn swarm_panel_supports_clicking_worker_to_inspect_and_scrolling_board() {
+        use myriad_swarm::{BoardEvent, SwarmSnapshot, SwarmWorkerSnapshot, TaskStatus};
+
+        let mut app = App::new("/ws", "deepseek-chat");
+        app.rail.ingest_snapshot(SwarmSnapshot {
+            workers: vec![SwarmWorkerSnapshot {
+                id: "scout-1".into(),
+                title: "inspect auth".into(),
+                model: "deepseek-chat".into(),
+                status: TaskStatus::Merged,
+                worktree: Some("in-place".into()),
+                paused: false,
+                log: vec!["line 1".into(), "line 2".into(), "line 3".into()],
+                diff: String::new(),
+            }],
+            board: vec![
+                BoardEvent {
+                    seq: 1,
+                    kind: "worker.spawned".into(),
+                    task_id: Some("scout-1".into()),
+                    message: "started".into(),
+                },
+                BoardEvent {
+                    seq: 2,
+                    kind: "worker.steer".into(),
+                    task_id: Some("scout-1".into()),
+                    message: "lead -> scout-1: check jwt".into(),
+                },
+            ],
+        });
+        assert!(app.rail.visible);
+
+        let mut hits = HitMap::default();
+        let backend = TestBackend::new(120, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+
+        // Click worker row to open session inspector
+        let worker_pos = (0..28)
+            .find_map(|y| {
+                (0..120).find_map(|x| {
+                    matches!(hits.hit(x, y), Some(HitAction::SelectWorker(0))).then_some((x, y))
+                })
+            })
+            .expect("worker row 0 hit");
+        app.handle_hit(hits.hit(worker_pos.0, worker_pos.1).unwrap());
+        assert!(app.rail.inspector);
+        assert_eq!(app.rail.log, vec!["line 1", "line 2", "line 3"]);
+
+        // Re-draw inspector and verify ScrollZone::RailStream + clickable "← back"
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+        let stream_pos = (0..28)
+            .find_map(|y| {
+                (0..120).find_map(|x| {
+                    matches!(hits.scroll_zone(x, y), Some(ScrollZone::RailStream)).then_some((x, y))
+                })
+            })
+            .expect("stream scroll zone");
+        assert_eq!(
+            hits.scroll_zone(stream_pos.0, stream_pos.1),
+            Some(ScrollZone::RailStream)
+        );
+        let back_pos = (0..28)
+            .find_map(|y| {
+                (0..120).find_map(|x| {
+                    matches!(hits.hit(x, y), Some(HitAction::CloseInspector)).then_some((x, y))
+                })
+            })
+            .expect("close inspector hit");
+        app.handle_hit(hits.hit(back_pos.0, back_pos.1).unwrap());
+        assert!(!app.rail.inspector);
+
+        // Verify ScrollZone::RailBoard in list view
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+        assert!((0..28).any(|y| (0..120).any(|x| hits.scroll_zone(x, y) == Some(ScrollZone::RailBoard))));
+
+        // In /orch mode, footer shows ORCH pill and omits manual PLAN·RO / EXEC·RW permission pills
+        app.orch_summary = Some("Plan:deepseek-reasoner | Exec:deepseek-chat".into());
+        app.mode = "plan".into();
+        let orch_text = buffer_text(&app, 120, 24);
+        assert!(orch_text.contains("ORCH"), "{orch_text}");
+        assert!(!orch_text.contains("PLAN\u{00b7}RO"), "{orch_text}");
+        assert!(!orch_text.contains("EXEC\u{00b7}RW"), "{orch_text}");
     }
 }

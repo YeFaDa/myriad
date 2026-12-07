@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use myriad_core::stream::TurnEvent;
-use myriad_swarm::{BoardEvent, Task, TaskStatus};
+use myriad_swarm::{BoardEvent, SwarmSnapshot, Task, TaskStatus};
 
 /// Transcript entries kept before the oldest are dropped.
 pub const MAX_ITEMS: usize = 400;
@@ -270,6 +270,7 @@ pub enum UiEvent {
         planner: String,
         executor: String,
     },
+    SwarmSnapshot(SwarmSnapshot),
     Agent {
         name: String,
         agents: Vec<String>,
@@ -436,6 +437,14 @@ pub struct PaletteItem {
     pub submit_on_enter: bool,
 }
 
+/// Scrollable UI regions used to route mouse-wheel events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollZone {
+    Transcript,
+    RailBoard,
+    RailStream,
+}
+
 /// Interactive click targets recorded during TUI rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitAction {
@@ -448,8 +457,18 @@ pub enum HitAction {
     SelectFileItem(usize),
     SelectModelItem(usize),
     SetPickerTarget(PickerTarget),
+    CyclePickerTarget,
     CycleEffort,
     SelectLoginProvider(usize),
+    CycleLoginProvider,
+    ConfirmModal,
+    ConfirmPalette,
+    SelectWorker(usize),
+    CloseInspector,
+    RailPauseToggle,
+    RailCycleModel,
+    RailVerify,
+    RailKill,
     CloseOverlay,
     FocusComposer,
     Noop,
@@ -480,9 +499,13 @@ pub struct Rail {
     pub inspector: bool,
     pub board: Vec<BoardEvent>,
     pub board_cursor: u64,
+    pub board_scroll: usize,
     pub log: Vec<String>,
     pub log_cursor: usize,
+    pub log_scroll: usize,
     pub diff: String,
+    pub worker_logs: HashMap<String, Vec<String>>,
+    pub worker_diffs: HashMap<String, String>,
 }
 
 impl Rail {
@@ -535,11 +558,99 @@ impl Rail {
         }
     }
 
+    /// Open the session/diff inspector for worker `index`.
+    pub fn open_inspector(&mut self, index: usize) {
+        if index >= self.workers.len() {
+            return;
+        }
+        self.selected = index;
+        self.inspector = true;
+        self.log_scroll = 0;
+        let id = self.workers[index].id.clone();
+        self.log = self.worker_logs.get(&id).cloned().unwrap_or_default();
+        self.log_cursor = self.log.len();
+        self.diff = self.worker_diffs.get(&id).cloned().unwrap_or_default();
+    }
+
+    /// Close the inspector and return to the worker list + board view.
+    pub fn close_inspector(&mut self) {
+        self.inspector = false;
+        self.log_scroll = 0;
+    }
+
+    pub fn scroll_board(&mut self, delta: isize) {
+        let max_scroll = self.board.len().saturating_sub(1);
+        let next = (self.board_scroll as isize + delta).clamp(0, max_scroll as isize);
+        self.board_scroll = next as usize;
+    }
+
+    pub fn scroll_log(&mut self, delta: isize) {
+        let max_scroll = self.log.len().saturating_sub(1);
+        let next = (self.log_scroll as isize + delta).clamp(0, max_scroll as isize);
+        self.log_scroll = next as usize;
+    }
+
     fn reset_inspector(&mut self) {
         self.inspector = false;
         self.log.clear();
         self.log_cursor = 0;
+        self.log_scroll = 0;
         self.diff.clear();
+    }
+
+    /// Merge a live in-process [`SwarmSnapshot`] into the rail.
+    pub fn ingest_snapshot(&mut self, snap: SwarmSnapshot) {
+        if self.workers.is_empty() && !snap.workers.is_empty() {
+            self.visible = true;
+        }
+        for w in snap.workers {
+            let id = w.id.clone();
+            self.worker_logs.insert(id.clone(), w.log.clone());
+            self.worker_diffs.insert(id.clone(), w.diff.clone());
+
+            match self.workers.iter().position(|e| e.id == id) {
+                Some(idx) => {
+                    let existing = &mut self.workers[idx];
+                    existing.status = WorkerStatus::from_task(w.status);
+                    if !w.title.is_empty() {
+                        existing.title = w.title;
+                    }
+                    if !w.model.is_empty() {
+                        existing.model = w.model;
+                    }
+                    existing.paused = w.paused;
+                    if w.worktree.is_some() {
+                        existing.worktree = w.worktree;
+                    }
+                }
+                None => {
+                    let mut view = WorkerView::new(id.clone(), w.title)
+                        .with_models(self.models.clone());
+                    view.status = WorkerStatus::from_task(w.status);
+                    view.model = w.model;
+                    view.paused = w.paused;
+                    view.worktree = w.worktree;
+                    self.workers.push(view);
+                }
+            }
+
+            if self.inspector
+                && self.selected_worker().is_some_and(|sel| sel.id == id)
+            {
+                self.log = w.log;
+                self.log_cursor = self.log.len();
+                self.diff = w.diff;
+            }
+        }
+
+        if !snap.board.is_empty() {
+            self.board = snap.board;
+            if self.board.len() > MAX_BOARD {
+                let excess = self.board.len() - MAX_BOARD;
+                self.board.drain(..excess);
+            }
+            self.board_cursor = self.board.last().map(|e| e.seq).unwrap_or(self.board_cursor);
+        }
     }
 
     /// Merge an incremental worker log snapshot.
@@ -550,11 +661,14 @@ impl Rail {
             let excess = self.log.len() - MAX_LOG;
             self.log.drain(..excess);
         }
+        let log_copy = self.log.clone();
         if let Some(worker) = self.selected_worker_mut() {
             worker.paused = paused;
             if !model.is_empty() {
                 worker.model = model.to_string();
             }
+            let id = worker.id.clone();
+            self.worker_logs.insert(id, log_copy);
         }
     }
 
@@ -744,6 +858,7 @@ impl App {
                 self.orch_planner = planner;
                 self.orch_executor = executor;
             }
+            UiEvent::SwarmSnapshot(snap) => self.rail.ingest_snapshot(snap),
             UiEvent::Agent { name, agents } => {
                 if name != self.agent_name {
                     self.set_toast(NoticeLevel::Info, format!("Agent \u{2192} {name}"));
@@ -1321,7 +1436,17 @@ impl App {
     /// Handle a mouse click hit target.
     pub fn handle_hit(&mut self, action: HitAction) -> Option<Effect> {
         match action {
-            HitAction::ToggleMode => Some(Effect::ToggleMode),
+            HitAction::ToggleMode => {
+                if self.orch_summary.is_some() {
+                    self.set_toast(
+                        NoticeLevel::Info,
+                        "Orch manages Plan \u{2194} Execute automatically (/orch off for manual mode)",
+                    );
+                    None
+                } else {
+                    Some(Effect::ToggleMode)
+                }
+            }
             HitAction::CycleAgent => {
                 if self.agents.len() <= 1 {
                     self.set_toast(
@@ -1369,6 +1494,12 @@ impl App {
                 }
                 None
             }
+            HitAction::CyclePickerTarget => {
+                if let Some(Modal::ModelPicker { target, .. }) = &mut self.modal {
+                    *target = target.next();
+                }
+                None
+            }
             HitAction::CycleEffort => {
                 if let Some(Modal::ModelPicker { effort_index, .. }) = &mut self.modal {
                     *effort_index = (*effort_index + 1) % EFFORT_LEVELS.len();
@@ -1381,7 +1512,31 @@ impl App {
                 }
                 None
             }
+            HitAction::CycleLoginProvider => {
+                if let Some(Modal::Login { provider_index, .. }) = &mut self.modal {
+                    *provider_index = (*provider_index + 1) % LOGIN_PROVIDERS.len();
+                }
+                None
+            }
+            HitAction::ConfirmModal => self.handle_modal_key(UiKey::Enter),
+            HitAction::ConfirmPalette => self.submit(),
+            HitAction::SelectWorker(idx) => {
+                self.focus = Focus::Rail;
+                self.rail.open_inspector(idx);
+                None
+            }
+            HitAction::CloseInspector => {
+                self.rail.close_inspector();
+                None
+            }
+            HitAction::RailPauseToggle => self.handle_rail_key(UiKey::Char('p')),
+            HitAction::RailCycleModel => self.handle_rail_key(UiKey::Char('m')),
+            HitAction::RailVerify => self.handle_rail_key(UiKey::Char('v')),
+            HitAction::RailKill => self.handle_rail_key(UiKey::Char('x')),
             HitAction::CloseOverlay => {
+                if self.palette.is_some() {
+                    self.palette_dismissed = true;
+                }
                 self.help = false;
                 self.modal = None;
                 self.palette = None;
@@ -1435,17 +1590,36 @@ impl App {
             return None;
         }
         if key == UiKey::BackTab {
+            if self.orch_summary.is_some() {
+                self.set_toast(
+                    NoticeLevel::Info,
+                    "Orch manages Plan \u{2194} Execute automatically (/orch off for manual mode)",
+                );
+                return None;
+            }
             return Some(Effect::ToggleMode);
         }
         if key == UiKey::CtrlM {
             return self.open_model_picker();
         }
         if key == UiKey::ScrollUp {
-            self.scroll = self.scroll.saturating_add(3);
+            if self.palette.is_some() {
+                self.move_palette(-1);
+            } else if self.file_picker.is_some() {
+                self.move_file_picker(-1);
+            } else {
+                self.scroll = self.scroll.saturating_add(3);
+            }
             return None;
         }
         if key == UiKey::ScrollDown {
-            self.scroll = self.scroll.saturating_sub(3);
+            if self.palette.is_some() {
+                self.move_palette(1);
+            } else if self.file_picker.is_some() {
+                self.move_file_picker(1);
+            } else {
+                self.scroll = self.scroll.saturating_sub(3);
+            }
             return None;
         }
         if matches!(key, UiKey::CtrlB | UiKey::F2) {
@@ -1547,7 +1721,7 @@ impl App {
                         }
                     })
                 }
-                UiKey::Up => {
+                UiKey::Up | UiKey::ScrollUp => {
                     self.modal = Some(Modal::ModelPicker {
                         query: query.clone(),
                         selected,
@@ -1566,7 +1740,7 @@ impl App {
                     });
                     None
                 }
-                UiKey::Down => {
+                UiKey::Down | UiKey::ScrollDown => {
                     self.modal = Some(Modal::ModelPicker {
                         query: query.clone(),
                         selected,
@@ -1629,7 +1803,7 @@ impl App {
                 key: mut api_key,
             } => match key {
                 UiKey::Esc => None,
-                UiKey::Tab | UiKey::Right | UiKey::Down => {
+                UiKey::Tab | UiKey::Right | UiKey::Down | UiKey::ScrollDown => {
                     provider_index = (provider_index + 1) % LOGIN_PROVIDERS.len();
                     self.modal = Some(Modal::Login {
                         provider_index,
@@ -1637,7 +1811,7 @@ impl App {
                     });
                     None
                 }
-                UiKey::Left | UiKey::Up => {
+                UiKey::Left | UiKey::Up | UiKey::ScrollUp => {
                     provider_index = (provider_index + LOGIN_PROVIDERS.len() - 1) % LOGIN_PROVIDERS.len();
                     self.modal = Some(Modal::Login {
                         provider_index,
@@ -1847,7 +2021,27 @@ impl App {
                 None
             }
             UiKey::Enter | UiKey::Char('l') => {
-                self.rail.inspector = !self.rail.inspector;
+                if self.rail.inspector {
+                    self.rail.close_inspector();
+                } else {
+                    self.rail.open_inspector(self.rail.selected);
+                }
+                None
+            }
+            UiKey::PageUp | UiKey::Char('[') => {
+                if self.rail.inspector {
+                    self.rail.scroll_log(3);
+                } else {
+                    self.rail.scroll_board(3);
+                }
+                None
+            }
+            UiKey::PageDown | UiKey::Char(']') => {
+                if self.rail.inspector {
+                    self.rail.scroll_log(-3);
+                } else {
+                    self.rail.scroll_board(-3);
+                }
                 None
             }
             UiKey::Char('s') => {
@@ -2400,5 +2594,51 @@ mod tests {
                 spec: "claude-sonnet-4-5:low".into(),
             })
         );
+    }
+
+    #[test]
+    fn wheel_scroll_navigates_palette_and_modals_without_scrolling_transcript() {
+        let mut app = app();
+        app.set_model_catalog(vec!["m1".into(), "m2".into(), "m3".into()]);
+        for ch in "/orch ".chars() {
+            app.handle_key(UiKey::Char(ch));
+        }
+        assert!(app.palette.is_some());
+        app.handle_key(UiKey::ScrollDown);
+        assert_eq!(app.palette.as_ref().unwrap().selected, 1);
+        app.handle_key(UiKey::ScrollUp);
+        assert_eq!(app.palette.as_ref().unwrap().selected, 0);
+        assert_eq!(app.scroll, 0);
+
+        app.handle_key(UiKey::CtrlM);
+        app.handle_key(UiKey::ScrollDown);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker { selected: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn orch_mode_disables_manual_shift_tab_toggle_and_clamps_rail_scroll() {
+        let mut app = app();
+        app.orch_summary = Some("Plan:a | Exec:b".into());
+        assert_eq!(app.handle_key(UiKey::BackTab), None);
+        assert!(app.toast.is_some());
+        assert_eq!(app.handle_hit(HitAction::ToggleMode), None);
+
+        for seq in 1..=5u64 {
+            app.rail.ingest_board_event(&BoardEvent {
+                seq,
+                kind: "worker.spawned".into(),
+                task_id: None,
+                message: format!("ev {seq}"),
+            });
+        }
+        // Wheel up increases scroll (moves toward older lines) and clamps to len-1
+        app.rail.scroll_board(100);
+        assert_eq!(app.rail.board_scroll, 4);
+        // Wheel down decreases scroll (moves toward latest) and clamps at 0
+        app.rail.scroll_board(-10);
+        assert_eq!(app.rail.board_scroll, 0);
     }
 }

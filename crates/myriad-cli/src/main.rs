@@ -14,7 +14,7 @@ use myriad_core::prompt::{AgentDef, SystemPrompt, discover_primary_agents, disco
 use myriad_core::session::SessionTree;
 use myriad_core::stream::{TurnEvent, stop_reason_label};
 use myriad_core::subagent::SubagentTool;
-use myriad_swarm::{SwarmMode, SwarmTool, WorkerModelResolver, build_swarm_directive};
+use myriad_swarm::{SwarmMode, SwarmMonitor, SwarmTool, WorkerModelResolver, build_swarm_directive};
 use myriad_tools::{ToolContext, ToolRegistry};
 use myriad_wire::Provider;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -108,6 +108,7 @@ fn build_session(
     myriad_wire::resilience::Resilience,
     Orchestrator,
     std::path::PathBuf,
+    SwarmMonitor,
 )> {
     let config_path = Config::default_path();
     let (provider_name, provider_config) = config.selected_provider_or_preset()?;
@@ -200,6 +201,7 @@ fn build_session(
     )?
     .with_model_resolver(worker_resolver)
     .with_active_slot(orchestrator.active_slot());
+    let swarm_monitor = swarm_tool.monitor();
     orchestrator.agent_mut().tools_mut().push(Box::new(swarm_tool));
 
     Ok((
@@ -208,6 +210,7 @@ fn build_session(
         resilience,
         orchestrator,
         session_path,
+        swarm_monitor,
     ))
 }
 
@@ -295,6 +298,7 @@ struct Driver {
         Orchestrator,
     )>,
     catalog: Arc<std::sync::Mutex<Vec<myriad_wire::ModelInfo>>>,
+    swarm_monitor: Arc<std::sync::Mutex<Option<SwarmMonitor>>>,
     metrics: OrchestratorMetrics,
     friction: PromptFrictionLog,
     compaction: CompactionIndex,
@@ -304,9 +308,12 @@ impl Driver {
     fn new(config: Config, cwd: std::path::PathBuf) -> Self {
         let agents = discover_primary_agents(&cwd);
         let catalog = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let session = build_session(&config, &cwd, Arc::clone(&catalog))
-            .ok()
-            .map(|(name, pcfg, resilience, orch, _path)| (name, pcfg, resilience, orch));
+        let (session, monitor) = match build_session(&config, &cwd, Arc::clone(&catalog)) {
+            Ok((name, pcfg, resilience, orch, _path, mon)) => {
+                (Some((name, pcfg, resilience, orch)), Some(mon))
+            }
+            Err(_) => (None, None),
+        };
         Self {
             config,
             cwd,
@@ -314,6 +321,7 @@ impl Driver {
             active_agent: 0,
             session,
             catalog,
+            swarm_monitor: Arc::new(std::sync::Mutex::new(monitor)),
             metrics: OrchestratorMetrics::default(),
             friction: PromptFrictionLog::new(),
             compaction: CompactionIndex::new(),
@@ -353,6 +361,32 @@ impl Driver {
                     *catalog_bg.lock().unwrap() = models;
                     let _ = events_bg.send(myriad_tui::UiEvent::Catalog { models: ids });
                     let _ = events_bg.send(myriad_tui::UiEvent::ContextLimits { limits });
+                }
+            });
+        }
+        {
+            let monitor_ref = Arc::clone(&self.swarm_monitor);
+            let events_bg = events.clone();
+            tokio::spawn(async move {
+                let mut last: Option<myriad_swarm::SwarmSnapshot> = None;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(300));
+                loop {
+                    ticker.tick().await;
+                    let mon = monitor_ref.lock().unwrap().clone();
+                    if let Some(mon) = mon {
+                        let snap = mon.snapshot();
+                        if (!snap.workers.is_empty() || !snap.board.is_empty())
+                            && last.as_ref() != Some(&snap)
+                        {
+                            last = Some(snap.clone());
+                            if events_bg
+                                .send(myriad_tui::UiEvent::SwarmSnapshot(snap))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -417,10 +451,11 @@ impl Driver {
             return;
         }
         match build_session(&self.config, &self.cwd, Arc::clone(&self.catalog)) {
-            Ok((name, pcfg, resilience, orch, _path)) => {
+            Ok((name, pcfg, resilience, orch, _path, mon)) => {
                 let model = orch.agent().model().to_string();
                 let mode = orch.mode().to_string();
                 self.session = Some((name.clone(), pcfg, resilience, orch));
+                *self.swarm_monitor.lock().unwrap() = Some(mon);
                 let _ = events.send(myriad_tui::UiEvent::Status {
                     mode: Some(mode),
                     model: Some(model.clone()),
@@ -742,6 +777,14 @@ impl Driver {
                     return;
                 }
                 "/mode toggle" => {
+                    if orch.is_enabled() {
+                        notice(
+                            events,
+                            myriad_tui::NoticeLevel::Info,
+                            "orchestrator manages Plan \u{2194} Execute automatically \u{2014} use `/orch off` for manual permission mode",
+                        );
+                        return;
+                    }
                     if orch.mode() == Mode::Plan {
                         orch.approve_plan();
                     } else {
@@ -939,12 +982,8 @@ impl Driver {
             return;
         }
 
-        let _ = events.send(myriad_tui::UiEvent::Status {
-            mode: None,
-            model: None,
-            provider: None,
-            busy: Some(true),
-        });
+        orch.begin_user_turn();
+        status(events, orch, true);
         let _ = cancel.borrow_and_update();
         let mut is_plan_prefix = prompt_override.is_none() && input.starts_with("/plan ");
         let mut current_prompt = prompt_override.unwrap_or_else(|| input.to_string());
@@ -956,7 +995,16 @@ impl Driver {
             };
             let outcome = tokio::select! {
                 _ = cancel.changed() => {
-                    notice(events, myriad_tui::NoticeLevel::Warn, "turn interrupted");
+                    orch.on_user_interrupt();
+                    if orch.is_enabled() {
+                        notice(
+                            events,
+                            myriad_tui::NoticeLevel::Warn,
+                            format!("turn interrupted \u{2014} back on Planner ({})", orch.agent().model()),
+                        );
+                    } else {
+                        notice(events, myriad_tui::NoticeLevel::Warn, "turn interrupted");
+                    }
                     status(events, orch, false);
                     return;
                 }
@@ -983,6 +1031,11 @@ impl Driver {
                 }
                 Err(error) => {
                     let message = error.to_string();
+                    let guardrail_tripped = matches!(
+                        error,
+                        myriad_core::OrchestratorError::StepLimit { .. }
+                            | myriad_core::OrchestratorError::FailureLimit { .. }
+                    );
                     if message.contains("step limit") {
                         metrics.step_rollbacks += 1;
                     } else if message.contains("failure limit") {
@@ -990,6 +1043,17 @@ impl Driver {
                         friction.record(FrictionKind::InvalidToolArgs);
                     }
                     let _ = events.send(myriad_tui::UiEvent::Turn(TurnEvent::Error { message }));
+                    if guardrail_tripped && orch.is_enabled() && handoff_round < 2 {
+                        status(events, orch, true);
+                        notice(
+                            events,
+                            myriad_tui::NoticeLevel::Warn,
+                            format!("guardrail paused execution \u{2192} Planner ({})", orch.agent().model()),
+                        );
+                        current_prompt = "Review the guardrail pause above, inspect what was completed, and either hand off a corrected continuation plan via `exit_plan_mode` or report the block to the user.".into();
+                        is_plan_prefix = false;
+                        continue;
+                    }
                     break;
                 }
             }
@@ -1013,6 +1077,7 @@ impl Driver {
             }
             break;
         }
+        orch.finish_user_turn();
         status(events, orch, false);
     }
 }
@@ -1135,7 +1200,7 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     let config = Config::load_default()?;
     let shared_cat = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (orchestrator, provider_config, resilience) = match build_session(&config, &cwd, shared_cat) {
-        Ok((_name, pcfg, resilience, orch, _path)) => (Some(orch), Some(pcfg), resilience),
+        Ok((_name, pcfg, resilience, orch, _path, _mon)) => (Some(orch), Some(pcfg), resilience),
         Err(error) => {
             eprintln!(
                 "note: starting web hub without active provider ({error}); click Add key / Vault in the top bar to save a key"

@@ -9,7 +9,7 @@ use crossterm::event::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 
-use crate::app::{App, Effect, Item, Modal, NoticeLevel, UiEvent, UiKey};
+use crate::app::{App, Effect, Item, Modal, NoticeLevel, ScrollZone, UiEvent, UiKey};
 use crate::client::DaemonClient;
 use crate::render::{self, HitMap};
 
@@ -89,14 +89,52 @@ pub fn run(mut app: App, mut client: Option<DaemonClient>, mut session: Session)
             }
             Ok(Event::Mouse(mouse)) => match mouse.kind {
                 MouseEventKind::ScrollUp => {
-                    if let Some(effect) = app.handle_key(UiKey::ScrollUp)
+                    let handled_zone = if app.modal.is_none()
+                        && app.palette.is_none()
+                        && app.file_picker.is_none()
+                    {
+                        match hits.scroll_zone(mouse.column, mouse.row) {
+                            Some(ScrollZone::RailBoard) => {
+                                app.rail.scroll_board(2);
+                                true
+                            }
+                            Some(ScrollZone::RailStream) => {
+                                app.rail.scroll_log(2);
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !handled_zone
+                        && let Some(effect) = app.handle_key(UiKey::ScrollUp)
                         && !dispatch(&mut app, client.as_mut(), &session, effect)
                     {
                         break Ok(());
                     }
                 }
                 MouseEventKind::ScrollDown => {
-                    if let Some(effect) = app.handle_key(UiKey::ScrollDown)
+                    let handled_zone = if app.modal.is_none()
+                        && app.palette.is_none()
+                        && app.file_picker.is_none()
+                    {
+                        match hits.scroll_zone(mouse.column, mouse.row) {
+                            Some(ScrollZone::RailBoard) => {
+                                app.rail.scroll_board(-2);
+                                true
+                            }
+                            Some(ScrollZone::RailStream) => {
+                                app.rail.scroll_log(-2);
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !handled_zone
+                        && let Some(effect) = app.handle_key(UiKey::ScrollDown)
                         && !dispatch(&mut app, client.as_mut(), &session, effect)
                     {
                         break Ok(());

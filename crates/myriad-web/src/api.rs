@@ -387,6 +387,7 @@ pub async fn run_turn(
         };
     };
 
+    orch.begin_user_turn();
     sink(TurnEvent::Mode {
         mode: orch.mode().to_string(),
     });
@@ -394,13 +395,41 @@ pub async fn run_turn(
         .strip_prefix("/plan ")
         .map(str::trim)
         .filter(|goal| !goal.is_empty());
-    let result = {
-        let mut forward = |event: AgentEvent| sink(TurnEvent::from_agent(event));
-        match goal {
-            Some(goal) => orch.plan(goal, &mut forward).await,
-            None => orch.turn(message, &mut forward).await,
+    let mut is_plan_prefix = goal.is_some();
+    let mut current_prompt = goal.unwrap_or(message).to_string();
+    let mut result = Err(OrchestratorError::Agent(anyhow::anyhow!("not run")));
+
+    for handoff_round in 0..=2 {
+        result = {
+            let mut forward = |event: AgentEvent| sink(TurnEvent::from_agent(event));
+            if is_plan_prefix {
+                orch.plan(&current_prompt, &mut forward).await
+            } else {
+                orch.turn(&current_prompt, &mut forward).await
+            }
+        };
+        if result.is_ok()
+            && orch.is_enabled()
+            && handoff_round < 2
+            && let Some(next_mode) = orch.take_last_handoff()
+        {
+            sink(TurnEvent::Mode {
+                mode: next_mode.to_string(),
+            });
+            current_prompt = match next_mode {
+                myriad_core::Mode::Execute => {
+                    "Plan approved. Execute the plan in order and verify each check.".into()
+                }
+                myriad_core::Mode::Plan => {
+                    "Review the execution report above and provide an updated continuation plan or final answer.".into()
+                }
+            };
+            is_plan_prefix = false;
+            continue;
         }
-    };
+        break;
+    }
+    orch.finish_user_turn();
 
     let mode = orch.mode().to_string();
     let model = orch.agent().model().to_string();
