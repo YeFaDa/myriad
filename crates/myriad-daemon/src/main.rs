@@ -32,7 +32,10 @@ async fn main() -> anyhow::Result<()> {
     if std::path::Path::new(&socket).exists() {
         std::fs::remove_file(&socket)?;
     }
-    let state = Arc::new(DaemonState::new(Store::open(&database)?)?);
+    let repo = std::env::var("MYRIAD_REPO")
+        .map(std::path::PathBuf::from)
+        .or_else(|_| std::env::current_dir())?;
+    let state = Arc::new(DaemonState::new(Store::open(&database)?, repo)?);
     let listener = UnixListener::bind(&socket)?;
     eprintln!(
         "myriadd {} listening on {socket} (db: {database})",

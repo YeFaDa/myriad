@@ -1,8 +1,9 @@
 //! JSON-RPC 2.0 dispatch for the daemon.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 
-use myriad_swarm::{TaskGraph, TaskStatus};
+use myriad_swarm::{CheckSpec, SwarmRuntime, TaskGraph, TaskStatus, Verifier};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -33,19 +34,44 @@ pub struct RpcError {
     pub message: String,
 }
 
-/// Shared daemon state: live graph + durable store.
+/// Shared daemon state: live swarm runtime + durable store.
 pub struct DaemonState {
-    graph: Mutex<TaskGraph>,
     store: Mutex<Store>,
+    runtime: SwarmRuntime,
 }
 
 impl DaemonState {
-    pub fn new(store: Store) -> anyhow::Result<Self> {
-        let graph = store.load_graph()?;
+    pub fn new(store: Store, repo: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let checks = std::env::var("MYRIAD_VERIFY_CHECKS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|check| !check.is_empty())
+                    .map(|check| CheckSpec::new(check, check))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|_| vec![CheckSpec::new("diff-check", "git diff --check")]);
+        let runtime = SwarmRuntime::new(repo, Verifier::new(checks))?;
+        {
+            // Restore persisted tasks into the live graph.
+            let persisted = store.load_graph()?;
+            let mut graph = runtime.graph();
+            for task in persisted.tasks() {
+                graph.add(task.id.clone(), task.title.clone(), task.deps.clone());
+                graph.restore_status(&task.id, task.status);
+                if let (Some(worker), Some(worktree)) = (&task.worker, &task.worktree) {
+                    graph.assign(&task.id, worker.clone(), worktree.clone());
+                }
+            }
+        }
         Ok(Self {
-            graph: Mutex::new(graph),
             store: Mutex::new(store),
+            runtime,
         })
+    }
+
+    pub fn runtime(&self) -> &SwarmRuntime {
+        &self.runtime
     }
 
     /// Handle one newline-delimited JSON-RPC line. Notifications (`id: null`)
@@ -91,7 +117,7 @@ impl DaemonState {
     fn dispatch(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
             "swarm.status" => {
-                let graph = self.graph.lock().unwrap();
+                let graph = self.runtime.graph();
                 Ok(json!({
                     "tasks": graph.len(),
                     "counts": graph.counts(),
@@ -99,7 +125,7 @@ impl DaemonState {
                 }))
             }
             "task.list" => {
-                let graph = self.graph.lock().unwrap();
+                let graph = self.runtime.graph();
                 Ok(json!(graph.tasks().collect::<Vec<_>>()))
             }
             "task.add" => {
@@ -109,9 +135,8 @@ impl DaemonState {
                     .get("deps")
                     .and_then(|value| serde_json::from_value(value.clone()).ok())
                     .unwrap_or_default();
-                let mut graph = self.graph.lock().unwrap();
-                graph.add(id.clone(), title, deps);
-                self.persist(&graph)?;
+                self.runtime.add_task(&id, &title, deps);
+                self.persist()?;
                 Ok(json!({ "id": id }))
             }
             "task.transition" => {
@@ -121,13 +146,91 @@ impl DaemonState {
                     code: -32602,
                     message: format!("unknown status `{status_name}`"),
                 })?;
-                let mut graph = self.graph.lock().unwrap();
-                graph.transition(&id, status).map_err(|error| RpcError {
-                    code: -32000,
-                    message: error.to_string(),
-                })?;
-                self.persist(&graph)?;
+                {
+                    let mut graph = self.runtime.graph();
+                    graph.transition(&id, status).map_err(|error| RpcError {
+                        code: -32000,
+                        message: error.to_string(),
+                    })?;
+                }
+                self.persist()?;
                 Ok(json!({ "id": id, "status": status.as_str() }))
+            }
+            "swarm.spawn" => {
+                let task_id = field(&params, "task_id")?;
+                let command = field(&params, "command")?;
+                let branch = params
+                    .get("branch")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("worker/{task_id}"));
+                let parent = params
+                    .get("parent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("lead")
+                    .to_string();
+                self.runtime
+                    .spawn_worker(&task_id, &branch, Some(&parent), move |ctx| async move {
+                        let output = tokio::process::Command::new("bash")
+                            .arg("-c")
+                            .arg(&command)
+                            .current_dir(&ctx.worktree.path)
+                            .output()
+                            .await?;
+                        if !output.status.success() {
+                            anyhow::bail!(
+                                "worker command failed: {}",
+                                String::from_utf8_lossy(&output.stderr)
+                            );
+                        }
+                        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+                    })
+                    .map_err(|error| RpcError {
+                        code: -32000,
+                        message: error.to_string(),
+                    })?;
+                self.persist()?;
+                Ok(json!({ "task_id": task_id, "branch": branch }))
+            }
+            "swarm.message" => {
+                let task_id = field(&params, "task_id")?;
+                let content = field(&params, "content")?;
+                Ok(json!({ "delivered": self.runtime.message(&task_id, &content) }))
+            }
+            "swarm.steer" => {
+                let task_id = field(&params, "task_id")?;
+                let instruction = field(&params, "instruction")?;
+                Ok(json!({ "delivered": self.runtime.steer(&task_id, &instruction) }))
+            }
+            "swarm.kill" => {
+                let task_id = field(&params, "task_id")?;
+                self.runtime.kill(&task_id);
+                Ok(json!({ "killed": task_id }))
+            }
+            "swarm.verify" => {
+                let task_id = field(&params, "task_id")?;
+                let target = params
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("main");
+                let report = self
+                    .runtime
+                    .verify_and_merge(&task_id, target)
+                    .map_err(|error| RpcError {
+                        code: -32000,
+                        message: error.to_string(),
+                    })?;
+                self.persist()?;
+                Ok(json!({
+                    "passed": report.passed(),
+                    "diff_non_empty": report.diff_non_empty,
+                    "diff_stat": report.diff_stat,
+                    "checks": report.checks,
+                }))
+            }
+            "board.delta" => {
+                let since = params.get("since").and_then(Value::as_u64).unwrap_or(0);
+                Ok(json!(self.runtime.board_delta(since)))
             }
             other => Err(RpcError {
                 code: -32601,
@@ -136,11 +239,12 @@ impl DaemonState {
         }
     }
 
-    fn persist(&self, graph: &TaskGraph) -> Result<(), RpcError> {
+    fn persist(&self) -> Result<(), RpcError> {
+        let graph = self.runtime.graph();
         self.store
             .lock()
             .unwrap()
-            .save_graph(graph)
+            .save_graph(&graph)
             .map_err(|error| RpcError {
                 code: -32001,
                 message: error.to_string(),
@@ -163,8 +267,10 @@ fn field(params: &Value, name: &str) -> Result<String, RpcError> {
 mod tests {
     use super::*;
 
-    fn state() -> DaemonState {
-        DaemonState::new(Store::in_memory().unwrap()).unwrap()
+    fn state() -> (tempfile::TempDir, DaemonState) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Store::in_memory().unwrap(), dir.path()).unwrap();
+        (dir, state)
     }
 
     fn call(state: &DaemonState, line: &str) -> Value {
@@ -173,7 +279,7 @@ mod tests {
 
     #[test]
     fn task_lifecycle_over_json_rpc() {
-        let state = state();
+        let (_dir, state) = state();
         let response = call(
             &state,
             r#"{"jsonrpc":"2.0","id":1,"method":"task.add","params":{"id":"a","title":"first"}}"#,
@@ -203,9 +309,71 @@ mod tests {
         assert_eq!(response["error"]["code"], -32601);
     }
 
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn swarm_spawn_verify_and_board_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "base"]);
+
+        let state = DaemonState::new(Store::in_memory().unwrap(), &repo).unwrap();
+        call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"task.add","params":{"id":"a","title":"first"}}"#,
+        );
+        let response = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":2,"method":"swarm.spawn","params":{"task_id":"a","command":"echo hi > hi.txt"}}"#,
+        );
+        assert_eq!(response["result"]["task_id"], "a", "{response}");
+
+        let worktree_file = repo.join(".myriad/worktrees/worker-a/hi.txt");
+        for _ in 0..100 {
+            if worktree_file.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(worktree_file.exists(), "worker did not finish");
+
+        let response = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":3,"method":"swarm.verify","params":{"task_id":"a","target":"main"}}"#,
+        );
+        assert_eq!(response["result"]["passed"], true, "{response}");
+        assert!(repo.join("hi.txt").exists());
+
+        let response = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":4,"method":"board.delta","params":{}}"#,
+        );
+        let events = response["result"].as_array().unwrap();
+        assert!(
+            events.iter().any(|event| event["kind"] == "verify.merged"),
+            "{response}"
+        );
+    }
+
     #[test]
     fn notifications_get_no_response() {
-        let state = state();
+        let (_dir, state) = state();
         assert!(
             state
                 .handle_line(r#"{"jsonrpc":"2.0","method":"swarm.status"}"#)

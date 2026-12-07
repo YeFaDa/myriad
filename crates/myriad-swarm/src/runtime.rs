@@ -54,6 +54,10 @@ impl SwarmRuntime {
         })
     }
 
+    pub fn graph(&self) -> std::sync::MutexGuard<'_, TaskGraph> {
+        self.graph.lock().unwrap()
+    }
+
     pub fn add_task(&self, id: &str, title: &str, deps: Vec<String>) {
         self.graph.lock().unwrap().add(id, title, deps);
         self.board.publish("task.added", Some(id), title);
