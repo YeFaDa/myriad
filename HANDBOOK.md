@@ -146,40 +146,42 @@ myriad/
 | 极简循环 + 会话树 | `badlogic/pi-mono` (`pi`, TS) | `<500` 行透明核心循环、`pi-ai` 线协议抽象、Branching JSONL Session Tree | 吸收极简反臃肿理念，用 Rust 重写 |
 | Subagent 原语 + DeepSeek 适配 | `deepseek-ai/deepseek-harness` (`dsh`) | `subagent / control / report` 三件套拆分、DeepSeek Thinking + Tool 衔接 | 可参考其多后端桥接思路 |
 | Swarm 调度 / LSP / 门禁 | `cosmix/loom`、`charmbracelet/crush`、`zai-org/ZCode` | 本地 Worktree 防踩踏、按需 LSP 诊断、`PreToolUse` Hook、`Plan/Build/Auto` 与 Verifier 闭环 | 按需引入，避免早期过重 |
+| 长程上下文可逆折叠 | `ranxianglei/billion-context` (TS, MIT+署名条款) | ACP（Active Context Pruning）的 LSM-Tree 式分层渐进折叠、保证 `tool_call/result` 原子对不被拆断、可逆检索与展开思路 | **不直接引入 Node 代理与源码**；仅在 `myriad-core` 基于 JSONL Session Tree 用 Rust 原生实现 |
 
 ---
 
 ## 6. 分阶段实施路线图（防烂尾 MVP）
 
 ### Phase 0：最小高性能单兵闭环（第 1 周）
-- [ ] 初始化 Rust Workspace 与基础配置加载（`~/.config/myriad/config.toml`）。
-- [ ] 实现 `myriad-wire`：先打通 OpenAI Compatible（覆盖 DeepSeek）与 Anthropic Messages 两条流式协议，验证 DeepSeek 边思考边调工具无格式错乱。
-- [ ] 实现 `myriad-tools` 的 6 个核心工具 + 基础文件 Checkpoint。
-- [ ] 实现最简 CLI REPL，跑通端到端“读代码 → 局部改代码 → 跑测试验证”。
+- [x] 初始化 Rust Workspace 与基础配置加载（`~/.config/myriad/config.toml`）。
+- [x] 实现 `myriad-wire`：先打通 OpenAI Compatible（覆盖 DeepSeek）与 Anthropic Messages 两条流式协议，验证 DeepSeek 边思考边调工具无格式错乱（并已扩展支持 OpenAI Responses API 与动态 `/models` 目录发现 + 自动路由）。
+- [x] 实现 `myriad-tools` 的 6 个核心工具 + 基础文件 Checkpoint。
+- [x] 实现最简 CLI REPL，跑通端到端“读代码 → 局部改代码 → 跑测试验证”。
 
 ### Phase 1：会话树、垂直双模、三层提示词与限流熔断（第 2–3 周）
-- [ ] 实现 `myriad-core` 的 **Branching JSONL Session Tree**（支持会话持久化、回溯与 `fork`）与**大输出自动外置句柄（Handle）**。
-- [ ] 实现 **Vertical Orchestrator**（同会话 Plan↔Execute 双模接力 + 三道硬护栏 + `model:variant` 持久化）。
-- [ ] 实现 **三层 System Prompt 组装器**（内置 `coding-cyber` 基线、协议层、末尾动态增量层，保护 Prefix Cache）。
-- [ ] 在 `myriad-wire` 加入**全局并发限流（Token Bucket）、429/503 退避与 Token 预算熔断**。
-- [ ] 支持按角色加载简洁的 Profile（`architect` / `coder` / `cyber` / `verifier`）与项目级规则文件。
+- [x] 实现 `myriad-core` 的 **Branching JSONL Session Tree**（支持会话持久化、回溯与 `fork`）与**大输出自动外置句柄（Handle）**。
+- [x] 实现 **Vertical Orchestrator**（同会话 Plan↔Execute 双模接力 + 三道硬护栏 + `model:variant` 持久化）。
+- [x] 实现 **三层 System Prompt 组装器**（内置 `coding-cyber` 基线、协议层、末尾动态增量层，保护 Prefix Cache）。
+- [x] 在 `myriad-wire` 加入**全局并发限流（Token Bucket）、429/503 退避与 Token 预算熔断**。
+- [x] 支持按角色加载简洁的 Profile（`architect` / `coder` / `cyber` / `verifier`）与项目级规则文件。
 
 ### Phase 2：原生 Swarm 内核 v1 — 核心价值里程碑（第 4–5 周）
-- [ ] 实现 `myriadd` 守护进程 + Unix Socket JSON-RPC 协议 + SQLite 任务状态持久化（支持断线后随时 `attach`）。
-- [ ] 实现带 **Nuclear Family 权限边界** 的 **Reactive Mailbox / Swarm Board 游标增量**（Worker 异步消息与事件唤醒）与 **单点 Steer / 模型热切换**。
-- [ ] 实现 **Git Worktree 池**（自动创建、隔离执行、`myriad/preserved/*` 分支保护、unstaged diff 合并与回收）+ **Outcome-based Verifier 门禁**（真实 diff/测试/协议与差分回归检查）。
-- [ ] 内置 **Playbook 轨迹自动提炼** 与 **`Hunt → Refute → Verify` Cyber 审计模板**。
-- [ ] 端到端验证目标场景：**强模型拆解规划 → 3 个 DeepSeek Worker 在独立 Worktree 并行编码 → Verifier 跑测试并交叉审查 → 自动合并主分支**。
+- [x] 实现 `myriadd` 守护进程 + Unix Socket JSON-RPC 协议 + SQLite 任务状态持久化（支持断线后随时 `attach`）。
+- [x] 实现带 **Nuclear Family 权限边界** 的 **Reactive Mailbox / Swarm Board 游标增量**（Worker 异步消息与事件唤醒）与 **单点 Steer / 模型热切换**。
+- [x] 实现 **Git Worktree 池**（自动创建、隔离执行、`myriad/preserved/*` 分支保护、unstaged diff 合并与回收）+ **Outcome-based Verifier 门禁**（真实 diff/测试/协议与差分回归检查）。
+- [x] 内置 **Playbook 轨迹自动提炼** 与 **`Hunt → Refute → Verify` Cyber 审计模板**。
+- [x] 端到端验证目标场景：**强模型拆解规划 → 3 个 DeepSeek Worker 在独立 Worktree 并行编码 → Verifier 跑测试并交叉审查 → 自动合并主分支**。
 
 ### Phase 3：极客 TUI 看板、OS 沙箱与生态扩展（第 6–7 周）
-- [ ] 用 `ratatui` 打造 `myriad-tui`：底部 `[ORCH]` 双模状态栏与两步模型/思考档位选择器、Swarm Board 侧栏/全屏面板、左侧 Worker 状态与预算栏、主视图实时流式输出与语法高亮 Diff、快捷键一键切入任意 Worker 插话/暂停/换模型。
-- [ ] 集成 Linux `Landlock`（及 macOS `sandbox-exec`）沙箱与 `PreToolUse` Hooks。
-- [ ] 接入 MCP Client 与按需 LSP 诊断。
+- [x] 用 `ratatui` 打造 `myriad-tui`：Workers 列表、Swarm Board 游标增量、Token Budget 仪表盘、实时 Worker 日志流与语法高亮 Diff（自动拉取选中 Worker Diff + 回车提交任务）、快捷键一键切入任意 Worker 插话/暂停/换模型。
+- [x] 集成 Linux `Landlock` 沙箱与 `PreToolUse` Hooks（并已接通 `config.toml` 配置项）。
+- [x] 接入 MCP Client 与按需 LSP 诊断（`Write`/`Edit` 后自动附加诊断）。
 
 ### Phase 4：进阶编排、三线自优化与异构兼容（长期演进）
-- [ ] 完整 Task DAG 自动依赖调度与失败自动重试/降级策略。
-- [ ] **三线指标驱动的自优化闭环**：Orchestrator 档位/步数自动调优 + Playbook 版本回滚/A-B + **`/refine-prompt`**（基于违纪与摩擦日志生成 `profiles/` 最小补丁并回归验证）。
-- [ ] 增强 Cyber 安全研究工作流（受控测试隔离、审计日志、专用工具模板）。
+- [x] 完整 Task DAG 自动依赖调度与失败自动重试/降级策略（`myriad-swarm::scheduler`）。
+- [x] **原生可逆分层 Compaction（借鉴 ACP 思路）**：基于 JSONL Session Tree 的 LSM 式渐进折叠（保留 `tool_call/result` 原子对保护），提供 `fold` / `unfold` / `search` / `status` / `project` 无损回溯（`myriad-core::compaction`）。
+- [x] **三线指标驱动的自优化闭环**：Orchestrator 护栏参数自动调优 + Playbook 版本持久化与回滚 + **`/refine-prompt`** 违纪摩擦最小补丁生成（`myriad-swarm::playbook` & `myriad-core::optimizer`）。
+- [x] 增强 Cyber 安全研究工作流（`Hunt → Refute → Verify` 三阶段审计 DAG 模板与误报过滤，`myriad-swarm::cyber`）。
 - [ ] 可选：轻量 Web Swarm 看板；以及外部 CLI Worker Adapter（按需把 Claude Code / Codex / OpenCode 纳管为异构 Worker）。
 
 ---

@@ -47,5 +47,6 @@ nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#gcc -c cargo test --workspace
 | OS 沙箱 / JSON-RPC 协议 | `/home/yz/refs/codex` | Apache-2.0 | Linux `Landlock` / macOS `sandbox-exec`、`app-server` JSON-RPC (`thread/turn/item`)、SQLite 持久化 |
 | Rust Swarm / Daemon / 自演进 | `/home/yz/refs/prime-agent` | MIT | 严格单向多 Crate 分层、Daemon 可重连 Session、Nuclear Family 拓扑、RLM 外置上下文、`/refine` |
 | Rust Daemon / 多端解耦 / 跨会话 | `/home/yz/refs/miyu` | AGPL-3.0 | 轻量常驻守护进程、跨会话消息、TUI/Web/CLI 多客户端解耦 |
+| 长程上下文可逆折叠（ACP） | `/home/yz/refs/billion-context` | MIT + 署名条款 | `paper/` 论文、`kernel/` LSM 式分层增量压缩、`compress`/`decompress`/`search_context`/`acp_status` 四工具、96–99% 前缀缓存保活、`SESSION-IDENTITY.md` / `MESSAGE-IDENTITY.md` |
 | 垂直双模 Orchestrator 原型 | `/home/yz/opencode-agy-orchestrator` | MIT | 同会话 `Planner ↔ Executor` 状态机、三道硬护栏、`model:variant` 选择器、单测边界用例 |
 | 水平 Swarm 团队原型 | `/home/yz/opencode-ensemble` | MIT | Swarm Board 游标增量、`family.ts`、`playbook.ts` 轨迹提炼、`preserved/*` 分支保护、`Hunt → Refute → Verify` |

@@ -219,6 +219,21 @@ impl SwarmRuntime {
         ))
     }
 
+    /// Current uncommitted diff of a worker's isolated worktree.
+    pub fn worker_diff(&self, task_id: &str) -> anyhow::Result<String> {
+        let worktree = {
+            let workers = self.workers.lock().unwrap();
+            let handle = workers
+                .get(&format!("worker-{task_id}"))
+                .with_context(|| format!("no worker for task `{task_id}`"))?;
+            Worktree {
+                path: handle.path.clone(),
+                branch: handle.branch.clone(),
+            }
+        };
+        self.pool.diff(&worktree)
+    }
+
     /// Ask a worker to stop at its next checkpoint.
     pub fn kill(&self, task_id: &str) {
         if let Some(handle) = self

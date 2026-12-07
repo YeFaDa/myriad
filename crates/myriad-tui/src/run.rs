@@ -32,9 +32,13 @@ pub fn run(mut app: App, mut client: Option<DaemonClient>) -> io::Result<()> {
             }
             if !disconnected
                 && let Some(worker) = app.selected_worker().map(|worker| worker.id.clone())
-                && let Ok(update) = daemon.worker_log(&worker, app.log_cursor)
             {
-                app.ingest_worker_log(update);
+                if let Ok(update) = daemon.worker_log(&worker, app.log_cursor) {
+                    app.ingest_worker_log(update);
+                }
+                if let Ok(diff) = daemon.worker_diff(&worker) {
+                    app.diff = diff;
+                }
             }
             if disconnected {
                 client = None;
@@ -83,7 +87,17 @@ pub fn run(mut app: App, mut client: Option<DaemonClient>) -> io::Result<()> {
 
 fn dispatch(app: &mut App, client: Option<&mut DaemonClient>, action: AppAction) {
     match action {
-        AppAction::Submit(line) => app.push_board(format!("submitted: {line}")),
+        AppAction::Submit(line) => {
+            if let Some(client) = client {
+                let id = format!("task-{}", app.board.len() + 1);
+                match client.submit_task(&id, &line) {
+                    Ok(created) => app.push_board(format!("submitted task `{created}`: {line}")),
+                    Err(error) => app.push_board(format!("submit error: {error}")),
+                }
+            } else {
+                app.push_board(format!("submitted (offline): {line}"));
+            }
+        }
         AppAction::Steer {
             worker,
             instruction,

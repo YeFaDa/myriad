@@ -190,12 +190,64 @@ impl LimitsConfig {
     }
 }
 
+/// Sandbox configuration (`[sandbox]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SandboxConfig {
+    /// `off` (default), `read_only`, or `workspace_write`.
+    pub mode: Option<String>,
+    /// Extra writable roots in addition to the workspace root.
+    #[serde(default)]
+    pub writable_roots: Vec<PathBuf>,
+}
+
+impl SandboxConfig {
+    /// Build a [`myriad_tools::SandboxPolicy`] rooted at `workspace`, or `None` when disabled.
+    pub fn policy(&self, workspace: &Path) -> anyhow::Result<Option<myriad_tools::SandboxPolicy>> {
+        match self.mode.as_deref().unwrap_or("off") {
+            "off" | "none" | "" => Ok(None),
+            "read_only" | "readonly" => Ok(Some(myriad_tools::SandboxPolicy::read_only())),
+            "workspace_write" | "workspace" => {
+                let mut policy = myriad_tools::SandboxPolicy::workspace_write(workspace);
+                policy
+                    .writable_roots
+                    .extend(self.writable_roots.iter().cloned());
+                Ok(Some(policy))
+            }
+            other => anyhow::bail!(
+                "unknown sandbox.mode `{other}` (expected: off, read_only, workspace_write)"
+            ),
+        }
+    }
+}
+
+/// Hook configuration (`[hooks]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HooksConfig {
+    /// Shell command executed before every tool call (`MYRIAD_TOOL_NAME`, `MYRIAD_TOOL_INPUT`).
+    pub pre_tool_use: Option<String>,
+}
+
+impl HooksConfig {
+    pub fn hooks(&self) -> myriad_tools::Hooks {
+        match &self.pre_tool_use {
+            Some(cmd) if !cmd.trim().is_empty() => {
+                myriad_tools::Hooks::new().with_pre_tool_use(cmd.clone())
+            }
+            _ => myriad_tools::Hooks::new(),
+        }
+    }
+}
+
 /// Root configuration document.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub agent: AgentConfig,
     pub limits: LimitsConfig,
+    pub sandbox: SandboxConfig,
+    pub hooks: HooksConfig,
     pub providers: BTreeMap<String, ProviderConfig>,
 }
 

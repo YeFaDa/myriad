@@ -143,6 +143,27 @@ impl DaemonClient {
         Ok(serde_json::from_value(value)?)
     }
 
+    /// Current uncommitted diff of a worker's worktree.
+    pub fn worker_diff(&mut self, worker: &str) -> anyhow::Result<String> {
+        let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
+        let value = self.request("swarm.diff", json!({ "task_id": task_id }))?;
+        Ok(value
+            .get("diff")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    /// Submit a new task to the daemon's task graph.
+    pub fn submit_task(&mut self, id: &str, title: &str) -> anyhow::Result<String> {
+        let value = self.request("task.add", json!({ "id": id, "title": title }))?;
+        Ok(value
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_string())
+    }
+
     /// Stop a worker.
     pub fn kill(&mut self, worker: &str) -> anyhow::Result<()> {
         let task_id = worker.strip_prefix("worker-").unwrap_or(worker);

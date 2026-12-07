@@ -5,8 +5,10 @@
 
 pub mod agent;
 pub mod artifacts;
+pub mod compaction;
 pub mod config;
 pub mod control;
+pub mod optimizer;
 pub mod orchestrator;
 pub mod prompt;
 pub mod session;

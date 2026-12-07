@@ -229,6 +229,14 @@ impl DaemonState {
                     }),
                 }
             }
+            "swarm.diff" => {
+                let task_id = field(&params, "task_id")?;
+                let diff = self.runtime.worker_diff(&task_id).map_err(|error| RpcError {
+                    code: -32000,
+                    message: error.to_string(),
+                })?;
+                Ok(json!({ "diff": diff }))
+            }
             "swarm.kill" => {
                 let task_id = field(&params, "task_id")?;
                 self.runtime.kill(&task_id);

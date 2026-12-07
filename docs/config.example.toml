@@ -26,3 +26,12 @@ requests_per_sec = 2.0
 burst = 4.0
 token_budget = 1000000
 max_retries = 3
+
+[sandbox]
+# Linux Landlock OS sandbox for Bash tool: off | read_only | workspace_write
+mode = "off"
+# writable_roots = ["/tmp"]
+
+[hooks]
+# Optional PreToolUse shell guard (receives MYRIAD_TOOL_NAME & MYRIAD_TOOL_INPUT).
+# pre_tool_use = "test \"$MYRIAD_TOOL_NAME\" != Bash || echo ok"

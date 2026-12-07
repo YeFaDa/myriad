@@ -183,7 +183,10 @@ async fn repl() -> anyhow::Result<()> {
         .unwrap_or_else(|| provider_config.model.clone());
 
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
-    let ctx = ToolContext::new(&cwd);
+    let mut ctx = ToolContext::new(&cwd).with_hooks(config.hooks.hooks());
+    if let Some(policy) = config.sandbox.policy(&cwd)? {
+        ctx = ctx.with_sandbox(policy);
+    }
     let tools = ToolRegistry::core();
 
     // Three-layer system prompt: base, profile, project rules, dynamic context.
