@@ -48,6 +48,10 @@ async fn main() -> anyhow::Result<()> {
             print!("{USAGE}");
             return Ok(());
         }
+        Some("tui") => {
+            myriad_tui::run(myriad_tui::App::new())?;
+            return Ok(());
+        }
         Some("models") => {
             return cmd_models(&args[1..]).await;
         }
