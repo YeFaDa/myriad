@@ -75,7 +75,7 @@ impl SandboxPolicy {
             .create()?
             .add_rules(landlock::path_beneath_rules(&["/"], access_ro))?
             .add_rules(landlock::path_beneath_rules(&["/dev/null"], access_rw))?
-            .set_no_new_privs(true);
+            .no_new_privs(true);
         if !self.writable_roots.is_empty() {
             ruleset = ruleset.add_rules(landlock::path_beneath_rules(
                 &self.writable_roots,
