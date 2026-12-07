@@ -3,13 +3,15 @@
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 
 use crate::app::{App, Effect, Item, Modal, NoticeLevel, UiEvent, UiKey};
 use crate::client::DaemonClient;
-use crate::render;
+use crate::render::{self, HitMap};
 
 /// Channel pair connecting the TUI to the async session driver.
 pub struct Session {
@@ -40,9 +42,10 @@ pub fn run(mut app: App, mut client: Option<DaemonClient>, mut session: Session)
         event::EnableMouseCapture
     );
     let mut iterations = 0u32;
+    let mut hits = HitMap::default();
 
     let result = loop {
-        if let Err(error) = terminal.draw(|frame| render::draw(frame, &app)) {
+        if let Err(error) = terminal.draw(|frame| render::draw_with_hits(frame, &app, &mut hits)) {
             break Err(error);
         }
 
@@ -84,24 +87,36 @@ pub fn run(mut app: App, mut client: Option<DaemonClient>, mut session: Session)
                     break Ok(());
                 }
             }
-            Ok(Event::Mouse(mouse)) => {
-                let mapped = match mouse.kind {
-                    MouseEventKind::ScrollUp => Some(UiKey::ScrollUp),
-                    MouseEventKind::ScrollDown => Some(UiKey::ScrollDown),
-                    _ => None,
-                };
-                if let Some(mapped) = mapped
-                    && let Some(effect) = app.handle_key(mapped)
-                    && !dispatch(&mut app, client.as_mut(), &session, effect)
-                {
-                    break Ok(());
+            Ok(Event::Mouse(mouse)) => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    if let Some(effect) = app.handle_key(UiKey::ScrollUp)
+                        && !dispatch(&mut app, client.as_mut(), &session, effect)
+                    {
+                        break Ok(());
+                    }
                 }
-            }
+                MouseEventKind::ScrollDown => {
+                    if let Some(effect) = app.handle_key(UiKey::ScrollDown)
+                        && !dispatch(&mut app, client.as_mut(), &session, effect)
+                    {
+                        break Ok(());
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(action) = hits.hit(mouse.column, mouse.row)
+                        && let Some(effect) = app.handle_hit(action)
+                        && !dispatch(&mut app, client.as_mut(), &session, effect)
+                    {
+                        break Ok(());
+                    }
+                }
+                _ => {}
+            },
             Ok(Event::Paste(text)) => {
                 let cleaned = text.replace(['\r', '\n'], "");
                 match &mut app.modal {
                     Some(Modal::Login { key, .. }) => key.push_str(&cleaned),
-                    Some(Modal::ModelPicker { query, selected }) => {
+                    Some(Modal::ModelPicker { query, selected, .. }) => {
                         query.push_str(&cleaned);
                         *selected = 0;
                     }
@@ -188,6 +203,11 @@ fn dispatch(
         }
         Effect::SelectModel(model) => {
             if commands.send(format!("/model {model}")).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::SelectOrchModel { role, spec } => {
+            if commands.send(format!("/orch {role} {spec}")).is_err() {
                 app.push_notice(NoticeLevel::Error, "session driver is gone");
             }
         }

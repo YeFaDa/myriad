@@ -15,8 +15,8 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use myriad_wire::Provider;
 use serde::{Deserialize, Serialize};
@@ -226,6 +226,7 @@ pub struct Orchestrator {
     pending_review_note: Option<String>,
     last_handoff: Option<Mode>,
     plan_mode_flag: Arc<AtomicBool>,
+    active_slot: Arc<RwLock<ModelSlot>>,
 }
 
 impl Orchestrator {
@@ -234,6 +235,7 @@ impl Orchestrator {
         agent.tools_mut().push(Box::new(ExitPlanMode));
         let slot = ModelSlot::new(agent.provider().clone(), agent.model())
             .with_effort(agent.reasoning_effort().map(str::to_string));
+        let active_slot = Arc::new(RwLock::new(slot.clone()));
         let mut orchestrator = Self {
             agent,
             enabled: true,
@@ -249,6 +251,7 @@ impl Orchestrator {
             pending_review_note: None,
             last_handoff: None,
             plan_mode_flag: Arc::new(AtomicBool::new(false)),
+            active_slot,
         };
         orchestrator.apply_mode();
         orchestrator
@@ -277,6 +280,31 @@ impl Orchestrator {
     /// Shared flag indicating whether read-only Plan mode is currently enforced.
     pub fn plan_mode_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.plan_mode_flag)
+    }
+
+    /// Shared handle to the currently active [`ModelSlot`] (tracks model switches
+    /// and Plan ↔ Execute role swaps in real time).
+    pub fn active_slot(&self) -> Arc<RwLock<ModelSlot>> {
+        Arc::clone(&self.active_slot)
+    }
+
+    /// Update the active model slot: in single-model mode updates the agent
+    /// directly; in `/orch` dual-model mode updates the currently active role
+    /// (`planner` in Plan mode, `executor` in Execute mode).
+    pub fn set_active_slot(&mut self, slot: ModelSlot) {
+        if self.enabled {
+            match self.mode {
+                Mode::Plan => self.planner = slot,
+                Mode::Execute => self.executor = slot,
+            }
+            self.apply_mode();
+        } else {
+            self.agent.set_provider(slot.provider.clone());
+            self.agent.set_model(slot.model.clone());
+            self.agent
+                .set_reasoning_effort(slot.reasoning_effort.clone());
+            *self.active_slot.write().unwrap() = slot;
+        }
     }
 
     /// Use different models for planning and execution (shared session).
@@ -404,6 +432,7 @@ impl Orchestrator {
                 self.agent.set_model(self.planner.model.clone());
                 self.agent
                     .set_reasoning_effort(self.planner.reasoning_effort.clone());
+                *self.active_slot.write().unwrap() = self.planner.clone();
                 self.agent.set_allowlist(Some(allowed));
                 self.agent.set_denylist(None);
 
@@ -436,6 +465,7 @@ impl Orchestrator {
                 self.agent.set_model(self.executor.model.clone());
                 self.agent
                     .set_reasoning_effort(self.executor.reasoning_effort.clone());
+                *self.active_slot.write().unwrap() = self.executor.clone();
                 self.agent.set_allowlist(None);
                 self.agent
                     .set_denylist(Some(vec![EXIT_PLAN_MODE.to_string()]));
@@ -932,5 +962,41 @@ mod tests {
         assert!(!tools.contains(&"Bash".to_string()));
         assert!(!tools.contains(&EXIT_PLAN_MODE.to_string()));
         assert_eq!(req.system.as_deref(), Some("Custom Agent Prompt"));
+    }
+
+    #[test]
+    fn set_active_slot_updates_live_slot_and_active_orch_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let p_init = Arc::new(ScriptedProvider::new("p0", vec![]));
+        let p_alt = Arc::new(ScriptedProvider::new("p1", vec![]));
+        let agent = Agent::new(
+            p_init.clone(),
+            ToolRegistry::core(),
+            ToolContext::new(dir.path()),
+            AgentOptions::new("m0"),
+        );
+        let mut orch = Orchestrator::new(agent, Guardrails::default()).with_enabled(false);
+        let live = orch.active_slot();
+        assert_eq!(live.read().unwrap().model, "m0");
+
+        orch.set_active_slot(ModelSlot::new(p_alt.clone(), "m-single").with_effort(Some("high".into())));
+        assert_eq!(orch.agent().model(), "m-single");
+        assert_eq!(live.read().unwrap().model, "m-single");
+        assert_eq!(live.read().unwrap().reasoning_effort.as_deref(), Some("high"));
+
+        orch.set_enabled(true);
+        orch.set_planner(ModelSlot::new(p_init.clone(), "planner-a"));
+        orch.set_executor(ModelSlot::new(p_init.clone(), "exec-a"));
+        orch.set_mode(Mode::Plan);
+        assert_eq!(live.read().unwrap().model, "planner-a");
+
+        orch.set_active_slot(ModelSlot::new(p_alt.clone(), "planner-b").with_effort(Some("medium".into())));
+        assert_eq!(orch.planner_slot().model, "planner-b");
+        assert_eq!(live.read().unwrap().model, "planner-b");
+
+        orch.set_mode(Mode::Execute);
+        assert_eq!(live.read().unwrap().model, "exec-a");
+        orch.set_mode(Mode::Plan);
+        assert_eq!(live.read().unwrap().model, "planner-b");
     }
 }

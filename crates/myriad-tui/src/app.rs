@@ -4,6 +4,8 @@
 //! [`UiEvent`]s coming from the session driver and the swarm daemon; nothing
 //! here talks to a model or a socket, so every rule is unit-testable.
 
+use std::collections::HashMap;
+
 use myriad_core::stream::TurnEvent;
 use myriad_swarm::{BoardEvent, Task, TaskStatus};
 
@@ -201,6 +203,11 @@ pub enum Effect {
     CycleAgent,
     /// Hot-swap the active model from the picker.
     SelectModel(String),
+    /// Set Planner or Executor model (`role` = "planner" | "executor", `spec` = `model[:effort]`).
+    SelectOrchModel {
+        role: String,
+        spec: String,
+    },
     /// Save an encrypted provider key without echoing it to the transcript.
     Login {
         provider: String,
@@ -254,7 +261,15 @@ pub enum UiEvent {
     Catalog {
         models: Vec<String>,
     },
+    ContextLimits {
+        limits: HashMap<String, u64>,
+    },
+    ContextUsed(u64),
     OrchSummary(Option<String>),
+    OrchSlots {
+        planner: String,
+        executor: String,
+    },
     Agent {
         name: String,
         agents: Vec<String>,
@@ -330,10 +345,11 @@ impl Input {
     }
 
     pub fn move_end(&mut self) {
-        self.cursor = self.text[self.byte_index()..]
+        let start = self.byte_index();
+        self.cursor = self.text[start..]
             .find('\n')
-            .map_or(self.text.chars().count(), |i| {
-                self.cursor + self.text[self.byte_index()..i].chars().count()
+            .map_or(self.text.chars().count(), |rel| {
+                self.cursor + self.text[start..start + rel].chars().count()
             });
     }
 
@@ -369,12 +385,84 @@ pub struct FilePicker {
 /// Built-in provider presets offered in the encrypted Vault login modal.
 pub const LOGIN_PROVIDERS: &[&str] = &["opencode-go", "deepseek", "anthropic"];
 
+/// Reasoning effort levels selectable in the interactive model picker.
+pub const EFFORT_LEVELS: &[&str] = &["default", "low", "medium", "high"];
+
+/// Subcommands offered after typing `/orch `.
+pub const ORCH_SUBCOMMANDS: &[(&str, &str, bool)] = &[
+    ("on", "enable dual-model orchestrator (Plan ↔ Execute)", true),
+    ("off", "disable orchestrator (single-model mode)", true),
+    ("status", "show Planner / Executor slots & guardrails", true),
+    ("planner", "pick or set Planner model (Enter opens picker)", true),
+    ("executor", "pick or set Executor model (Enter opens picker)", true),
+    ("models", "set both: /orch models <planner> <executor>", false),
+    ("plan", "enable & enter Plan mode", true),
+    ("exec", "approve plan & enter Execute mode", true),
+];
+
+/// Which role the interactive model picker applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerTarget {
+    #[default]
+    Active,
+    Planner,
+    Executor,
+}
+
+impl PickerTarget {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Active => Self::Planner,
+            Self::Planner => Self::Executor,
+            Self::Executor => Self::Active,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Planner => "Planner",
+            Self::Executor => "Executor",
+        }
+    }
+}
+
+/// One completion item in the contextual slash-command palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub label: String,
+    pub insert: String,
+    pub description: String,
+    pub submit_on_enter: bool,
+}
+
+/// Interactive click targets recorded during TUI rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HitAction {
+    ToggleMode,
+    CycleAgent,
+    OpenModelPicker(PickerTarget),
+    ToggleHelp,
+    ToggleRail,
+    SelectPaletteItem(usize),
+    SelectFileItem(usize),
+    SelectModelItem(usize),
+    SetPickerTarget(PickerTarget),
+    CycleEffort,
+    SelectLoginProvider(usize),
+    CloseOverlay,
+    FocusComposer,
+    Noop,
+}
+
 /// Centered interactive modal overlays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modal {
     ModelPicker {
         query: String,
         selected: usize,
+        target: PickerTarget,
+        effort_index: usize,
     },
     Login {
         provider_index: usize,
@@ -517,9 +605,15 @@ pub struct App {
     pub agent_name: String,
     pub agents: Vec<String>,
     pub orch_summary: Option<String>,
+    pub orch_planner: String,
+    pub orch_executor: String,
+    pub toast: Option<(NoticeLevel, String, usize)>,
     pub busy: bool,
     pub tokens_used: u64,
     pub token_budget: Option<u64>,
+    pub context_used: u64,
+    pub context_limit: Option<u64>,
+    pub model_context_limits: HashMap<String, u64>,
     pub items: Vec<Item>,
     pub scroll: usize,
     pub verbose: bool,
@@ -543,13 +637,23 @@ pub struct App {
 
 impl App {
     pub fn new(workspace: impl Into<String>, model: impl Into<String>) -> Self {
+        let model = model.into();
+        let context_limit = default_context_limit(&model);
         Self {
             workspace: workspace.into(),
-            model: model.into(),
+            model,
             mode: "execute".into(),
             agent_name: "build".into(),
+            context_limit,
             ..Self::default()
         }
+    }
+
+    fn resolve_context_limit(&self, model: &str) -> Option<u64> {
+        self.model_context_limits
+            .get(model)
+            .copied()
+            .or_else(|| default_context_limit(model))
     }
 
     /// Fraction of the token budget consumed, clamped to `[0, 1]`.
@@ -575,6 +679,11 @@ impl App {
         });
     }
 
+    /// Show a transient footer toast (~3s).
+    pub fn set_toast(&mut self, level: NoticeLevel, text: impl Into<String>) {
+        self.toast = Some((level, text.into(), 50));
+    }
+
     /// Merge one driver event.
     pub fn ingest(&mut self, event: UiEvent) {
         match event {
@@ -586,14 +695,28 @@ impl App {
                 provider,
                 busy,
             } => {
-                if let Some(mode) = mode {
-                    if mode != self.mode {
-                        self.mode = mode.clone();
-                        self.push_notice(NoticeLevel::Info, format!("mode \u{2192} {mode}"));
-                    }
+                if let Some(mode) = mode
+                    && mode != self.mode
+                {
+                    self.mode = mode.clone();
+                    let label = if mode == "plan" {
+                        "Permission \u{2192} PLAN (read-only)"
+                    } else {
+                        "Permission \u{2192} EXECUTE (full write)"
+                    };
+                    self.set_toast(
+                        if mode == "plan" {
+                            NoticeLevel::Warn
+                        } else {
+                            NoticeLevel::Info
+                        },
+                        label,
+                    );
+                    self.push_notice(NoticeLevel::Info, format!("mode \u{2192} {mode}"));
                 }
                 if let Some(model) = model {
                     self.model = model;
+                    self.context_limit = self.resolve_context_limit(&self.model);
                 }
                 if let Some(provider) = provider {
                     self.provider = provider;
@@ -609,8 +732,22 @@ impl App {
                 }
             }
             UiEvent::Catalog { models } => self.set_model_catalog(models),
+            UiEvent::ContextLimits { limits } => {
+                self.model_context_limits = limits;
+                self.context_limit = self.resolve_context_limit(&self.model);
+            }
+            UiEvent::ContextUsed(used) => {
+                self.context_used = used;
+            }
             UiEvent::OrchSummary(summary) => self.orch_summary = summary,
+            UiEvent::OrchSlots { planner, executor } => {
+                self.orch_planner = planner;
+                self.orch_executor = executor;
+            }
             UiEvent::Agent { name, agents } => {
+                if name != self.agent_name {
+                    self.set_toast(NoticeLevel::Info, format!("Agent \u{2192} {name}"));
+                }
                 self.agent_name = name;
                 self.agents = agents;
             }
@@ -682,7 +819,12 @@ impl App {
             TurnEvent::Usage {
                 input_tokens,
                 output_tokens,
-            } => self.tokens_used = self.tokens_used.saturating_add(input_tokens + output_tokens),
+            } => {
+                self.tokens_used = self.tokens_used.saturating_add(input_tokens + output_tokens);
+                if input_tokens > 0 {
+                    self.context_used = input_tokens;
+                }
+            }
             TurnEvent::Done { .. } => {
                 self.busy = false;
                 self.busy_ticks = 0;
@@ -704,6 +846,12 @@ impl App {
             self.busy_ticks = 0;
         }
         self.ctrl_c_ticks = self.ctrl_c_ticks.saturating_sub(1);
+        if let Some((_, _, ticks)) = &mut self.toast {
+            *ticks = ticks.saturating_sub(1);
+            if *ticks == 0 {
+                self.toast = None;
+            }
+        }
     }
 
     /// Scan `self.workspace` for up to 400 relative file paths used by `@file` completion.
@@ -717,11 +865,27 @@ impl App {
 
     /// Open the interactive model picker modal, requesting live catalog if empty.
     pub fn open_model_picker(&mut self) -> Option<Effect> {
+        let default_target = if self.orch_summary.is_some() {
+            if self.mode == "plan" {
+                PickerTarget::Planner
+            } else {
+                PickerTarget::Executor
+            }
+        } else {
+            PickerTarget::Active
+        };
+        self.open_model_picker_for(default_target)
+    }
+
+    /// Open the interactive model picker modal pre-targeted at `Active`, `Planner`, or `Executor`.
+    pub fn open_model_picker_for(&mut self, target: PickerTarget) -> Option<Effect> {
         self.palette = None;
         self.file_picker = None;
         self.modal = Some(Modal::ModelPicker {
             query: String::new(),
             selected: 0,
+            target,
+            effort_index: 0,
         });
         self.rail.models.is_empty().then_some(Effect::RequestModels)
     }
@@ -791,14 +955,28 @@ impl App {
 
     pub(crate) fn refresh_palette(&mut self) {
         let text = self.input.text.as_str();
-        let is_command = text.starts_with('/') && !text.contains([' ', '\n']);
-        if is_command && !self.palette_dismissed {
-            self.palette = Some(Palette {
-                query: text.to_string(),
-                selected: 0,
-            });
-            self.file_picker = None;
-            return;
+        if text.starts_with('/') && !text.contains('\n') && !self.palette_dismissed {
+            let matches = self.palette_matches_for(text);
+            if !matches.is_empty() {
+                let changed = self
+                    .palette
+                    .as_ref()
+                    .is_none_or(|p| p.query != text);
+                let selected = if changed {
+                    0
+                } else {
+                    self.palette
+                        .as_ref()
+                        .map(|p| p.selected.min(matches.len().saturating_sub(1)))
+                        .unwrap_or(0)
+                };
+                self.palette = Some(Palette {
+                    query: text.to_string(),
+                    selected,
+                });
+                self.file_picker = None;
+                return;
+            }
         }
         self.palette = None;
         self.refresh_file_picker();
@@ -827,27 +1005,192 @@ impl App {
         }
     }
 
-    /// Slash commands matching the current palette query.
-    pub fn palette_matches(&self) -> Vec<(&'static str, &'static str)> {
+    /// Title shown above the active slash-command palette.
+    pub fn palette_title(&self) -> &'static str {
+        let Some(palette) = &self.palette else {
+            return " Commands ";
+        };
+        let q = palette.query.as_str();
+        if q.starts_with("/orch planner ") {
+            " /orch planner — models "
+        } else if q.starts_with("/orch executor ") {
+            " /orch executor — models "
+        } else if q.starts_with("/orch ") {
+            " /orch subcommands "
+        } else if q.starts_with("/agent ") {
+            " /agent — primary agents "
+        } else if q.starts_with("/model ") {
+            " /model — models "
+        } else if q.starts_with("/login ") {
+            " /login — providers "
+        } else if q.starts_with("/swarm ") {
+            " /swarm "
+        } else {
+            " Commands "
+        }
+    }
+
+    /// Slash commands or subcommands matching the current palette query.
+    pub fn palette_matches(&self) -> Vec<PaletteItem> {
         let Some(palette) = &self.palette else {
             return Vec::new();
         };
-        COMMANDS
-            .iter()
-            .filter(|(name, _)| name.starts_with(palette.query.as_str()))
-            .copied()
+        self.palette_matches_for(&palette.query)
+    }
+
+    fn palette_matches_for(&self, query: &str) -> Vec<PaletteItem> {
+        if !query.starts_with('/') || query.contains('\n') {
+            return Vec::new();
+        }
+        if !query.contains(' ') {
+            return COMMANDS
+                .iter()
+                .filter(|(name, _)| name.starts_with(query))
+                .map(|(name, desc)| {
+                    let needs_arg = matches!(
+                        *name,
+                        "/orch" | "/agent" | "/swarm" | "/swarm-audit" | "/plan" | "/model" | "/login"
+                    );
+                    PaletteItem {
+                        label: (*name).to_string(),
+                        insert: if needs_arg {
+                            format!("{name} ")
+                        } else {
+                            (*name).to_string()
+                        },
+                        description: (*desc).to_string(),
+                        submit_on_enter: !needs_arg,
+                    }
+                })
+                .collect();
+        }
+
+        if let Some(rest) = query.strip_prefix("/orch ") {
+            if let Some(spec_q) = rest.strip_prefix("planner ") {
+                if spec_q.contains(' ') {
+                    return Vec::new();
+                }
+                return self.model_palette_items("/orch planner", spec_q, "set planner model");
+            }
+            if let Some(spec_q) = rest.strip_prefix("executor ") {
+                if spec_q.contains(' ') {
+                    return Vec::new();
+                }
+                return self.model_palette_items("/orch executor", spec_q, "set executor model");
+            }
+            if rest.contains(' ') {
+                return Vec::new();
+            }
+            return ORCH_SUBCOMMANDS
+                .iter()
+                .filter(|(sub, _, _)| sub.starts_with(rest))
+                .map(|(sub, desc, submit)| PaletteItem {
+                    label: (*sub).to_string(),
+                    insert: if *submit {
+                        format!("/orch {sub}")
+                    } else {
+                        format!("/orch {sub} ")
+                    },
+                    description: (*desc).to_string(),
+                    submit_on_enter: *submit,
+                })
+                .collect();
+        }
+
+        if let Some(rest) = query.strip_prefix("/agent ") {
+            if rest.contains(' ') {
+                return Vec::new();
+            }
+            let lower = rest.to_lowercase();
+            return self
+                .agents
+                .iter()
+                .filter(|name| lower.is_empty() || name.to_lowercase().contains(&lower))
+                .map(|name| PaletteItem {
+                    label: name.clone(),
+                    insert: format!("/agent {name}"),
+                    description: if name == &self.agent_name {
+                        "active primary agent".into()
+                    } else {
+                        "switch primary agent".into()
+                    },
+                    submit_on_enter: true,
+                })
+                .collect();
+        }
+
+        if let Some(rest) = query.strip_prefix("/model ") {
+            if rest.contains(' ') {
+                return Vec::new();
+            }
+            return self.model_palette_items("/model", rest, "switch active model");
+        }
+
+        if let Some(rest) = query.strip_prefix("/login ") {
+            if rest.contains(' ') {
+                return Vec::new();
+            }
+            return LOGIN_PROVIDERS
+                .iter()
+                .filter(|p| p.starts_with(rest))
+                .map(|p| PaletteItem {
+                    label: (*p).to_string(),
+                    insert: format!("/login {p} "),
+                    description: "encrypted Vault provider".into(),
+                    submit_on_enter: false,
+                })
+                .collect();
+        }
+
+        if let Some(rest) = query.strip_prefix("/swarm ")
+            && !rest.contains(' ')
+            && "audit".starts_with(rest)
+        {
+            return vec![PaletteItem {
+                label: "audit".into(),
+                insert: "/swarm audit ".into(),
+                description: "Hunt → Refute → Verify security audit".into(),
+                submit_on_enter: false,
+            }];
+        }
+
+        Vec::new()
+    }
+
+    fn model_palette_items(&self, prefix: &str, query: &str, desc: &str) -> Vec<PaletteItem> {
+        let lower = query.to_lowercase();
+        let mut models = self.rail.models.clone();
+        if !self.model.is_empty()
+            && self.model != "unconfigured"
+            && !models.iter().any(|m| m == &self.model)
+        {
+            models.insert(0, self.model.clone());
+        }
+        models
+            .into_iter()
+            .filter(|m| lower.is_empty() || m.to_lowercase().contains(&lower))
+            .take(10)
+            .map(|id| PaletteItem {
+                description: if id == self.model {
+                    format!("{desc} (active)")
+                } else {
+                    desc.into()
+                },
+                insert: format!("{prefix} {id}"),
+                label: id,
+                submit_on_enter: true,
+            })
             .collect()
     }
 
-    fn complete_palette(&mut self) {
+    fn complete_palette(&mut self) -> Option<PaletteItem> {
         let matches = self.palette_matches();
         let selected = self.palette.as_ref().map(|p| p.selected).unwrap_or(0);
-        let Some((name, _)) = matches.get(selected) else {
-            return;
-        };
-        self.input.text = format!("{name} ");
+        let item = matches.get(selected).cloned()?;
+        self.input.text = item.insert.clone();
         self.input.cursor = self.input.text.chars().count();
         self.palette = None;
+        Some(item)
     }
 
     fn complete_file_picker(&mut self) -> bool {
@@ -874,8 +1217,18 @@ impl App {
 
     fn submit(&mut self) -> Option<Effect> {
         if self.palette.is_some() && !self.palette_matches().is_empty() {
-            self.complete_palette();
-            return None;
+            let matches = self.palette_matches();
+            let selected = self.palette.as_ref().map(|p| p.selected).unwrap_or(0);
+            let already_typed = matches.get(selected).is_some_and(|item| {
+                self.input.text.trim() == item.insert.trim() && item.submit_on_enter
+            });
+            if let Some(item) = self.complete_palette()
+                && !item.submit_on_enter
+                && !already_typed
+            {
+                self.refresh_palette();
+                return None;
+            }
         }
         if self.file_picker.is_some() && self.complete_file_picker() {
             return None;
@@ -920,6 +1273,12 @@ impl App {
         if trimmed == "/model" || trimmed == "/models" {
             return self.open_model_picker();
         }
+        if trimmed == "/orch planner" || trimmed == "/orch models" {
+            return self.open_model_picker_for(PickerTarget::Planner);
+        }
+        if trimmed == "/orch executor" {
+            return self.open_model_picker_for(PickerTarget::Executor);
+        }
         if let Some(worker) = self.rail.steer_target()
             && !line.starts_with('/')
         {
@@ -957,6 +1316,84 @@ impl App {
         self.input.text = self.history[index].clone();
         self.input.cursor = self.input.text.chars().count();
         self.refresh_palette();
+    }
+
+    /// Handle a mouse click hit target.
+    pub fn handle_hit(&mut self, action: HitAction) -> Option<Effect> {
+        match action {
+            HitAction::ToggleMode => Some(Effect::ToggleMode),
+            HitAction::CycleAgent => {
+                if self.agents.len() <= 1 {
+                    self.set_toast(
+                        NoticeLevel::Warn,
+                        "Only 1 agent (build) — add .myriad/agents/*.md to A/B switch",
+                    );
+                }
+                Some(Effect::CycleAgent)
+            }
+            HitAction::OpenModelPicker(target) => self.open_model_picker_for(target),
+            HitAction::ToggleHelp => {
+                self.help = !self.help;
+                None
+            }
+            HitAction::ToggleRail => {
+                self.rail.visible = !self.rail.visible;
+                if !self.rail.visible {
+                    self.focus = Focus::Composer;
+                    self.rail.inspector = false;
+                }
+                None
+            }
+            HitAction::SelectPaletteItem(idx) => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.selected = idx;
+                }
+                self.submit()
+            }
+            HitAction::SelectFileItem(idx) => {
+                if let Some(p) = self.file_picker.as_mut() {
+                    p.selected = idx;
+                }
+                self.complete_file_picker();
+                None
+            }
+            HitAction::SelectModelItem(idx) => {
+                if let Some(Modal::ModelPicker { selected, .. }) = &mut self.modal {
+                    *selected = idx;
+                }
+                self.handle_modal_key(UiKey::Enter)
+            }
+            HitAction::SetPickerTarget(new_target) => {
+                if let Some(Modal::ModelPicker { target, .. }) = &mut self.modal {
+                    *target = new_target;
+                }
+                None
+            }
+            HitAction::CycleEffort => {
+                if let Some(Modal::ModelPicker { effort_index, .. }) = &mut self.modal {
+                    *effort_index = (*effort_index + 1) % EFFORT_LEVELS.len();
+                }
+                None
+            }
+            HitAction::SelectLoginProvider(idx) => {
+                if let Some(Modal::Login { provider_index, .. }) = &mut self.modal {
+                    *provider_index = idx.min(LOGIN_PROVIDERS.len().saturating_sub(1));
+                }
+                None
+            }
+            HitAction::CloseOverlay => {
+                self.help = false;
+                self.modal = None;
+                self.palette = None;
+                self.file_picker = None;
+                None
+            }
+            HitAction::FocusComposer => {
+                self.focus = Focus::Composer;
+                None
+            }
+            HitAction::Noop => None,
+        }
     }
 
     /// Handle a key; returns the side effect the runner must dispatch.
@@ -1021,6 +1458,14 @@ impl App {
         }
         if key == UiKey::CtrlO {
             self.verbose = !self.verbose;
+            self.set_toast(
+                NoticeLevel::Info,
+                if self.verbose {
+                    "Verbose diffs: ON"
+                } else {
+                    "Verbose diffs: OFF"
+                },
+            );
             return None;
         }
 
@@ -1035,61 +1480,147 @@ impl App {
             return None;
         };
         match modal {
-            Modal::ModelPicker { mut query, mut selected } => match key {
+            Modal::ModelPicker {
+                mut query,
+                mut selected,
+                mut target,
+                mut effort_index,
+            } => match key {
                 UiKey::Esc => None,
+                UiKey::Tab => {
+                    target = target.next();
+                    self.modal = Some(Modal::ModelPicker {
+                        query,
+                        selected,
+                        target,
+                        effort_index,
+                    });
+                    None
+                }
+                UiKey::Right => {
+                    effort_index = (effort_index + 1) % EFFORT_LEVELS.len();
+                    self.modal = Some(Modal::ModelPicker {
+                        query,
+                        selected,
+                        target,
+                        effort_index,
+                    });
+                    None
+                }
+                UiKey::Left => {
+                    effort_index = (effort_index + EFFORT_LEVELS.len() - 1) % EFFORT_LEVELS.len();
+                    self.modal = Some(Modal::ModelPicker {
+                        query,
+                        selected,
+                        target,
+                        effort_index,
+                    });
+                    None
+                }
                 UiKey::Enter => {
                     self.modal = Some(Modal::ModelPicker {
                         query: query.clone(),
                         selected,
+                        target,
+                        effort_index,
                     });
                     let matches = self.model_picker_matches();
                     let picked = matches.get(selected).cloned();
                     self.modal = None;
-                    picked.map(Effect::SelectModel)
+                    picked.map(|id| {
+                        let effort = EFFORT_LEVELS[effort_index];
+                        let spec = if effort == "default" {
+                            id
+                        } else {
+                            format!("{id}:{effort}")
+                        };
+                        match target {
+                            PickerTarget::Active => Effect::SelectModel(spec),
+                            PickerTarget::Planner => Effect::SelectOrchModel {
+                                role: "planner".into(),
+                                spec,
+                            },
+                            PickerTarget::Executor => Effect::SelectOrchModel {
+                                role: "executor".into(),
+                                spec,
+                            },
+                        }
+                    })
                 }
                 UiKey::Up => {
                     self.modal = Some(Modal::ModelPicker {
                         query: query.clone(),
                         selected,
+                        target,
+                        effort_index,
                     });
                     let len = self.model_picker_matches().len();
                     if len > 0 {
                         selected = (selected as isize - 1).rem_euclid(len as isize) as usize;
                     }
-                    self.modal = Some(Modal::ModelPicker { query, selected });
+                    self.modal = Some(Modal::ModelPicker {
+                        query,
+                        selected,
+                        target,
+                        effort_index,
+                    });
                     None
                 }
                 UiKey::Down => {
                     self.modal = Some(Modal::ModelPicker {
                         query: query.clone(),
                         selected,
+                        target,
+                        effort_index,
                     });
                     let len = self.model_picker_matches().len();
                     if len > 0 {
                         selected = (selected + 1) % len;
                     }
-                    self.modal = Some(Modal::ModelPicker { query, selected });
+                    self.modal = Some(Modal::ModelPicker {
+                        query,
+                        selected,
+                        target,
+                        effort_index,
+                    });
                     None
                 }
                 UiKey::Backspace => {
                     query.pop();
-                    self.modal = Some(Modal::ModelPicker { query, selected: 0 });
+                    self.modal = Some(Modal::ModelPicker {
+                        query,
+                        selected: 0,
+                        target,
+                        effort_index,
+                    });
                     None
                 }
                 UiKey::CtrlU => {
                     self.modal = Some(Modal::ModelPicker {
                         query: String::new(),
                         selected: 0,
+                        target,
+                        effort_index,
                     });
                     None
                 }
                 UiKey::Char(ch) => {
                     query.push(ch);
-                    self.modal = Some(Modal::ModelPicker { query, selected: 0 });
+                    self.modal = Some(Modal::ModelPicker {
+                        query,
+                        selected: 0,
+                        target,
+                        effort_index,
+                    });
                     None
                 }
                 _ => {
-                    self.modal = Some(Modal::ModelPicker { query, selected });
+                    self.modal = Some(Modal::ModelPicker {
+                        query,
+                        selected,
+                        target,
+                        effort_index,
+                    });
                     None
                 }
             },
@@ -1241,6 +1772,7 @@ impl App {
             UiKey::Tab => {
                 if self.palette.is_some() && !self.palette_matches().is_empty() {
                     self.complete_palette();
+                    self.refresh_palette();
                     None
                 } else if self.file_picker.is_some() && self.complete_file_picker() {
                     None
@@ -1248,6 +1780,12 @@ impl App {
                     self.focus = Focus::Rail;
                     None
                 } else {
+                    if self.agents.len() <= 1 {
+                        self.set_toast(
+                            NoticeLevel::Warn,
+                            "Only 1 agent (build) — add .myriad/agents/*.md to A/B switch",
+                        );
+                    }
                     Some(Effect::CycleAgent)
                 }
             }
@@ -1362,6 +1900,32 @@ impl App {
             }
             _ => None,
         }
+    }
+}
+
+/// Fallback context-window limits when `/models` does not advertise `limit.context`.
+pub fn default_context_limit(model: &str) -> Option<u64> {
+    let lower = model.to_ascii_lowercase();
+    if lower.is_empty() || lower == "unconfigured" {
+        return None;
+    }
+    if lower.contains("gemini-2.5") || lower.contains("gpt-4.1") {
+        Some(1_000_000)
+    } else if lower.contains("claude-")
+        || lower.contains("gpt-5")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        Some(200_000)
+    } else if lower.contains("deepseek")
+        || lower.contains("qwen")
+        || lower.contains("glm")
+        || lower.contains("kimi")
+        || lower.contains("minimax")
+    {
+        Some(128_000)
+    } else {
+        None
     }
 }
 
@@ -1502,7 +2066,7 @@ mod tests {
             app.handle_key(UiKey::Char(ch));
         }
         assert_eq!(app.palette_matches().len(), 1);
-        assert_eq!(app.palette_matches()[0].0, "/plan");
+        assert_eq!(app.palette_matches()[0].label, "/plan");
         assert_eq!(app.handle_key(UiKey::Enter), None, "first Enter completes");
         assert_eq!(app.input.text, "/plan ");
         assert_eq!(
@@ -1769,5 +2333,72 @@ mod tests {
         app.handle_key(UiKey::Tab);
         assert_eq!(app.input.text, "check src/main.rs ");
         assert!(app.file_picker.is_none());
+    }
+
+    #[test]
+    fn input_move_end_handles_multiline() {
+        let mut input = Input::default();
+        input.insert("abc\ndef\nghi");
+        input.cursor = 4; // start of second line ('d')
+        input.move_end();
+        assert_eq!(input.cursor, 7); // end of second line (before '\n')
+        input.move_home();
+        assert_eq!(input.cursor, 4);
+    }
+
+    #[test]
+    fn slash_palette_suggests_orch_subcommands_and_models() {
+        let mut app = app();
+        app.set_model_catalog(vec!["deepseek-reasoner".into(), "deepseek-chat".into()]);
+        for ch in "/or".chars() {
+            app.handle_key(UiKey::Char(ch));
+        }
+        assert_eq!(app.palette_matches()[0].label, "/orch");
+        app.handle_key(UiKey::Tab);
+        assert_eq!(app.input.text, "/orch ");
+        assert!(app.palette.is_some(), "level-2 /orch subcommands should appear");
+        let labels: Vec<String> = app.palette_matches().into_iter().map(|i| i.label).collect();
+        assert!(labels.contains(&"on".to_string()));
+        assert!(labels.contains(&"off".to_string()));
+        assert!(labels.contains(&"planner".to_string()));
+        assert!(labels.contains(&"executor".to_string()));
+
+        for ch in "pl".chars() {
+            app.handle_key(UiKey::Char(ch));
+        }
+        assert_eq!(app.palette_matches()[0].label, "planner");
+        assert_eq!(app.handle_key(UiKey::Enter), None);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                target: PickerTarget::Planner,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn model_picker_cycles_orch_target_and_effort() {
+        let mut app = app();
+        app.set_model_catalog(vec!["claude-sonnet-4-5".into()]);
+        app.handle_key(UiKey::CtrlM);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                target: PickerTarget::Active,
+                effort_index: 0,
+                ..
+            })
+        ));
+        app.handle_key(UiKey::Tab);
+        app.handle_key(UiKey::Right);
+        app.handle_key(UiKey::Down);
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::SelectOrchModel {
+                role: "planner".into(),
+                spec: "claude-sonnet-4-5:low".into(),
+            })
+        );
     }
 }

@@ -11,7 +11,8 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    App, Focus, Item, LOGIN_PROVIDERS, Modal, NoticeLevel, ToolState, WorkerView,
+    App, EFFORT_LEVELS, Focus, HitAction, Item, LOGIN_PROVIDERS, Modal, NoticeLevel, PickerTarget,
+    ToolState, WorkerView,
 };
 use crate::diff::highlight_diff;
 use crate::theme;
@@ -28,13 +29,48 @@ const SPINNER: [&str; 10] = [
     "\u{2807}", "\u{280f}",
 ];
 
+/// Clickable terminal regions recorded during each render pass.
+#[derive(Debug, Default)]
+pub struct HitMap {
+    entries: Vec<(Rect, HitAction)>,
+}
+
+impl HitMap {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn push(&mut self, rect: Rect, action: HitAction) {
+        if rect.width > 0 && rect.height > 0 {
+            self.entries.push((rect, action));
+        }
+    }
+
+    pub fn hit(&self, col: u16, row: u16) -> Option<HitAction> {
+        self.entries.iter().rev().find_map(|(r, action)| {
+            (col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height)
+                .then(|| action.clone())
+        })
+    }
+}
+
 /// Draw the whole TUI.
 pub fn draw(frame: &mut Frame, app: &App) {
+    let mut hits = HitMap::default();
+    draw_with_hits(frame, app, &mut hits);
+}
+
+/// Draw the whole TUI and populate `hits` with clickable terminal regions.
+pub fn draw_with_hits(frame: &mut Frame, app: &App, hits: &mut HitMap) {
+    hits.clear();
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
 
     let activity_height = if app.busy { 1 } else { 0 };
-    let composer_height = (app.input.line_count().min(6) as u16) + 2;
+    let prompt_w = width_of("\u{276f} ");
+    let composer_text_w = (area.width as usize).saturating_sub(2 + prompt_w).max(4);
+    let (composer_lines, _, _) = layout_composer(&app.input.text, app.input.cursor, composer_text_w);
+    let composer_height = (composer_lines.len().clamp(1, 6) as u16) + 2;
     let rows = Layout::vertical([
         Constraint::Min(4),
         Constraint::Length(activity_height),
@@ -57,31 +93,45 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_activity(frame, app, rows[1]);
     }
 
-    draw_composer(frame, app, rows[2]);
-    draw_footer(frame, app, rows[3]);
+    draw_composer(frame, app, rows[2], hits);
+    draw_footer(frame, app, rows[3], hits);
 
     if app.palette.is_some() {
-        draw_palette(frame, app, rows[2]);
+        draw_palette(frame, app, rows[2], hits);
     } else if app.file_picker.is_some() {
-        draw_file_picker(frame, app, rows[2]);
+        draw_file_picker(frame, app, rows[2], hits);
     }
 
     if let Some(modal) = &app.modal {
         match modal {
-            Modal::ModelPicker { query, selected } => {
-                draw_model_picker(frame, app, area, query, *selected);
+            Modal::ModelPicker {
+                query,
+                selected,
+                target,
+                effort_index,
+            } => {
+                draw_model_picker(
+                    frame,
+                    app,
+                    area,
+                    query,
+                    *selected,
+                    *target,
+                    *effort_index,
+                    hits,
+                );
             }
             Modal::Login {
                 provider_index,
                 key,
             } => {
-                draw_login_modal(frame, area, *provider_index, key);
+                draw_login_modal(frame, area, *provider_index, key, hits);
             }
         }
     }
 
     if app.help {
-        draw_help(frame, area);
+        draw_help(frame, area, hits);
     }
 }
 
@@ -654,28 +704,80 @@ fn draw_inspector(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(log_lines), rows[2]);
 }
 
-fn draw_composer(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == Focus::Composer && app.modal.is_none();
-    let rule_style = if focused {
-        theme::dim()
-    } else {
+/// Lay out `text` into display-width-bounded lines without stripping trailing
+/// spaces, returning `(lines, cursor_row, cursor_col)` in terminal cells.
+pub(crate) fn layout_composer(
+    text: &str,
+    cursor_char: usize,
+    width: usize,
+) -> (Vec<String>, usize, usize) {
+    let width = width.max(1);
+    let mut lines = vec![String::new()];
+    let mut col = 0usize;
+    let mut cursor_row = 0usize;
+    let mut cursor_col = 0usize;
+    let mut cursor_set = false;
+
+    for (idx, ch) in text.chars().enumerate() {
+        if idx == cursor_char {
+            cursor_row = lines.len() - 1;
+            cursor_col = col;
+            cursor_set = true;
+        }
+        if ch == '\n' {
+            lines.push(String::new());
+            col = 0;
+            continue;
+        }
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + cw > width && col > 0 {
+            lines.push(String::new());
+            col = 0;
+        }
+        lines.last_mut().unwrap().push(ch);
+        col += cw;
+    }
+
+    if !cursor_set {
+        cursor_row = lines.len() - 1;
+        cursor_col = col;
+    }
+
+    (lines, cursor_row, cursor_col)
+}
+
+fn draw_composer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
+    hits.push(area, HitAction::FocusComposer);
+    let focused = app.focus == Focus::Composer && app.modal.is_none() && !app.help;
+    let planning = app.mode == "plan";
+    let rule_style = if !focused {
         Style::default().fg(theme::BORDER)
+    } else if planning && app.rail.steer_target().is_none() {
+        Style::default().fg(theme::PLAN)
+    } else {
+        theme::dim()
     };
-    let title = match app.rail.steer_target() {
-        Some(worker) => format!(" steer \u{2192} {worker} "),
-        None => String::new(),
+    let (title, title_style) = match app.rail.steer_target() {
+        Some(worker) => (format!(" steer \u{2192} {worker} "), theme::accent()),
+        None => (String::new(), theme::accent()),
     };
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_style(rule_style)
-        .title(Span::styled(title, theme::accent()))
+        .title(Span::styled(title, title_style))
         .padding(Padding::horizontal(1))
         .style(Style::default().bg(theme::SURFACE));
+
+    if let Some((ctx_label, ctx_style)) = context_capacity_badge(app) {
+        block = block.title_top(Line::from(Span::styled(ctx_label, ctx_style)).right_aligned());
+    }
+
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let prompt = "\u{276f} ";
-    let text_width = inner.width.saturating_sub(prompt.len() as u16).max(4) as usize;
+    let prompt_w = width_of(prompt) as u16;
+    let text_width = (inner.width as usize).saturating_sub(prompt_w as usize).max(4);
 
     if app.input.text.is_empty() {
         let hint = if app.rail.steer_target().is_some() {
@@ -691,45 +793,44 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect) {
             inner,
         );
         if focused {
-            frame.set_cursor_position(Position::new(inner.x + prompt.len() as u16, inner.y));
+            frame.set_cursor_position(Position::new(
+                (inner.x + prompt_w).min(inner.x + inner.width.saturating_sub(1)),
+                inner.y,
+            ));
         }
         return;
     }
 
-    let raw: Vec<Line<'static>> = app
-        .input
-        .text
-        .split('\n')
-        .map(|line| Line::from(Span::styled(line.to_string(), theme::text())))
-        .collect();
-    let wrapped = wrap_lines(&raw, text_width);
+    let (wrapped_lines, cursor_row, cursor_col) =
+        layout_composer(&app.input.text, app.input.cursor, text_width);
+    let visible_rows = inner.height.max(1) as usize;
+    let scroll_y = cursor_row.saturating_sub(visible_rows - 1);
 
-    let mut rendered: Vec<Line<'static>> = Vec::new();
-    for (index, line) in wrapped.iter().enumerate() {
-        let mut spans = if index == 0 {
-            vec![Span::styled(prompt, theme::bold(theme::accent()))]
-        } else {
-            vec![Span::styled("  ", theme::dim())]
-        };
-        spans.extend(line.spans.clone());
-        rendered.push(Line::from(spans));
-    }
-    frame.render_widget(Paragraph::new(rendered), inner);
+    let rendered: Vec<Line<'static>> = wrapped_lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let prefix = if index == 0 { prompt } else { "  " };
+            let prefix_style = if index == 0 {
+                theme::bold(theme::accent())
+            } else {
+                theme::dim()
+            };
+            Line::from(vec![
+                Span::styled(prefix, prefix_style),
+                Span::styled(line, theme::text()),
+            ])
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(rendered).scroll((scroll_y as u16, 0)),
+        inner,
+    );
 
     if focused {
-        let prefix: String = app.input.text.chars().take(app.input.cursor).collect();
-        let prefix_lines: Vec<Line<'static>> = prefix
-            .split('\n')
-            .map(|line| Line::from(Span::styled(line.to_string(), theme::text())))
-            .collect();
-        let wrapped_prefix = wrap_lines(&prefix_lines, text_width);
-        let row = wrapped_prefix.len().saturating_sub(1);
-        let column = wrapped_prefix
-            .last()
-            .map(|line| width_of(&line.spans.iter().map(|s| s.content.as_ref()).collect::<String>()))
-            .unwrap_or(0);
-        let x = inner.x + prompt.len() as u16 + column as u16;
-        let y = inner.y + row as u16;
+        let vis_row = cursor_row.saturating_sub(scroll_y);
+        let x = inner.x + prompt_w + cursor_col as u16;
+        let y = inner.y + vis_row as u16;
         frame.set_cursor_position(Position::new(
             x.min(inner.x + inner.width.saturating_sub(1)),
             y.min(inner.y + inner.height.saturating_sub(1)),
@@ -737,14 +838,41 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn draw_palette(frame: &mut Frame, app: &App, composer: Rect) {
+fn context_capacity_badge(app: &App) -> Option<(String, Style)> {
+    if let Some(limit) = app.context_limit.filter(|&l| l > 0) {
+        let pct = ((app.context_used as f64 / limit as f64) * 100.0)
+            .round()
+            .min(100.0) as u64;
+        let style = if pct >= 85 {
+            Style::default().fg(theme::FAILED)
+        } else if pct >= 60 {
+            Style::default().fg(theme::PLAN)
+        } else {
+            theme::dim()
+        };
+        Some((
+            format!(
+                " ctx {}/{} ({pct}%) ",
+                format_tokens(app.context_used),
+                format_tokens(limit)
+            ),
+            style,
+        ))
+    } else if app.context_used > 0 {
+        Some((format!(" ctx {} ", format_tokens(app.context_used)), theme::dim()))
+    } else {
+        None
+    }
+}
+
+fn draw_palette(frame: &mut Frame, app: &App, composer: Rect, hits: &mut HitMap) {
     let matches = app.palette_matches();
     if matches.is_empty() {
         return;
     }
     let selected = app.palette.as_ref().map(|p| p.selected).unwrap_or(0);
     let height = (matches.len() as u16 + 2).min(composer.y.saturating_sub(1).max(3));
-    let width = composer.width.min(68);
+    let width = composer.width.min(72);
     let area = Rect {
         x: composer.x + 1,
         y: composer.y.saturating_sub(height),
@@ -757,14 +885,32 @@ fn draw_palette(frame: &mut Frame, app: &App, composer: Rect) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::BORDER))
+        .title(Span::styled(app.palette_title(), theme::muted()))
         .style(Style::default().bg(theme::MODAL_BG));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    let list_height = inner.height.max(1) as usize;
+    let start = selected
+        .saturating_sub(list_height.saturating_sub(1))
+        .min(matches.len().saturating_sub(list_height));
+
     let items: Vec<ListItem> = matches
         .iter()
         .enumerate()
-        .map(|(index, (name, description))| {
+        .skip(start)
+        .take(list_height)
+        .enumerate()
+        .map(|(row_idx, (index, item))| {
+            hits.push(
+                Rect {
+                    x: inner.x,
+                    y: inner.y + row_idx as u16,
+                    width: inner.width,
+                    height: 1,
+                },
+                HitAction::SelectPaletteItem(index),
+            );
             let active = index == selected;
             let row_style = if active {
                 Style::default().bg(theme::RAISED)
@@ -777,14 +923,14 @@ fn draw_palette(frame: &mut Frame, app: &App, composer: Rect) {
                     theme::accent(),
                 ),
                 Span::styled(
-                    format!("{name:<16}"),
+                    format!("{:<18}", truncate_str(&item.label, 17)),
                     if active {
                         theme::bold(theme::accent())
                     } else {
                         theme::bold(theme::text())
                     },
                 ),
-                Span::styled((*description).to_string(), theme::muted()),
+                Span::styled(item.description.clone(), theme::muted()),
             ]))
             .style(row_style)
         })
@@ -792,7 +938,7 @@ fn draw_palette(frame: &mut Frame, app: &App, composer: Rect) {
     frame.render_widget(List::new(items), inner);
 }
 
-fn draw_file_picker(frame: &mut Frame, app: &App, composer: Rect) {
+fn draw_file_picker(frame: &mut Frame, app: &App, composer: Rect, hits: &mut HitMap) {
     let matches = app.file_picker_matches();
     if matches.is_empty() {
         return;
@@ -821,6 +967,17 @@ fn draw_file_picker(frame: &mut Frame, app: &App, composer: Rect) {
         .iter()
         .enumerate()
         .map(|(index, path)| {
+            if (index as u16) < inner.height {
+                hits.push(
+                    Rect {
+                        x: inner.x,
+                        y: inner.y + index as u16,
+                        width: inner.width,
+                        height: 1,
+                    },
+                    HitAction::SelectFileItem(index),
+                );
+            }
             let active = index == selected;
             ListItem::new(Line::from(vec![
                 Span::styled(if active { "\u{25b8} " } else { "  " }, theme::accent()),
@@ -843,21 +1000,27 @@ fn draw_file_picker(frame: &mut Frame, app: &App, composer: Rect) {
     frame.render_widget(List::new(items), inner);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_model_picker(
     frame: &mut Frame,
     app: &App,
     area: Rect,
     query: &str,
     selected: usize,
+    target: PickerTarget,
+    effort_index: usize,
+    hits: &mut HitMap,
 ) {
-    let width = area.width.min(64).max(28);
-    let height = area.height.min(18).max(8);
+    let width = area.width.min(68).max(32);
+    let height = area.height.min(20).max(9);
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
         width,
         height,
     };
+    hits.push(area, HitAction::CloseOverlay);
+    hits.push(popup, HitAction::Noop);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -872,10 +1035,52 @@ fn draw_model_picker(
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Min(2),
         Constraint::Length(1),
     ])
     .split(inner);
+
+    let mut target_spans = vec![Span::styled("Target: ", theme::dim())];
+    let mut tx = rows[0].x + width_of("Target: ") as u16;
+    for candidate in [PickerTarget::Active, PickerTarget::Planner, PickerTarget::Executor] {
+        let label = format!(" {} ", candidate.label());
+        let w = width_of(&label) as u16;
+        hits.push(
+            Rect {
+                x: tx,
+                y: rows[0].y,
+                width: w,
+                height: 1,
+            },
+            HitAction::SetPickerTarget(candidate),
+        );
+        if candidate == target {
+            target_spans.push(Span::styled(
+                label,
+                theme::pill(ratatui::style::Color::Black, theme::ACCENT),
+            ));
+        } else {
+            target_spans.push(Span::styled(label, theme::muted()));
+        }
+        target_spans.push(Span::raw(" "));
+        tx += w + 1;
+    }
+    let effort = EFFORT_LEVELS.get(effort_index).copied().unwrap_or("default");
+    let effort_prefix = "  Effort: ";
+    let effort_w = width_of(effort_prefix) as u16 + width_of(effort) as u16;
+    hits.push(
+        Rect {
+            x: tx,
+            y: rows[0].y,
+            width: effort_w,
+            height: 1,
+        },
+        HitAction::CycleEffort,
+    );
+    target_spans.push(Span::styled(effort_prefix, theme::dim()));
+    target_spans.push(Span::styled(effort, theme::bold(theme::text())));
+    frame.render_widget(Paragraph::new(Line::from(target_spans)), rows[0]);
 
     let filter_line = if query.is_empty() {
         Line::from(vec![
@@ -888,21 +1093,21 @@ fn draw_model_picker(
             Span::styled(query.to_string(), theme::text()),
         ])
     };
-    frame.render_widget(Paragraph::new(filter_line), rows[0]);
+    frame.render_widget(Paragraph::new(filter_line), rows[1]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "\u{2500}".repeat(rows[1].width as usize),
+            "\u{2500}".repeat(rows[2].width as usize),
             theme::dim(),
         ))),
-        rows[1],
+        rows[2],
     );
 
     let matches = app.model_picker_matches();
-    let list_height = rows[2].height as usize;
+    let list_height = rows[3].height as usize;
     if matches.is_empty() {
         frame.render_widget(
             Paragraph::new("no matching models").style(theme::dim()),
-            rows[2],
+            rows[3],
         );
     } else {
         let start = selected
@@ -913,9 +1118,21 @@ fn draw_model_picker(
             .enumerate()
             .skip(start)
             .take(list_height)
-            .map(|(idx, id)| {
+            .enumerate()
+            .map(|(row_idx, (idx, id))| {
+                hits.push(
+                    Rect {
+                        x: rows[3].x,
+                        y: rows[3].y + row_idx as u16,
+                        width: rows[3].width,
+                        height: 1,
+                    },
+                    HitAction::SelectModelItem(idx),
+                );
                 let active = idx == selected;
                 let current = *id == app.model;
+                let is_planner = !app.orch_planner.is_empty() && slot_matches_model(&app.orch_planner, id);
+                let is_executor = !app.orch_executor.is_empty() && slot_matches_model(&app.orch_executor, id);
                 let mut spans = vec![
                     Span::styled(if active { "\u{25b8} " } else { "  " }, theme::accent()),
                     Span::styled(
@@ -930,6 +1147,12 @@ fn draw_model_picker(
                 if current {
                     spans.push(Span::styled("  \u{2713} active", Style::default().fg(theme::DONE)));
                 }
+                if is_planner {
+                    spans.push(Span::styled("  [P]", Style::default().fg(theme::PLAN)));
+                }
+                if is_executor {
+                    spans.push(Span::styled("  [E]", Style::default().fg(theme::RUNNING)));
+                }
                 ListItem::new(Line::from(spans)).style(if active {
                     Style::default().bg(theme::RAISED)
                 } else {
@@ -937,19 +1160,37 @@ fn draw_model_picker(
                 })
             })
             .collect();
-        frame.render_widget(List::new(items), rows[2]);
+        frame.render_widget(List::new(items), rows[3]);
     }
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "\u{2191}\u{2193} select \u{00b7} \u{21b5} apply \u{00b7} esc close",
+            "tab target \u{00b7} \u{2190}\u{2192} effort \u{00b7} \u{2191}\u{2193} select \u{00b7} \u{21b5} apply \u{00b7} esc close",
             theme::dim(),
         ))),
-        rows[3],
+        rows[4],
     );
+
+    let cursor_x = rows[1].x + width_of("Filter: ") as u16 + width_of(query) as u16;
+    frame.set_cursor_position(Position::new(
+        cursor_x.min(rows[1].x + rows[1].width.saturating_sub(1)),
+        rows[1].y,
+    ));
 }
 
-fn draw_login_modal(frame: &mut Frame, area: Rect, provider_index: usize, key: &str) {
+fn slot_matches_model(slot_label: &str, model_id: &str) -> bool {
+    let base = slot_label.split(':').next().unwrap_or(slot_label);
+    let base = base.rsplit('/').next().unwrap_or(base);
+    base == model_id
+}
+
+fn draw_login_modal(
+    frame: &mut Frame,
+    area: Rect,
+    provider_index: usize,
+    key: &str,
+    hits: &mut HitMap,
+) {
     let width = area.width.min(60).max(30);
     let height = area.height.min(11).max(8);
     let popup = Rect {
@@ -958,6 +1199,8 @@ fn draw_login_modal(frame: &mut Frame, area: Rect, provider_index: usize, key: &
         width,
         height,
     };
+    hits.push(area, HitAction::CloseOverlay);
+    hits.push(popup, HitAction::Noop);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -970,24 +1213,45 @@ fn draw_login_modal(frame: &mut Frame, area: Rect, provider_index: usize, key: &
     frame.render_widget(block, popup);
 
     let mut provider_spans = vec![Span::styled("Provider: ", theme::dim())];
+    let mut px = inner.x + width_of("Provider: ") as u16;
     for (idx, name) in LOGIN_PROVIDERS.iter().enumerate() {
         if idx > 0 {
             provider_spans.push(Span::raw("  "));
+            px += 2;
         }
+        let pill_text = if idx == provider_index {
+            format!(" {name} ")
+        } else {
+            (*name).to_string()
+        };
+        let pw = width_of(&pill_text) as u16;
+        if inner.height > 2 {
+            hits.push(
+                Rect {
+                    x: px,
+                    y: inner.y + 2,
+                    width: pw,
+                    height: 1,
+                },
+                HitAction::SelectLoginProvider(idx),
+            );
+        }
+        px += pw;
         if idx == provider_index {
             provider_spans.push(Span::styled(
-                format!(" {name} "),
+                pill_text,
                 theme::pill(ratatui::style::Color::Black, theme::ACCENT),
             ));
         } else {
-            provider_spans.push(Span::styled((*name).to_string(), theme::muted()));
+            provider_spans.push(Span::styled(pill_text, theme::muted()));
         }
     }
 
+    let key_dots = key.chars().count().min(36);
     let masked = if key.is_empty() {
         Span::styled("paste or type API key\u{2026}", theme::dim())
     } else {
-        Span::styled("\u{2022}".repeat(key.chars().count().min(36)), theme::text())
+        Span::styled("\u{2022}".repeat(key_dots), theme::text())
     };
 
     let lines = vec![
@@ -1006,107 +1270,244 @@ fn draw_login_modal(frame: &mut Frame, area: Rect, provider_index: usize, key: &
         )),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
+
+    if inner.height > 4 {
+        let cursor_x = inner.x + width_of("API Key:  ") as u16 + key_dots as u16;
+        frame.set_cursor_position(Position::new(
+            cursor_x.min(inner.x + inner.width.saturating_sub(1)),
+            inner.y + 4,
+        ));
+    }
 }
 
-fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     let planning = app.mode == "plan";
     let orch_on = app.orch_summary.is_some();
+    let default_target = if orch_on {
+        if planning {
+            PickerTarget::Planner
+        } else {
+            PickerTarget::Executor
+        }
+    } else {
+        PickerTarget::Active
+    };
     let agent_name = if app.agent_name.is_empty() {
         "build"
     } else {
         app.agent_name.as_str()
     };
+
     let mut spans = vec![Span::styled(" ", theme::dim())];
-    if orch_on {
-        spans.push(Span::styled("[ORCH] ", theme::bold(theme::muted())));
-        spans.push(Span::styled(
-            if planning {
-                "\u{25b8} Plan"
-            } else {
-                "\u{25b8} Execute"
-            },
-            if planning {
-                Style::default().fg(theme::PLAN).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme::RUNNING).add_modifier(Modifier::BOLD)
-            },
-        ));
-        if agent_name != "build" {
-            spans.push(Span::styled(format!(" [{agent_name}]"), theme::accent()));
-        }
-        if let Some(summary) = &app.orch_summary {
-            spans.push(Span::styled(format!("  {summary}"), theme::muted()));
-        }
-        spans.push(Span::styled("  (tab \u{00b7} shift+tab)", theme::dim()));
+    let mut x = area.x + 1;
+
+    // Clickable Permission pill (Shift+Tab)
+    let perm_label = if planning {
+        " PLAN\u{00b7}RO "
     } else {
-        spans.push(Span::styled(
-            format!("\u{25b8} {agent_name}"),
-            theme::bold(theme::accent()),
-        ));
-        spans.push(Span::styled(" \u{00b7} ", theme::dim()));
-        spans.push(Span::styled(
-            if planning { "Plan" } else { "Execute" },
-            if planning {
-                Style::default().fg(theme::PLAN).add_modifier(Modifier::BOLD)
+        " EXEC\u{00b7}RW "
+    };
+    let perm_w = width_of(perm_label) as u16;
+    hits.push(
+        Rect {
+            x,
+            y: area.y,
+            width: perm_w,
+            height: 1,
+        },
+        HitAction::ToggleMode,
+    );
+    x += perm_w;
+    spans.push(if planning {
+        Span::styled(
+            perm_label,
+            theme::pill(ratatui::style::Color::Black, theme::PLAN),
+        )
+    } else {
+        Span::styled(
+            perm_label,
+            theme::pill(ratatui::style::Color::Black, theme::RUNNING),
+        )
+    });
+
+    // Clickable Agent badge (Tab)
+    let agent_label = format!(" Agent:{agent_name}");
+    let agent_w = width_of(&agent_label) as u16;
+    hits.push(
+        Rect {
+            x,
+            y: area.y,
+            width: agent_w,
+            height: 1,
+        },
+        HitAction::CycleAgent,
+    );
+    x += agent_w;
+    spans.push(Span::styled(agent_label, theme::bold(theme::accent())));
+
+    // Clickable Model / [ORCH] slots
+    if orch_on {
+        if let Some(summary) = &app.orch_summary {
+            let prefix = "  [ORCH] ";
+            x += width_of(prefix) as u16;
+            spans.push(Span::styled(prefix, theme::muted()));
+            if let Some((plan_part, exec_part)) = summary.split_once(" | ") {
+                let plan_w = width_of(plan_part) as u16;
+                hits.push(
+                    Rect {
+                        x,
+                        y: area.y,
+                        width: plan_w,
+                        height: 1,
+                    },
+                    HitAction::OpenModelPicker(PickerTarget::Planner),
+                );
+                x += plan_w + 3; // " | "
+                let exec_w = width_of(exec_part) as u16;
+                hits.push(
+                    Rect {
+                        x,
+                        y: area.y,
+                        width: exec_w,
+                        height: 1,
+                    },
+                    HitAction::OpenModelPicker(PickerTarget::Executor),
+                );
             } else {
-                Style::default().fg(theme::RUNNING).add_modifier(Modifier::BOLD)
-            },
-        ));
+                hits.push(
+                    Rect {
+                        x,
+                        y: area.y,
+                        width: width_of(summary) as u16,
+                        height: 1,
+                    },
+                    HitAction::OpenModelPicker(default_target),
+                );
+            }
+            spans.push(Span::styled(summary.clone(), theme::muted()));
+        }
+    } else {
+        let model_start_x = x;
         if !app.model.is_empty() && app.model != "unconfigured" {
-            spans.push(Span::styled(format!("  \u{00b7}  {}", app.model), theme::muted()));
+            let s = format!("  \u{00b7}  {}", app.model);
+            x += width_of(&s) as u16;
+            spans.push(Span::styled(s, theme::muted()));
         }
         if !app.provider.is_empty() {
-            spans.push(Span::styled(format!(" ({})", app.provider), theme::dim()));
+            let s = format!(" ({})", app.provider);
+            x += width_of(&s) as u16;
+            spans.push(Span::styled(s, theme::dim()));
         }
-        spans.push(Span::styled(
-            if app.agents.len() > 1 {
-                "  (tab: agent \u{00b7} \u{21e7}tab: mode)"
-            } else {
-                "  (\u{21e7}tab: plan)"
-            },
-            theme::dim(),
-        ));
+        if x > model_start_x {
+            hits.push(
+                Rect {
+                    x: model_start_x,
+                    y: area.y,
+                    width: x - model_start_x,
+                    height: 1,
+                },
+                HitAction::OpenModelPicker(PickerTarget::Active),
+            );
+        }
     }
 
-    let (right, right_style) = if app.ctrl_c_ticks > 0 {
-        (
+    // Build right-side segments with optional per-shortcut click targets
+    let mut right_segments: Vec<(String, Style, Option<HitAction>)> = Vec::new();
+    if app.ctrl_c_ticks > 0 {
+        right_segments.push((
             "press ctrl+c again to exit  ".to_string(),
             Style::default().fg(theme::PLAN),
-        )
+            None,
+        ));
+    } else if let Some((level, msg, _)) = &app.toast {
+        let style = match level {
+            NoticeLevel::Info => Style::default().fg(theme::DONE).add_modifier(Modifier::BOLD),
+            NoticeLevel::Warn => Style::default().fg(theme::PLAN).add_modifier(Modifier::BOLD),
+            NoticeLevel::Error => Style::default().fg(theme::FAILED).add_modifier(Modifier::BOLD),
+        };
+        right_segments.push((format!("{msg}  "), style, None));
     } else if app.focus == Focus::Rail {
-        (
+        right_segments.push((
             "j/k select \u{00b7} \u{21b5} inspect \u{00b7} s/p/m/v/x \u{00b7} esc back  ".to_string(),
             theme::dim(),
-        )
+            None,
+        ));
     } else {
-        let mut r = String::new();
         if app.scroll > 0 {
-            r.push_str(&format!("\u{2191} {} lines \u{00b7} ", app.scroll));
+            right_segments.push((
+                format!("\u{2191} {} lines \u{00b7} ", app.scroll),
+                theme::dim(),
+                None,
+            ));
         }
         if let Some(budget) = app.token_budget {
-            r.push_str(&format!(
-                "{}/{} tok \u{00b7} ",
-                format_tokens(app.tokens_used),
-                format_tokens(budget)
+            right_segments.push((
+                format!(
+                    "{}/{} tok \u{00b7} ",
+                    format_tokens(app.tokens_used),
+                    format_tokens(budget)
+                ),
+                theme::dim(),
+                None,
             ));
         } else if app.tokens_used > 0 {
-            r.push_str(&format!("{} tok \u{00b7} ", format_tokens(app.tokens_used)));
+            right_segments.push((
+                format!("{} tok \u{00b7} ", format_tokens(app.tokens_used)),
+                theme::dim(),
+                None,
+            ));
         }
         if app.verbose {
-            r.push_str("verbose \u{00b7} ");
+            right_segments.push(("verbose \u{00b7} ".to_string(), theme::dim(), None));
         }
-        r.push_str("ctrl+b swarm \u{00b7} F1 help  ");
-        (r, theme::dim())
-    };
+        right_segments.push((
+            "\u{21e7}Tab mode".to_string(),
+            theme::dim(),
+            Some(HitAction::ToggleMode),
+        ));
+        right_segments.push((" \u{00b7} ".to_string(), theme::dim(), None));
+        right_segments.push((
+            "Tab agent".to_string(),
+            theme::dim(),
+            Some(HitAction::CycleAgent),
+        ));
+        right_segments.push((" \u{00b7} ".to_string(), theme::dim(), None));
+        right_segments.push((
+            "^M model".to_string(),
+            theme::dim(),
+            Some(HitAction::OpenModelPicker(default_target)),
+        ));
+        right_segments.push((" \u{00b7} ".to_string(), theme::dim(), None));
+        right_segments.push((
+            "F1 help".to_string(),
+            theme::dim(),
+            Some(HitAction::ToggleHelp),
+        ));
+        right_segments.push(("  ".to_string(), theme::dim(), None));
+    }
 
     let left_width: usize = spans.iter().map(|span| width_of(&span.content)).sum();
-    let right_width = width_of(&right);
+    let right_width: usize = right_segments.iter().map(|(s, _, _)| width_of(s)).sum();
     if area.width as usize > left_width + right_width {
-        spans.push(Span::styled(
-            " ".repeat(area.width as usize - left_width - right_width),
-            Style::default(),
-        ));
-        spans.push(Span::styled(right, right_style));
+        let gap = area.width as usize - left_width - right_width;
+        spans.push(Span::styled(" ".repeat(gap), Style::default()));
+        let mut rx = area.x + (left_width + gap) as u16;
+        for (text, style, action) in right_segments {
+            let w = width_of(&text) as u16;
+            if let Some(act) = action {
+                hits.push(
+                    Rect {
+                        x: rx,
+                        y: area.y,
+                        width: w,
+                        height: 1,
+                    },
+                    act,
+                );
+            }
+            rx += w;
+            spans.push(Span::styled(text, style));
+        }
     }
 
     frame.render_widget(
@@ -1115,7 +1516,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_help(frame: &mut Frame, area: Rect) {
+fn draw_help(frame: &mut Frame, area: Rect, hits: &mut HitMap) {
     let width = area.width.min(72).max(20);
     let height = area.height.min(25).max(8);
     let popup = Rect {
@@ -1124,6 +1525,8 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         width,
         height,
     };
+    hits.push(area, HitAction::CloseOverlay);
+    hits.push(popup, HitAction::Noop);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1139,7 +1542,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         Line::from(Span::styled("composer & navigation", theme::bold(theme::muted()))),
         help_row("\u{21b5} / \u{21e7}\u{21b5}", "send \u{00b7} newline"),
         help_row("tab / \u{21e7}tab", "switch agent (A/B) \u{00b7} Plan \u{2194} Execute"),
-        help_row("ctrl+m", "switch model (live catalog)"),
+        help_row("ctrl+m", "switch model / orch Planner & Executor"),
         help_row("/login", "encrypted Vault login modal"),
         help_row("@file", "attach workspace file path"),
         help_row("\u{2191} / \u{2193}", "history \u{00b7} popup selection"),
@@ -1313,5 +1716,86 @@ mod tests {
         assert_eq!(format_tokens(999), "999");
         assert_eq!(format_tokens(12_400), "12.4k");
         assert_eq!(format_tokens(2_500_000), "2.5M");
+    }
+
+    #[test]
+    fn composer_cursor_matches_display_width_for_ascii_spaces_and_cjk() {
+        // Empty input: cursor sits right after "❯ " (2 cells) + inner left pad (1) = x=3
+        let mut app = App::new("/ws", "m");
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let pos = terminal.get_cursor_position().unwrap();
+        assert_eq!(pos, Position::new(3, 9));
+
+        // Trailing space preserved: "/orch " (6 chars) -> cursor at x = 3 + 6 = 9
+        app.input.insert("/orch ");
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(9, 9));
+
+        // CJK double-width + trailing space: "你好 " = 2 + 2 + 1 = 5 cells
+        let (lines, row, col) = layout_composer("你好 ", 3, 20);
+        assert_eq!(lines, vec!["你好 "]);
+        assert_eq!((row, col), (0, 5));
+
+        // Soft wrap preserves cursor row & col accurately
+        let (lines, row, col) = layout_composer("abcdef", 5, 4);
+        assert_eq!(lines, vec!["abcd", "ef"]);
+        assert_eq!((row, col), (1, 1));
+    }
+
+    #[test]
+    fn composer_shows_context_capacity_without_duplicate_plan_title() {
+        let mut app = App::new("/ws", "deepseek-chat");
+        app.mode = "plan".into();
+        app.context_used = 16_000;
+        let text = buffer_text(&app, 100, 20);
+        assert!(!text.contains("PLAN (read-only)"), "{text}");
+        assert!(text.contains("ctx 16.0k/128.0k (13%)"), "{text}");
+        assert!(text.contains("PLAN\u{00b7}RO"), "{text}");
+    }
+
+    #[test]
+    fn mouse_hits_cover_footer_pills_model_shortcuts_and_modals() {
+        let mut app = App::new("/ws", "deepseek-chat");
+        app.provider = "deepseek".into();
+        app.set_model_catalog(vec!["deepseek-chat".into(), "claude-sonnet-4-5".into()]);
+        let mut hits = HitMap::default();
+        let backend = TestBackend::new(110, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+
+        // Footer is on row 23:
+        // " EXEC·RW " (cols 1..10), " Agent:build" (cols 10..22), "  ·  deepseek-chat (deepseek)"
+        assert_eq!(hits.hit(2, 23), Some(HitAction::ToggleMode));
+        assert_eq!(hits.hit(12, 23), Some(HitAction::CycleAgent));
+        assert_eq!(
+            hits.hit(30, 23),
+            Some(HitAction::OpenModelPicker(PickerTarget::Active))
+        );
+        // Right side F1 help (last ~9 cols)
+        assert_eq!(hits.hit(104, 23), Some(HitAction::ToggleHelp));
+
+        // Clicking model opens modal and clicking second row selects claude-sonnet-4-5
+        let eff = app.handle_hit(hits.hit(30, 23).unwrap());
+        assert_eq!(eff, None);
+        assert!(matches!(app.modal, Some(Modal::ModelPicker { .. })));
+
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+        // Find the second model row hit target
+        let row2_hit = (0..24)
+            .find_map(|y| (0..110).find_map(|x| match hits.hit(x, y) {
+                Some(HitAction::SelectModelItem(1)) => Some((x, y)),
+                _ => None,
+            }))
+            .expect("model row 1 hit target");
+        assert_eq!(
+            app.handle_hit(hits.hit(row2_hit.0, row2_hit.1).unwrap()),
+            Some(crate::Effect::SelectModel("claude-sonnet-4-5".into()))
+        );
     }
 }

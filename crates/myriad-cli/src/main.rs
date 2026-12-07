@@ -198,7 +198,8 @@ fn build_session(
         profile_dirs,
         orchestrator.plan_mode_flag(),
     )?
-    .with_model_resolver(worker_resolver);
+    .with_model_resolver(worker_resolver)
+    .with_active_slot(orchestrator.active_slot());
     orchestrator.agent_mut().tools_mut().push(Box::new(swarm_tool));
 
     Ok((
@@ -345,8 +346,13 @@ impl Driver {
             tokio::spawn(async move {
                 if let Ok(models) = pcfg.fetch_models(&resilience).await {
                     let ids = models.iter().map(|m| m.id.clone()).collect();
+                    let limits = models
+                        .iter()
+                        .filter_map(|m| m.context_limit.map(|l| (m.id.clone(), l)))
+                        .collect();
                     *catalog_bg.lock().unwrap() = models;
                     let _ = events_bg.send(myriad_tui::UiEvent::Catalog { models: ids });
+                    let _ = events_bg.send(myriad_tui::UiEvent::ContextLimits { limits });
                 }
             });
         }
@@ -371,6 +377,10 @@ impl Driver {
                     busy: Some(false),
                 });
                 let _ = events.send(myriad_tui::UiEvent::OrchSummary(orch_summary_label(orch)));
+                let _ = events.send(myriad_tui::UiEvent::OrchSlots {
+                    planner: orch.planner_slot().display_label(),
+                    executor: orch.executor_slot().display_label(),
+                });
                 let _ = events.send(myriad_tui::UiEvent::Agent {
                     name: self.active_agent_name(),
                     agents: self.agent_names(),
@@ -472,11 +482,15 @@ impl Driver {
                 return;
             }
             let target_idx = if arg == "--next" {
-                if self.agents.is_empty() {
-                    0
-                } else {
-                    (self.active_agent + 1) % self.agents.len()
+                if self.agents.len() <= 1 {
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Warn,
+                        "only 1 primary agent (`build`) loaded — add `.myriad/agents/*.md` or `~/.config/myriad/agents/*.md` to A/B switch with Tab",
+                    );
+                    return;
                 }
+                (self.active_agent + 1) % self.agents.len()
             } else {
                 match self
                     .agents
@@ -608,6 +622,30 @@ impl Driver {
                     status(events, orch, false);
                     return;
                 }
+                "planner" => {
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Warn,
+                        "usage: /orch planner <model[:effort]> (or press Ctrl+M and Tab to Planner)",
+                    );
+                    return;
+                }
+                "executor" => {
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Warn,
+                        "usage: /orch executor <model[:effort]> (or press Ctrl+M and Tab to Executor)",
+                    );
+                    return;
+                }
+                "models" => {
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Warn,
+                        "usage: /orch models <planner_spec> <executor_spec>",
+                    );
+                    return;
+                }
                 _ if sub.starts_with("planner ") => {
                     let spec = sub.strip_prefix("planner ").unwrap_or("").trim();
                     let cat_snap = catalog.lock().unwrap().clone();
@@ -710,6 +748,15 @@ impl Driver {
                         orch.set_mode(Mode::Plan);
                     }
                     status(events, orch, false);
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Info,
+                        if orch.mode() == Mode::Plan {
+                            "permission \u{2192} PLAN (read-only)"
+                        } else {
+                            "permission \u{2192} EXECUTE (full write)"
+                        },
+                    );
                     return;
                 }
             "/mode" => {
@@ -730,11 +777,14 @@ impl Driver {
             }
             "/clear" => {
                 match orch.agent_mut().clear_history() {
-                    Ok(()) => notice(
-                        events,
-                        myriad_tui::NoticeLevel::Info,
-                        "conversation cleared (previous branches stay on disk)",
-                    ),
+                    Ok(()) => {
+                        let _ = events.send(myriad_tui::UiEvent::ContextUsed(0));
+                        notice(
+                            events,
+                            myriad_tui::NoticeLevel::Info,
+                            "conversation cleared (previous branches stay on disk)",
+                        );
+                    }
                     Err(error) => notice(
                         events,
                         myriad_tui::NoticeLevel::Error,
@@ -796,10 +846,16 @@ impl Driver {
                             .collect::<Vec<_>>()
                             .join("\n");
                         let ids = models.iter().map(|model| model.id.clone()).collect();
+                        let limits = models
+                            .iter()
+                            .filter_map(|m| m.context_limit.map(|l| (m.id.clone(), l)))
+                            .collect();
                         let count = models.len();
                         *catalog.lock().unwrap() = models;
                         let _ = events
                             .send(myriad_tui::UiEvent::Catalog { models: ids });
+                        let _ = events
+                            .send(myriad_tui::UiEvent::ContextLimits { limits });
                         if !silent {
                             notice(
                                 events,
@@ -828,7 +884,7 @@ impl Driver {
                 notice(
                     events,
                     myriad_tui::NoticeLevel::Warn,
-                    "usage: /model <id>",
+                    "usage: /model <id[:effort]> or <provider/id[:effort]>",
                 );
                 return;
             }
@@ -838,15 +894,31 @@ impl Driver {
                 *catalog.lock().unwrap() = models;
             }
             let cat_snap = catalog.lock().unwrap().clone();
-            match pcfg.build_for_model(target_model, &cat_snap, resilience.clone()) {
-                Ok((provider, kind, endpoint)) => {
-                    orch.agent_mut().set_provider(Arc::from(provider));
-                    orch.agent_mut().set_model(target_model);
+            match resolve_model_slot(config, pcfg, &cat_snap, resilience, target_model) {
+                Ok(slot) => {
+                    let label = slot.display_label();
+                    orch.set_active_slot(slot);
+                    if orch.is_enabled() {
+                        let mut saved = SavedOrchConfig::load_default();
+                        match orch.mode() {
+                            Mode::Plan => saved.planner = Some(target_model.to_string()),
+                            Mode::Execute => saved.executor = Some(target_model.to_string()),
+                        }
+                        let _ = saved.save_default();
+                    }
                     status(events, orch, false);
+                    let role_note = if orch.is_enabled() {
+                        match orch.mode() {
+                            Mode::Plan => " (Planner)",
+                            Mode::Execute => " (Executor)",
+                        }
+                    } else {
+                        ""
+                    };
                     notice(
                         events,
                         myriad_tui::NoticeLevel::Info,
-                        format!("model \u{2192} {target_model} ({kind:?} @ {endpoint})"),
+                        format!("model{role_note} \u{2192} {label}"),
                     );
                 }
                 Err(error) => notice(
@@ -968,6 +1040,10 @@ fn status(
         busy: Some(busy),
     });
     let _ = events.send(myriad_tui::UiEvent::OrchSummary(orch_summary_label(orch)));
+    let _ = events.send(myriad_tui::UiEvent::OrchSlots {
+        planner: orch.planner_slot().display_label(),
+        executor: orch.executor_slot().display_label(),
+    });
 }
 
 const TUI_HELP: &str = "\
@@ -999,6 +1075,8 @@ async fn cmd_tui() -> anyhow::Result<()> {
             app.provider = provider.clone();
             app.mode = orch_mode_label(orch);
             app.orch_summary = orch_summary_label(orch);
+            app.orch_planner = orch.planner_slot().display_label();
+            app.orch_executor = orch.executor_slot().display_label();
             app
         }
         None => {

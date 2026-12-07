@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -122,6 +122,7 @@ pub struct SwarmTool {
     profile_dirs: Vec<PathBuf>,
     plan_mode: Arc<AtomicBool>,
     resolver: Option<WorkerModelResolver>,
+    active_slot: Option<Arc<RwLock<ModelSlot>>>,
     runtime: Arc<SwarmRuntime>,
     in_place_board: Arc<Board>,
     in_place_workers: Arc<Mutex<HashMap<String, InPlaceHandle>>>,
@@ -146,6 +147,7 @@ impl SwarmTool {
             profile_dirs,
             plan_mode,
             resolver: None,
+            active_slot: None,
             runtime,
             in_place_board: Arc::new(Board::new()),
             in_place_workers: Arc::new(Mutex::new(HashMap::new())),
@@ -159,6 +161,12 @@ impl SwarmTool {
         self
     }
 
+    /// Track the live active leader [`ModelSlot`] when workers omit `model`.
+    pub fn with_active_slot(mut self, slot: Arc<RwLock<ModelSlot>>) -> Self {
+        self.active_slot = Some(slot);
+        self
+    }
+
     fn resolve_worker_slot(
         &self,
         model: Option<&str>,
@@ -169,6 +177,13 @@ impl SwarmTool {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let Some(raw) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            if let Some(live) = &self.active_slot {
+                let mut slot = live.read().unwrap().clone();
+                if explicit_effort.is_some() {
+                    slot.reasoning_effort = explicit_effort;
+                }
+                return Ok(slot);
+            }
             return Ok(
                 ModelSlot::new(Arc::clone(&self.provider), &self.default_model)
                     .with_effort(explicit_effort),
@@ -803,5 +818,56 @@ mod tests {
         let req_b = worker_b.requests.lock().unwrap();
         assert_eq!(req_b[0].model, "deepseek-v4.1-flash");
         assert_eq!(req_b[0].reasoning_effort.as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn omitted_worker_model_tracks_live_active_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = Arc::new(Scripted {
+            scripts: Mutex::new(vec![].into()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let switched = Arc::new(Scripted {
+            scripts: Mutex::new(
+                vec![vec![
+                    StreamEvent::TextDelta {
+                        text: "from live slot".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: myriad_wire::StopReason::EndTurn,
+                        usage: Usage::default(),
+                    },
+                ]]
+                .into(),
+            ),
+            requests: Mutex::new(Vec::new()),
+        });
+        let active_slot = Arc::new(RwLock::new(ModelSlot::new(initial.clone(), "old-model")));
+        let plan_flag = Arc::new(AtomicBool::new(false));
+        let tool = SwarmTool::new(dir.path(), initial, "old-model", vec![], plan_flag)
+            .unwrap()
+            .with_active_slot(Arc::clone(&active_slot));
+        let ctx = ToolContext::new(dir.path());
+
+        *active_slot.write().unwrap() =
+            ModelSlot::new(switched.clone(), "new-live-model").with_effort(Some("high".into()));
+
+        let res = tool
+            .run(
+                &ctx,
+                json!({ "action": "spawn", "task_id": "w1", "prompt": "check" }),
+            )
+            .await;
+        assert!(!res.is_error, "{}", res.content);
+
+        let wait = tool
+            .run(&ctx, json!({ "action": "wait", "timeout_secs": 5 }))
+            .await;
+        assert!(!wait.is_error);
+        assert!(wait.content.contains("from live slot"), "{}", wait.content);
+
+        let req = switched.requests.lock().unwrap();
+        assert_eq!(req[0].model, "new-live-model");
+        assert_eq!(req[0].reasoning_effort.as_deref(), Some("high"));
     }
 }
