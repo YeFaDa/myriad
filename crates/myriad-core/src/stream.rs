@@ -129,6 +129,8 @@ pub fn tool_summary(name: &str, arguments: &Value) -> String {
             text("path").map(|p| format!(" in {p}")).unwrap_or_default()
         ),
         "Glob" => format!("Glob({})", truncate(text("pattern").unwrap_or("?"), 48)),
+        "web_search" => format!("web_search({})", truncate(text("query").unwrap_or("?"), 60)),
+        "web_fetch" => format!("web_fetch({})", truncate(text("url").unwrap_or("?"), 72)),
         "Subagent" => {
             let role = text("role").unwrap_or("agent");
             format!(
@@ -136,6 +138,7 @@ pub fn tool_summary(name: &str, arguments: &Value) -> String {
                 truncate(text("task").unwrap_or("?"), 56)
             )
         }
+        "apply_patch" => summarise_apply_patch(text("patch").or_else(|| text("input"))),
         other => format!("{other}({})", truncate(first_string(arguments).unwrap_or(""), 48)),
     }
 }
@@ -181,6 +184,13 @@ pub fn tool_diff(name: &str, arguments: &Value) -> Option<String> {
                 .map(|line| ('+', line.to_string()))
                 .collect();
             Some(render_diff(path, &added))
+        }
+        "apply_patch" => {
+            let patch = arguments
+                .get("patch")
+                .or_else(|| arguments.get("input"))
+                .and_then(Value::as_str)?;
+            render_apply_patch_diff(patch)
         }
         _ => None,
     }
@@ -257,6 +267,96 @@ fn count_lines(text: &str) -> usize {
     if text.is_empty() { 0 } else { text.lines().count() }
 }
 
+fn summarise_apply_patch(patch: Option<&str>) -> String {
+    let Some(patch) = patch else {
+        return "apply_patch(...)".into();
+    };
+    let mut files: Vec<&str> = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        if let Some(p) = trimmed
+            .strip_prefix("*** Add File: ")
+            .or_else(|| trimmed.strip_prefix("*** Update File: "))
+            .or_else(|| trimmed.strip_prefix("*** Delete File: "))
+        {
+            let p = p.trim();
+            if !p.is_empty() && !files.contains(&p) {
+                files.push(p);
+            }
+        } else if !trimmed.starts_with("*** ") && !trimmed.starts_with("@@") {
+            if line.starts_with('+') {
+                added += 1;
+            } else if line.starts_with('-') {
+                removed += 1;
+            }
+        }
+    }
+    match files.as_slice() {
+        [] => "apply_patch(...)".into(),
+        [only] => format!("apply_patch({only}) +{added} \u{2212}{removed}"),
+        [first, ..] => format!(
+            "apply_patch({} files: {first}, \u{2026}) +{added} \u{2212}{removed}",
+            files.len()
+        ),
+    }
+}
+
+fn render_apply_patch_diff(patch: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    let mut skipped = 0usize;
+    let mut push_line = |line: &str| {
+        if emitted >= DIFF_LINES {
+            skipped += 1;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+            emitted += 1;
+        }
+    };
+
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        if matches!(trimmed, "*** Begin Patch" | "*** End Patch" | "<<EOF" | "<<'EOF'" | "<<\"EOF\"" | "EOF")
+            || trimmed.starts_with("*** Environment ID: ")
+        {
+            continue;
+        }
+        if let Some(path) = trimmed.strip_prefix("*** Add File: ") {
+            let p = path.trim();
+            push_line("--- /dev/null");
+            push_line(&format!("+++ b/{p}"));
+            push_line("@@");
+        } else if let Some(path) = trimmed.strip_prefix("*** Delete File: ") {
+            let p = path.trim();
+            push_line(&format!("--- a/{p}"));
+            push_line("+++ /dev/null");
+        } else if let Some(path) = trimmed.strip_prefix("*** Update File: ") {
+            let p = path.trim();
+            push_line(&format!("--- a/{p}"));
+            push_line(&format!("+++ b/{p}"));
+        } else if let Some(dest) = trimmed.strip_prefix("*** Move to: ") {
+            push_line(&format!("+++ b/{}", dest.trim()));
+        } else if trimmed == "*** End of File" {
+            continue;
+        } else if trimmed.starts_with("@@") {
+            push_line(trimmed);
+        } else if line.starts_with(['+', '-', ' ']) {
+            push_line(line);
+        }
+    }
+
+    if out.is_empty() {
+        return None;
+    }
+    if skipped > 0 {
+        out.push_str(&format!("\u{2026} {skipped} more diff lines\n"));
+    }
+    Some(out)
+}
+
 fn first_string(value: &Value) -> Option<&str> {
     value
         .as_object()?
@@ -290,6 +390,14 @@ mod tests {
             "Bash(cargo test)"
         );
         assert!(tool_summary("Grep", &json!({"pattern": "fn main", "path": "src"})).contains("in src"));
+        assert_eq!(
+            tool_summary("web_search", &json!({"query": "rust reqwest"})),
+            "web_search(rust reqwest)"
+        );
+        assert_eq!(
+            tool_summary("web_fetch", &json!({"url": "https://docs.rs/reqwest"})),
+            "web_fetch(https://docs.rs/reqwest)"
+        );
     }
 
     #[test]
@@ -359,5 +467,35 @@ mod tests {
         let value = serde_json::to_value(TurnEvent::Text { text: "hi".into() }).unwrap();
         assert_eq!(value["type"], "text");
         assert_eq!(value["text"], "hi");
+    }
+
+    #[test]
+    fn apply_patch_produces_summary_and_unified_diff() {
+        let single = "\
+*** Begin Patch
+*** Update File: src/lib.rs
+@@ fn foo()
+-let a = 1;
++let a = 2;
++let b = 3;
+*** End Patch";
+        assert_eq!(
+            tool_summary("apply_patch", &json!({ "patch": single })),
+            "apply_patch(src/lib.rs) +2 \u{2212}1"
+        );
+        let diff = tool_diff("apply_patch", &json!({ "patch": single })).unwrap();
+        assert!(diff.contains("--- a/src/lib.rs\n+++ b/src/lib.rs\n"), "{diff}");
+        assert!(diff.contains("-let a = 1;\n+let a = 2;\n+let b = 3;"), "{diff}");
+
+        let multi = "\
+*** Begin Patch
+*** Add File: a.rs
++fn a() {}
+*** Delete File: b.rs
+*** End Patch";
+        assert_eq!(
+            tool_summary("apply_patch", &json!({ "patch": multi })),
+            "apply_patch(2 files: a.rs, \u{2026}) +1 \u{2212}0"
+        );
     }
 }

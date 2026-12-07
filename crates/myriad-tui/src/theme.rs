@@ -1,7 +1,7 @@
 //! Shared palette, adaptive terminal integration, and shimmer helpers.
 //!
 //! Transparent-native terminal integration (`Color::Reset` for background and
-//! primary text) paired with COUI 17 / Claude Code semantic accents.
+//! primary text) paired with semantic terminal accents.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;

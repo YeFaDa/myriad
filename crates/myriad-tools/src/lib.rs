@@ -1,7 +1,8 @@
 //! Core tool layer for Myriad.
 //!
-//! Provides the 6 core tools (Read, Edit, Write, Bash, Grep, Glob),
-//! file checkpoints, sandbox integration, MCP, and on-demand LSP support.
+//! Provides the core tools (Read, Edit, Write, apply_patch, Bash, Grep, Glob,
+//! web_search, web_fetch), file checkpoints, sandbox integration, MCP, and
+//! on-demand LSP support.
 
 pub mod checkpoint;
 pub mod context;

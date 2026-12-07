@@ -297,6 +297,8 @@ impl DaemonState {
                                     "Read".into(),
                                     "Grep".into(),
                                     "Glob".into(),
+                                    "web_search".into(),
+                                    "web_fetch".into(),
                                 ]));
                             }
                             AgentWorker::new(agent).run(ctx, prompt).await

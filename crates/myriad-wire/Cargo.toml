@@ -4,6 +4,7 @@ description = "L1 wire layer: LLM streaming protocols, thinking/tool-call adapta
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

@@ -4,6 +4,7 @@ description = "myriadd: the Myriad daemon providing a JSON-RPC 2.0 server over U
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [[bin]]

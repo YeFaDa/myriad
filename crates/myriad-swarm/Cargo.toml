@@ -4,6 +4,7 @@ description = "Swarm runtime for Myriad: task DAG, reactive mailbox, worktree po
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

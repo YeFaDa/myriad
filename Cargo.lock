@@ -968,6 +968,7 @@ dependencies = [
  "ignore",
  "landlock",
  "regex",
+ "reqwest",
  "serde_json",
  "tempfile",
  "tokio",

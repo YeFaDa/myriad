@@ -1200,10 +1200,10 @@ mod tests {
 
     #[test]
     fn welcome_state_lists_the_workspace_and_commands() {
-        let app = App::new("/home/yz/myriad", "deepseek-chat");
+        let app = App::new("/workspace/myriad", "deepseek-chat");
         let text = buffer_text(&app, 96, 24);
         assert!(text.contains("Myriad"), "{text}");
-        assert!(text.contains("/home/yz/myriad"), "{text}");
+        assert!(text.contains("/workspace/myriad"), "{text}");
         assert!(text.contains("/plan <goal>"), "{text}");
         assert!(text.contains("ask anything"), "{text}");
     }

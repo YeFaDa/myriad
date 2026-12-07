@@ -225,6 +225,8 @@ impl SwarmTool {
                 "Read".into(),
                 "Grep".into(),
                 "Glob".into(),
+                "web_search".into(),
+                "web_fetch".into(),
             ]));
         }
         agent

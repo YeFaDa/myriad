@@ -1,9 +1,9 @@
 //! Versioned Swarm Playbook: evidence-backed lessons extracted from real runs.
 //!
-//! Inspired by `opencode-ensemble`'s `playbook.ts` and `prime-agent`'s `/refine`:
-//! after a swarm run finishes, concrete outcomes (clean model pairings, 429/retry
-//! hotspots, failed tasks) are distilled into a versioned [`PlaybookEntry`] that
-//! can be injected into Layer B of the system prompt and rolled back if needed.
+//! After a swarm run finishes, concrete outcomes (clean model pairings,
+//! 429/retry hotspots, failed tasks) are distilled into a versioned
+//! [`PlaybookEntry`] that can be injected into Layer B of the system prompt and
+//! rolled back if needed.
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};

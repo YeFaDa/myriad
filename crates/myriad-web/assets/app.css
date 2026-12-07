@@ -1,10 +1,10 @@
-/* Myriad Hub — Codex / Antigravity Hub skeleton + COUI 17 design language */
+/* Myriad Hub — Web Studio design tokens */
 
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* COUI 17 neutral surface hierarchy */
+  /* Neutral surface hierarchy */
   --bg: #0a0a0c;
   --rail-bg: #121214;
   --surface: #1c1c1e;
@@ -13,7 +13,7 @@
   --surface-glass: rgba(28, 28, 30, 0.78);
   --surface-glass-strong: rgba(34, 34, 38, 0.90);
 
-  /* COUI 17 translucent fills & hairlines */
+  /* Translucent fills & hairlines */
   --container8: rgba(255, 255, 255, 0.06);
   --container12: rgba(255, 255, 255, 0.10);
   --hairline: rgba(255, 255, 255, 0.075);
@@ -29,7 +29,7 @@
   --muted: #98989f;
   --faint: #63636a;
 
-  /* COUI 17 accents & semantic tokens */
+  /* Accents & semantic tokens */
   --accent: #1a8cff;
   --accent-text: #5c9dff;
   --accent-soft: rgba(26, 140, 255, 0.18);
@@ -117,7 +117,7 @@
 }
 
 :root {
-  /* COUI 17 Corner Radius Scale */
+  /* Corner radius scale */
   --r-xs: 4px;
   --r-s: 8px;
   --r-m: 12px;

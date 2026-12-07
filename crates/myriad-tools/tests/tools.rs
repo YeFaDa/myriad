@@ -151,3 +151,94 @@ async fn unknown_tool_is_an_error() {
     let result = registry.execute(&ctx, "Nope", json!({})).await;
     assert!(result.is_error);
 }
+
+#[tokio::test]
+async fn apply_patch_add_update_move_delete_and_atomic_validation() {
+    let (_dir, ctx, registry) = setup();
+
+    // Seed two files for update+move and delete.
+    registry
+        .execute(
+            &ctx,
+            "Write",
+            json!({"path": "src/old.rs", "content": "fn alpha() {\n    let x = 1;\n}\n"}),
+        )
+        .await;
+    registry
+        .execute(
+            &ctx,
+            "Write",
+            json!({"path": "obsolete.txt", "content": "bye\n"}),
+        )
+        .await;
+
+    // 1. Atomic failure: first hunk valid, second hunk fails -> nothing on disk changes.
+    let failing_patch = "\
+*** Begin Patch
+*** Add File: created.txt
++should not exist
+*** Update File: src/old.rs
+@@ fn missing_anchor
+-does not exist
++replacement
+*** End Patch";
+    let res = registry
+        .execute(&ctx, "apply_patch", json!({"patch": failing_patch}))
+        .await;
+    assert!(res.is_error, "{}", res.content);
+    assert!(!ctx.root().join("created.txt").exists());
+
+    // 2. Path traversal rejected cleanly.
+    let escape_patch = "\
+*** Begin Patch
+*** Add File: ../outside.txt
++nope
+*** End Patch";
+    let res = registry
+        .execute(&ctx, "apply_patch", json!({"patch": escape_patch}))
+        .await;
+    assert!(res.is_error);
+    assert!(res.content.contains("escapes"), "{}", res.content);
+
+    // 3. Full multi-file patch: add + update (with fuzzy whitespace) + move + delete.
+    let patch = "\
+*** Begin Patch
+*** Add File: docs/note.md
++# Notes
++ok
+*** Update File: src/old.rs
+*** Move to: src/new.rs
+@@ fn alpha() {
+-    let x = 1;
++    let x = 42;
+*** Delete File: obsolete.txt
+*** End Patch";
+    let res = registry
+        .execute(&ctx, "apply_patch", json!({"patch": patch}))
+        .await;
+    assert!(!res.is_error, "{}", res.content);
+    assert!(res.content.contains("checkpoint"), "{}", res.content);
+    assert!(ctx.root().join("docs/note.md").exists());
+    assert!(!ctx.root().join("src/old.rs").exists());
+    assert!(!ctx.root().join("obsolete.txt").exists());
+    let updated = std::fs::read_to_string(ctx.root().join("src/new.rs")).unwrap();
+    assert_eq!(updated, "fn alpha() {\n    let x = 42;\n}\n");
+}
+
+#[tokio::test]
+async fn web_tools_are_registered_and_validate_inputs() {
+    let (_dir, ctx, registry) = setup();
+    let names = registry.names();
+    assert!(names.contains(&"web_search".to_string()));
+    assert!(names.contains(&"web_fetch".to_string()));
+
+    let fetch_err = registry
+        .execute(&ctx, "web_fetch", json!({"url": "ftp://example.com"}))
+        .await;
+    assert!(fetch_err.is_error);
+
+    let search_err = registry
+        .execute(&ctx, "web_search", json!({"query": "   "}))
+        .await;
+    assert!(search_err.is_error);
+}

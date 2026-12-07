@@ -190,6 +190,8 @@ impl Default for Guardrails {
                 "Read".into(),
                 "Grep".into(),
                 "Glob".into(),
+                "web_search".into(),
+                "web_fetch".into(),
                 "Subagent".into(),
                 "Swarm".into(),
             ],
@@ -923,7 +925,10 @@ mod tests {
         let req = provider.requests.lock().unwrap().pop().unwrap();
         let tools: Vec<String> = req.tools.into_iter().map(|t| t.name).collect();
         assert!(tools.contains(&"Read".to_string()));
+        assert!(tools.contains(&"web_search".to_string()));
+        assert!(tools.contains(&"web_fetch".to_string()));
         assert!(!tools.contains(&"Edit".to_string()));
+        assert!(!tools.contains(&"apply_patch".to_string()));
         assert!(!tools.contains(&"Bash".to_string()));
         assert!(!tools.contains(&EXIT_PLAN_MODE.to_string()));
         assert_eq!(req.system.as_deref(), Some("Custom Agent Prompt"));

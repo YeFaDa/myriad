@@ -63,7 +63,7 @@ struct DiagnosticsConfig {
 }
 
 impl ToolRegistry {
-    /// Registry containing the six core tools.
+    /// Registry containing the core tools.
     pub fn core() -> Self {
         Self {
             tools: crate::tools::core_tools(),
@@ -106,46 +106,68 @@ impl ToolRegistry {
             Some(tool) => tool.run(ctx, input.clone()).await,
             None => return ToolResult::error(format!("unknown tool `{name}`")),
         };
-        if result.is_error || !matches!(name, "Edit" | "Write") || self.diagnostics.is_none() {
+        if result.is_error || self.diagnostics.is_none() {
             return result;
         }
-        let Some(path) = input.get("path").and_then(Value::as_str) else {
-            return result;
+        let target_paths: Vec<String> = match name {
+            "Edit" | "Write" => input
+                .get("path")
+                .and_then(Value::as_str)
+                .map(|p| vec![p.to_string()])
+                .unwrap_or_default(),
+            "apply_patch" => input
+                .get("patch")
+                .or_else(|| input.get("input"))
+                .and_then(Value::as_str)
+                .map(crate::tools::apply_patch::extract_written_paths)
+                .unwrap_or_default(),
+            _ => return result,
         };
-        let Ok(path) = ctx.resolve(path) else {
+        if target_paths.is_empty() {
             return result;
-        };
-        let Ok(text) = tokio::fs::read_to_string(&path).await else {
-            return result;
-        };
+        }
         let config = self.diagnostics.as_ref().expect("checked above");
-        let mut client = config.client.lock().await;
-        if client
-            .open(&path, &text, &config.language_id)
-            .await
-            .is_err()
-        {
-            return result;
-        }
-        match client.diagnostics(&path, Duration::from_secs(10)).await {
-            Ok(diagnostics) if !diagnostics.is_empty() => {
-                let mut content = result.content;
-                content.push_str("\n\n[LSP diagnostics]\n");
+        let mut collected = Vec::new();
+        for raw_path in target_paths {
+            let Ok(path) = ctx.resolve(&raw_path) else {
+                continue;
+            };
+            let Ok(text) = tokio::fs::read_to_string(&path).await else {
+                continue;
+            };
+            let mut client = config.client.lock().await;
+            if client
+                .open(&path, &text, &config.language_id)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            if let Ok(diagnostics) = client.diagnostics(&path, Duration::from_secs(10)).await {
                 for diagnostic in diagnostics {
-                    content.push_str(&format!(
-                        "line {}:{} severity {:?}: {}\n",
+                    collected.push(format!(
+                        "{}:{}:{} severity {:?}: {}\n",
+                        ctx.display(&path),
                         diagnostic.line + 1,
                         diagnostic.character + 1,
                         diagnostic.severity,
                         diagnostic.message
                     ));
                 }
-                ToolResult {
-                    content,
-                    is_error: false,
-                }
             }
-            _ => result,
+        }
+        if !collected.is_empty() {
+            let mut content = result.content;
+            content.push_str("\n\n[LSP diagnostics]\n");
+            for line in collected {
+                content.push_str(&line);
+            }
+            ToolResult {
+                content,
+                is_error: false,
+            }
+        } else {
+            result
         }
     }
 }

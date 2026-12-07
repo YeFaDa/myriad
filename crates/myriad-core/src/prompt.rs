@@ -1,7 +1,7 @@
 //! Static system prompts.
 //!
 //! These strings must stay stable across turns: they are the cached prefix
-//! of every request (see the prompt-caching discipline in HANDBOOK.md).
+//! of every request.
 
 /// Default system prompt for the general-purpose coding & cybersecurity agent.
 pub const CODING_AGENT: &str = "\
@@ -346,8 +346,8 @@ mod tests {
         let proj = tempfile::tempdir().unwrap();
         let global = tempfile::tempdir().unwrap();
         std::fs::write(
-            global.path().join("deepseek-claude.md"),
-            "---\ndescription: DeepSeek with Claude-style coding prompt\nmode: primary\n---\n\nYou are Test.\n",
+            global.path().join("custom-coder.md"),
+            "---\ndescription: Custom coding prompt\nmode: primary\n---\n\nYou are Test.\n",
         )
         .unwrap();
         std::fs::write(
@@ -356,7 +356,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            proj.path().join("deepseek-claude.md"),
+            proj.path().join("custom-coder.md"),
             "---\ndescription: Project override\nmode: primary\n---\n\nProject prompt.\n",
         )
         .unwrap();
@@ -365,7 +365,7 @@ mod tests {
             discover_primary_agents_in(&[proj.path().to_path_buf(), global.path().to_path_buf()]);
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].name, "build");
-        assert_eq!(agents[1].name, "deepseek-claude");
+        assert_eq!(agents[1].name, "custom-coder");
         assert_eq!(agents[1].description, "Project override");
         assert_eq!(agents[1].prompt, "Project prompt.");
     }

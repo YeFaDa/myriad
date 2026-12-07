@@ -4,6 +4,7 @@ description = "Terminal UI for Myriad: single-agent view, swarm board, and live 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

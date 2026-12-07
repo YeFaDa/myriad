@@ -1,7 +1,7 @@
 //! Rate limiting, retry with exponential backoff, and budget breaking.
 //!
 //! One [`Resilience`] value is shared by all providers of a process so the
-//! token bucket and budget are global, as required by the HANDBOOK.
+//! token bucket and budget are global across all concurrent requests.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

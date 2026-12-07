@@ -101,7 +101,13 @@ impl Tool for SubagentTool {
             options,
         );
         if read_only {
-            child.set_allowlist(Some(vec!["Read".into(), "Grep".into(), "Glob".into()]));
+            child.set_allowlist(Some(vec![
+                "Read".into(),
+                "Grep".into(),
+                "Glob".into(),
+                "web_search".into(),
+                "web_fetch".into(),
+            ]));
         }
 
         match child.run_turn(task, |_| {}).await {
