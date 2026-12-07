@@ -1,7 +1,7 @@
 //! Minimal on-demand LSP client: spawn a language server, open a document
 //! and collect its diagnostics. Uses `Content-Length` framing.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -214,7 +214,7 @@ pub async fn rust_diagnostics(
 mod tests {
     use super::*;
 
-    fn mock_server(dir: &Path) -> PathBuf {
+    fn mock_server(dir: &Path) -> std::path::PathBuf {
         let path = dir.join("mock_lsp.py");
         std::fs::write(
             &path,
