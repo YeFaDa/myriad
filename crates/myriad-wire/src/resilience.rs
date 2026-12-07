@@ -4,7 +4,7 @@
 //! token bucket and budget are global, as required by the HANDBOOK.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::{RequestBuilder, Response, StatusCode};
 use tokio::sync::Mutex as AsyncMutex;
@@ -35,6 +35,22 @@ impl RetryPolicy {
     pub fn delay(&self, attempt: u32) -> Duration {
         let millis = self.base_delay.as_millis() as u64 * 2u64.pow(attempt.min(10));
         Duration::from_millis(millis.min(self.max_delay.as_millis() as u64))
+    }
+
+    /// Delay with full jitter in `[delay/2, delay]`, to avoid thundering
+    /// herds when many workers hit a 429 at the same time.
+    pub fn jittered_delay(&self, attempt: u32) -> Duration {
+        let base = self.delay(attempt).as_millis() as u64;
+        if base == 0 {
+            return Duration::ZERO;
+        }
+        let floor = base / 2;
+        let spread = base - floor + 1;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos() as u64)
+            .unwrap_or(0);
+        Duration::from_millis(floor + nanos % spread)
     }
 
     /// Whether an HTTP status should be retried.
@@ -187,8 +203,9 @@ impl Resilience {
     where
         F: Fn() -> RequestBuilder,
     {
-        self.acquire().await;
+        // Fail fast on an exhausted budget before waiting on the limiter.
         self.check_budget()?;
+        self.acquire().await;
 
         let mut attempt = 0;
         loop {
@@ -200,14 +217,22 @@ impl Resilience {
                         let text = response.text().await.unwrap_or_default();
                         return Err(WireError::Provider(format!("{status}: {text}")));
                     }
-                    tokio::time::sleep(self.retry.delay(attempt)).await;
+                    // Honour `Retry-After` when the server provides it.
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .map(Duration::from_secs);
+                    let delay = self.retry.jittered_delay(attempt);
+                    tokio::time::sleep(retry_after.map_or(delay, |after| after.max(delay))).await;
                     attempt += 1;
                 }
                 Err(error) => {
                     if attempt >= self.retry.max_retries {
                         return Err(error.into());
                     }
-                    tokio::time::sleep(self.retry.delay(attempt)).await;
+                    tokio::time::sleep(self.retry.jittered_delay(attempt)).await;
                     attempt += 1;
                 }
             }
@@ -232,6 +257,8 @@ mod tests {
         assert_eq!(policy.delay(3), Duration::from_millis(500));
         assert!(RetryPolicy::retryable(StatusCode::TOO_MANY_REQUESTS));
         assert!(!RetryPolicy::retryable(StatusCode::BAD_REQUEST));
+        let jittered = policy.jittered_delay(2);
+        assert!(jittered >= Duration::from_millis(200) && jittered <= Duration::from_millis(400));
     }
 
     #[test]

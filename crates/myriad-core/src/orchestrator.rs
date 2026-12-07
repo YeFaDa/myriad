@@ -1,17 +1,25 @@
 //! Vertical orchestrator: Plan <-> Execute dual mode with hard guardrails.
 //!
 //! Modes:
-//! - [`Mode::Plan`]: read-only investigation; only whitelisted tools run.
+//! - [`Mode::Plan`]: read-only investigation; write tools are hidden from the
+//!   schema *and* rejected at dispatch.
 //! - [`Mode::Execute`]: full tool access, bounded by the step budget.
 //!
 //! Guardrails are enforced in code, never by prompt text:
-//! 1. execute steps per plan are capped;
-//! 2. consecutive failures force a return to Plan mode;
-//! 3. Plan mode is read-only at the tool-dispatch layer.
+//! 1. execute steps (tool steps, not chat turns) are capped;
+//! 2. consecutive tool or turn failures force a return to Plan mode;
+//! 3. Plan mode is read-only at both schema and dispatch layers.
+//!
+//! The planner and executor may be different providers/models; both share
+//! one session tree, so handoff keeps the full conversation.
 
 use std::fmt;
+use std::sync::Arc;
+
+use myriad_wire::Provider;
 
 use crate::agent::{Agent, AgentEvent, TurnOutcome};
+use crate::control::{ENTER_PLAN_MODE, EXIT_PLAN_MODE, EnterPlanMode, ExitPlanMode};
 
 /// Orchestration mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,14 +37,30 @@ impl fmt::Display for Mode {
     }
 }
 
+/// Provider + model pair used by one mode.
+#[derive(Clone)]
+pub struct ModelSlot {
+    pub provider: Arc<dyn Provider>,
+    pub model: String,
+}
+
+impl ModelSlot {
+    pub fn new(provider: Arc<dyn Provider>, model: impl Into<String>) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+        }
+    }
+}
+
 /// Hard limits enforced by the orchestrator.
 #[derive(Debug, Clone)]
 pub struct Guardrails {
-    /// Maximum execute steps per plan.
+    /// Maximum execute tool steps per plan.
     pub max_steps: usize,
-    /// Consecutive failures before falling back to Plan mode.
+    /// Consecutive failures (tool-level or turn-level) before Plan mode.
     pub max_consecutive_failures: usize,
-    /// Tools allowed in Plan mode.
+    /// Tools allowed in Plan mode (control tools are added automatically).
     pub read_only_tools: Vec<String>,
 }
 
@@ -66,21 +90,38 @@ pub struct Orchestrator {
     agent: Agent,
     mode: Mode,
     guardrails: Guardrails,
+    planner: ModelSlot,
+    executor: ModelSlot,
     steps: usize,
     consecutive_failures: usize,
+    last_plan: Option<String>,
 }
 
 impl Orchestrator {
-    pub fn new(agent: Agent, guardrails: Guardrails) -> Self {
+    pub fn new(mut agent: Agent, guardrails: Guardrails) -> Self {
+        agent.tools_mut().push(Box::new(EnterPlanMode));
+        agent.tools_mut().push(Box::new(ExitPlanMode));
+        let slot = ModelSlot::new(agent.provider().clone(), agent.model());
         let mut orchestrator = Self {
             agent,
             mode: Mode::Execute,
             guardrails,
+            planner: slot.clone(),
+            executor: slot,
             steps: 0,
             consecutive_failures: 0,
+            last_plan: None,
         };
         orchestrator.apply_mode();
         orchestrator
+    }
+
+    /// Use different models for planning and execution (shared session).
+    pub fn with_roles(mut self, planner: ModelSlot, executor: ModelSlot) -> Self {
+        self.planner = planner;
+        self.executor = executor;
+        self.apply_mode();
+        self
     }
 
     pub fn mode(&self) -> Mode {
@@ -99,6 +140,10 @@ impl Orchestrator {
         self.consecutive_failures
     }
 
+    pub fn last_plan(&self) -> Option<&str> {
+        self.last_plan.as_deref()
+    }
+
     pub fn agent(&self) -> &Agent {
         &self.agent
     }
@@ -107,7 +152,7 @@ impl Orchestrator {
         &mut self.agent
     }
 
-    /// Switch mode and enforce the matching tool policy.
+    /// Switch mode, swap model and enforce the matching tool policy.
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.apply_mode();
@@ -115,10 +160,18 @@ impl Orchestrator {
 
     fn apply_mode(&mut self) {
         match self.mode {
-            Mode::Plan => self
-                .agent
-                .set_allowlist(Some(self.guardrails.read_only_tools.clone())),
-            Mode::Execute => self.agent.set_allowlist(None),
+            Mode::Plan => {
+                let mut allowed = self.guardrails.read_only_tools.clone();
+                allowed.push(EXIT_PLAN_MODE.to_string());
+                self.agent.set_provider(self.planner.provider.clone());
+                self.agent.set_model(self.planner.model.clone());
+                self.agent.set_allowlist(Some(allowed));
+            }
+            Mode::Execute => {
+                self.agent.set_provider(self.executor.provider.clone());
+                self.agent.set_model(self.executor.model.clone());
+                self.agent.set_allowlist(None);
+            }
         }
     }
 
@@ -126,20 +179,69 @@ impl Orchestrator {
     pub async fn turn(
         &mut self,
         input: impl Into<String>,
-        on_event: impl FnMut(AgentEvent),
+        mut on_event: impl FnMut(AgentEvent),
     ) -> Result<TurnOutcome, OrchestratorError> {
-        if self.mode == Mode::Execute {
-            if self.steps >= self.guardrails.max_steps {
-                self.set_mode(Mode::Plan);
-                return Err(OrchestratorError::StepLimit {
-                    max: self.guardrails.max_steps,
-                });
-            }
-            self.steps += 1;
+        if self.mode == Mode::Execute && self.steps >= self.guardrails.max_steps {
+            self.set_mode(Mode::Plan);
+            return Err(OrchestratorError::StepLimit {
+                max: self.guardrails.max_steps,
+            });
         }
 
-        match self.agent.run_turn(input, on_event).await {
+        let mut tool_steps = 0usize;
+        let mut tool_failures = 0usize;
+        let mut pending_mode: Option<Mode> = None;
+        let mut pending_plan: Option<String> = None;
+
+        let result = {
+            let agent = &mut self.agent;
+            agent
+                .run_turn(input, |event| {
+                    if let AgentEvent::ToolCallFinished { name, result, .. } = &event {
+                        tool_steps += 1;
+                        if result.is_error {
+                            tool_failures += 1;
+                        } else {
+                            tool_failures = 0;
+                        }
+                        if name == EXIT_PLAN_MODE {
+                            pending_mode = Some(Mode::Execute);
+                            pending_plan = Some(result.content.clone());
+                        } else if name == ENTER_PLAN_MODE {
+                            pending_mode = Some(Mode::Plan);
+                        }
+                    }
+                    on_event(event);
+                })
+                .await
+        };
+
+        if self.mode == Mode::Execute {
+            self.steps += tool_steps.max(1);
+        }
+
+        if let Some(mode) = pending_mode {
+            if let Some(plan) = pending_plan {
+                self.last_plan = Some(plan);
+            }
+            if mode == Mode::Execute {
+                self.steps = 0;
+            }
+            self.set_mode(mode);
+        }
+
+        match result {
             Ok(outcome) => {
+                if tool_failures >= self.guardrails.max_consecutive_failures
+                    && self.mode == Mode::Execute
+                {
+                    self.consecutive_failures = tool_failures;
+                    self.set_mode(Mode::Plan);
+                    return Err(OrchestratorError::FailureLimit {
+                        failures: tool_failures,
+                        last: "consecutive tool failures".to_string(),
+                    });
+                }
                 self.consecutive_failures = 0;
                 Ok(outcome)
             }
@@ -179,29 +281,52 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use myriad_tools::{ToolContext, ToolRegistry};
     use myriad_wire::{
-        ChatRequest, EventStream, Result as WireResult, StreamEvent, Usage, WireError,
+        ChatRequest, EventStream, Provider, Result as WireResult, StopReason, StreamEvent, Usage,
+        WireError,
     };
 
     use super::*;
     use crate::agent::AgentOptions;
 
-    /// Replays scripted events, one script per request.
+    /// Records requests and replays scripted events.
     struct ScriptedProvider {
         scripts: Mutex<VecDeque<Vec<StreamEvent>>>,
+        requests: Mutex<Vec<ChatRequest>>,
+        name: &'static str,
+    }
+
+    impl ScriptedProvider {
+        fn new(name: &'static str, scripts: Vec<Vec<StreamEvent>>) -> Self {
+            Self {
+                scripts: Mutex::new(scripts.into()),
+                requests: Mutex::new(Vec::new()),
+                name,
+            }
+        }
+
+        fn advertised_tools(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .last()
+                .map(|request| request.tools.iter().map(|tool| tool.name.clone()).collect())
+                .unwrap_or_default()
+        }
     }
 
     #[async_trait]
-    impl myriad_wire::Provider for ScriptedProvider {
+    impl Provider for ScriptedProvider {
         fn name(&self) -> &str {
-            "scripted"
+            self.name
         }
 
-        async fn stream(&self, _request: ChatRequest) -> WireResult<EventStream> {
+        async fn stream(&self, request: ChatRequest) -> WireResult<EventStream> {
+            self.requests.lock().unwrap().push(request);
             let events = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
             Ok(Box::pin(futures_util::stream::iter(
                 events.into_iter().map(Ok),
@@ -209,11 +334,10 @@ mod tests {
         }
     }
 
-    /// Always fails, for the failure guardrail.
     struct FailingProvider;
 
     #[async_trait]
-    impl myriad_wire::Provider for FailingProvider {
+    impl Provider for FailingProvider {
         fn name(&self) -> &str {
             "failing"
         }
@@ -224,7 +348,7 @@ mod tests {
     }
 
     fn orchestrator_with(
-        provider: std::sync::Arc<dyn myriad_wire::Provider>,
+        provider: Arc<dyn Provider>,
         dir: &std::path::Path,
         guardrails: Guardrails,
     ) -> Orchestrator {
@@ -248,7 +372,7 @@ mod tests {
                 arguments_delta: args.into(),
             },
             StreamEvent::Done {
-                stop_reason: myriad_wire::StopReason::ToolUse,
+                stop_reason: StopReason::ToolUse,
                 usage: Usage::default(),
             },
         ]
@@ -258,32 +382,34 @@ mod tests {
         vec![
             StreamEvent::TextDelta { text: text.into() },
             StreamEvent::Done {
-                stop_reason: myriad_wire::StopReason::EndTurn,
+                stop_reason: StopReason::EndTurn,
                 usage: Usage::default(),
             },
         ]
     }
 
     #[tokio::test]
-    async fn plan_mode_blocks_write_tool() {
+    async fn plan_mode_hides_and_blocks_write_tools() {
         let dir = tempfile::tempdir().unwrap();
-        let provider = std::sync::Arc::new(ScriptedProvider {
-            scripts: Mutex::new(
-                vec![
-                    tool_round("c1", "Write", "{\"path\":\"secret.txt\",\"content\":\"x\"}"),
-                    text_round("done"),
-                ]
-                .into(),
-            ),
-        });
-        let mut orchestrator = orchestrator_with(provider, dir.path(), Guardrails::default());
-        orchestrator.set_mode(Mode::Plan);
+        let provider = Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![
+                tool_round("c1", "Write", "{\"path\":\"secret.txt\",\"content\":\"x\"}"),
+                text_round("done"),
+            ],
+        ));
+        let mut orchestrator =
+            orchestrator_with(provider.clone(), dir.path(), Guardrails::default());
         orchestrator.plan("make a plan", |_| {}).await.unwrap();
 
+        assert!(!dir.path().join("secret.txt").exists());
+        let advertised = provider.advertised_tools();
         assert!(
-            !dir.path().join("secret.txt").exists(),
-            "plan mode must be read-only"
+            !advertised.iter().any(|tool| tool == "Write"),
+            "{advertised:?}"
         );
+        assert!(advertised.iter().any(|tool| tool == EXIT_PLAN_MODE));
+
         let history = orchestrator.agent().history();
         let tool_result = history
             .iter()
@@ -303,14 +429,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_failures_trigger_guardrail_and_count_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![
+                vec![
+                    tool_round("c1", "Bash", "{\"command\":\"exit 1\"}"),
+                    tool_round("c2", "Bash", "{\"command\":\"exit 1\"}"),
+                    text_round("done"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            ],
+        ));
+        let guardrails = Guardrails {
+            max_steps: 10,
+            ..Guardrails::default()
+        };
+        let mut orchestrator = orchestrator_with(provider, dir.path(), guardrails);
+
+        let error = orchestrator
+            .turn("run failing tools", |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OrchestratorError::FailureLimit { failures: 2, .. }
+        ));
+        assert_eq!(orchestrator.mode(), Mode::Plan);
+        assert_eq!(orchestrator.steps(), 2, "steps count tool calls, not turns");
+    }
+
+    #[tokio::test]
     async fn failure_guardrail_falls_back_to_plan() {
         let dir = tempfile::tempdir().unwrap();
-        let mut orchestrator = orchestrator_with(
-            std::sync::Arc::new(FailingProvider),
-            dir.path(),
-            Guardrails::default(),
-        );
-        assert_eq!(orchestrator.mode(), Mode::Execute);
+        let mut orchestrator =
+            orchestrator_with(Arc::new(FailingProvider), dir.path(), Guardrails::default());
         assert!(orchestrator.turn("first", |_| {}).await.is_err());
         assert_eq!(orchestrator.mode(), Mode::Execute);
         let error = orchestrator.turn("second", |_| {}).await.unwrap_err();
@@ -321,9 +477,10 @@ mod tests {
     #[tokio::test]
     async fn step_guardrail_caps_execute_steps() {
         let dir = tempfile::tempdir().unwrap();
-        let provider = std::sync::Arc::new(ScriptedProvider {
-            scripts: Mutex::new(vec![text_round("a"), text_round("b")].into()),
-        });
+        let provider = Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![text_round("a"), text_round("b")],
+        ));
         let guardrails = Guardrails {
             max_steps: 1,
             ..Guardrails::default()
@@ -334,9 +491,45 @@ mod tests {
         assert!(matches!(error, OrchestratorError::StepLimit { max: 1 }));
         assert_eq!(orchestrator.mode(), Mode::Plan);
 
-        // Approving the plan resets the step budget.
         orchestrator.approve_plan();
         assert_eq!(orchestrator.mode(), Mode::Execute);
         assert_eq!(orchestrator.steps(), 0);
+    }
+
+    #[tokio::test]
+    async fn handoff_switches_mode_and_model_in_same_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let planner = Arc::new(ScriptedProvider::new(
+            "planner",
+            vec![
+                tool_round("c1", "exit_plan_mode", "{\"plan\":\"write a.txt\"}"),
+                text_round("plan ready"),
+            ],
+        ));
+        let executor = Arc::new(ScriptedProvider::new(
+            "executor",
+            vec![text_round("executed")],
+        ));
+
+        let agent = Agent::new(
+            planner.clone(),
+            ToolRegistry::core(),
+            ToolContext::new(dir.path()),
+            AgentOptions::new("planner-model"),
+        );
+        let mut orchestrator = Orchestrator::new(agent, Guardrails::default()).with_roles(
+            ModelSlot::new(planner.clone(), "planner-model"),
+            ModelSlot::new(executor.clone(), "executor-model"),
+        );
+
+        orchestrator.plan("plan it", |_| {}).await.unwrap();
+        assert_eq!(orchestrator.mode(), Mode::Execute, "exit_plan_mode handoff");
+        assert!(orchestrator.last_plan().unwrap().contains("write a.txt"));
+        assert_eq!(orchestrator.agent().model(), "executor-model");
+
+        let outcome = orchestrator.turn("do it", |_| {}).await.unwrap();
+        assert_eq!(outcome.text, "executed");
+        assert_eq!(executor.requests.lock().unwrap().len(), 1);
+        assert_eq!(planner.requests.lock().unwrap().len(), 2);
     }
 }

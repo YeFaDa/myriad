@@ -72,7 +72,15 @@
   1. **Plan 期只读隔离**：Plan Mode 下隐藏并硬拦截所有写工具（`Edit` / `Write` / `Patch` / `Delete` 等）。
   2. **显式双向交接**：`exit_plan_mode({ plan })` 同轮切到 Executor；`enter_plan_mode({ report })` 允许 Executor 遇阻主动交回控制权。
   3. **自动回退**：连续工具失败 `>= 2` 次熔断、定时步数复审（`reviewEverySteps`，默认 `12`），或用户发来新消息立即打断并切回 Planner（新轮进入 Plan 时清理陈旧 `<plan_review>` 防状态泄漏）。
-- **与水平 Swarm 正交**：默认仅作用于 Root/Lead 会话（`root_sessions_only = true`），避免干扰普通 Worker 指定模型；同时允许为单个重型 Worker 按需启用。
+- **与水平 Swarm 混合协同（阶段权限透传）**：Plan 与 Exec 均可调用 Swarm，但必须严格继承当前阶段权限，防止 Plan 期绕过只读护栏：
+
+  | 阶段 | 允许的 Swarm 能力 | 硬约束 | 典型场景 |
+  | :--- | :--- | :--- | :--- |
+  | **Plan Mode（强脑）** | `swarm_spawn`（仅只读角色）、`swarm_message`、`swarm_status`、`swarm_kill` | 强制 `read_only = true`、`workspace = inherit`；禁止派生写 Worker 与合并 | 并行派 Scout/Hunter 测绘多模块、查文档、跑 Cyber `Hunt` / `Refute`，汇总证据产出 `<plan>` |
+  | **Execute Mode（快手）** | 全部 Swarm 原语（含写 Worker、`worktree`、`swarm_steer`、`swarm_verify` 合并） | 写 Worker 强制独立 `worktree`；遇连续失败/卡点通过 `enter_plan_mode` 交回强脑决策 | 按 `<plan>` 并发拉起多个 Coder 编码，经 Verifier 验证后合并 |
+
+  - **跨阶段上下文复用**：Plan 期只读 Scout/Hunter 的结论沉淀在 Swarm Board，或可通过 `fork_from` 直接交给 Exec 期 Coder 复用，避免重复读文件。
+  - **Worker 默认不套娃**：默认 `root_sessions_only = true`（普通 Worker 专注单模型执行），但 `swarm_spawn` 保留 `orchestrate: true` 开关，可按需为重型子任务 Worker 独立开启 Plan↔Exec。
 
 ### 3.3 水平蜂群编排（Horizontal Swarm — 继承自 opencode-ensemble 与 prime-agent）
 - **5 个原生编排原语**：

@@ -90,9 +90,29 @@ impl Agent {
         }
     }
 
-    /// Restrict which tools may run (used by Plan mode).
+    /// Restrict which tools may run and are advertised (used by Plan mode).
     pub fn set_allowlist(&mut self, tools: Option<Vec<String>>) {
         self.allowlist = tools;
+    }
+
+    pub fn set_provider(&mut self, provider: Arc<dyn Provider>) {
+        self.provider = provider;
+    }
+
+    pub fn provider(&self) -> &Arc<dyn Provider> {
+        &self.provider
+    }
+
+    pub fn model(&self) -> &str {
+        &self.options.model
+    }
+
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        self.options.model = model.into();
+    }
+
+    pub fn tools_mut(&mut self) -> &mut ToolRegistry {
+        &mut self.tools
     }
 
     /// Use a persistent (or pre-populated) session tree.
@@ -133,10 +153,16 @@ impl Agent {
                 model: self.options.model.clone(),
                 system: Some(self.options.system.clone()),
                 messages: self.session.active_history(),
+                // Plan mode hides write tools from the schema as well as
+                // rejecting them at dispatch time (defence in depth).
                 tools: self
                     .tools
                     .specs()
                     .into_iter()
+                    .filter(|spec| match &self.allowlist {
+                        Some(allowed) => allowed.iter().any(|name| name == &spec.name),
+                        None => true,
+                    })
                     .map(|spec| ToolSpec {
                         name: spec.name,
                         description: spec.description,

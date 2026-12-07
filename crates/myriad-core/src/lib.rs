@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod artifacts;
 pub mod config;
+pub mod control;
 pub mod orchestrator;
 pub mod prompt;
 pub mod session;

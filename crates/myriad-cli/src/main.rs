@@ -107,7 +107,14 @@ async fn repl() -> anyhow::Result<()> {
     // Three-layer system prompt: base, profile, project rules, dynamic context.
     let mut system_prompt = SystemPrompt::new();
     if let Some(profile) = &config.agent.profile {
-        match myriad_core::prompt::load_profile(cwd.join("profiles"), profile) {
+        let profile_dirs = vec![
+            cwd.join("profiles"),
+            config_path
+                .parent()
+                .map(|dir| dir.join("profiles"))
+                .unwrap_or_default(),
+        ];
+        match myriad_core::prompt::load_profile_from(&profile_dirs, profile) {
             Ok(instructions) => system_prompt = system_prompt.role(profile.clone(), instructions),
             Err(error) => eprintln!("warning: {error}"),
         }

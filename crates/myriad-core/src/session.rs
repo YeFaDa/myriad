@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -70,15 +70,24 @@ impl SessionTree {
         let mut cursor: Option<String> = None;
 
         if path.exists() {
-            let reader = BufReader::new(File::open(&path)?);
-            for line in reader.lines() {
-                let line = line?;
+            let content = std::fs::read_to_string(&path)?;
+            let lines: Vec<&str> = content.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
                 if line.trim().is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<LogEntry>(&line)
-                    .with_context(|| format!("corrupt session line: {line}"))?
-                {
+                let entry = match serde_json::from_str::<LogEntry>(line) {
+                    Ok(entry) => entry,
+                    // A crash mid-write can leave a partial final line.
+                    Err(_) if index + 1 == lines.len() => {
+                        eprintln!("warning: ignoring truncated final session line");
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("corrupt session line: {line}"));
+                    }
+                };
+                match entry {
                     LogEntry::Node {
                         id,
                         parent,
@@ -266,6 +275,24 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[1], Message::user("branch"));
         assert_eq!(reopened.len(), 3);
+    }
+
+    #[test]
+    fn tolerates_truncated_final_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut tree = SessionTree::open(&path).unwrap();
+        tree.append(Message::user("hi")).unwrap();
+        drop(tree);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"type\":\"no").unwrap();
+        drop(file);
+
+        let reopened = SessionTree::open(&path).unwrap();
+        assert_eq!(reopened.active_history().len(), 1);
     }
 
     #[test]

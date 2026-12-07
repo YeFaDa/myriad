@@ -94,6 +94,24 @@ pub fn load_profile(dir: impl AsRef<Path>, name: &str) -> anyhow::Result<String>
         .map_err(|error| anyhow::anyhow!("cannot load profile `{}`: {error}", path.display()))
 }
 
+/// Load a profile from the first directory that contains it.
+pub fn load_profile_from(dirs: &[std::path::PathBuf], name: &str) -> anyhow::Result<String> {
+    let mut tried = Vec::new();
+    for dir in dirs {
+        let path = dir.join(format!("{name}.md"));
+        if path.exists() {
+            return std::fs::read_to_string(&path).map_err(|error| {
+                anyhow::anyhow!("cannot load profile `{}`: {error}", path.display())
+            });
+        }
+        tried.push(path.display().to_string());
+    }
+    anyhow::bail!(
+        "cannot load profile `{name}`; looked in: {}",
+        tried.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +141,18 @@ mod tests {
             "verify everything"
         );
         assert!(load_profile(dir.path(), "missing").is_err());
+    }
+
+    #[test]
+    fn searches_multiple_profile_dirs() {
+        let local = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        std::fs::write(user.path().join("cyber.md"), "audit carefully").unwrap();
+        let dirs = vec![local.path().to_path_buf(), user.path().to_path_buf()];
+        assert_eq!(
+            load_profile_from(&dirs, "cyber").unwrap(),
+            "audit carefully"
+        );
+        assert!(load_profile_from(&dirs, "nope").is_err());
     }
 }
