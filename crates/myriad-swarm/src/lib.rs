@@ -1,6 +1,16 @@
 //! Swarm runtime for Myriad.
 //!
-//! Provides the task DAG, reactive mailbox, worktree pool, verifier,
-//! steering, and hot model switching.
+//! Kernel primitives: task DAG, reactive mailbox with single-point steer,
+//! git worktree pool and outcome-based verifier gate.
+
+pub mod mailbox;
+pub mod task;
+pub mod verifier;
+pub mod worktree;
+
+pub use mailbox::{Envelope, Mailbox, MessageKind};
+pub use task::{Task, TaskGraph, TaskId, TaskStatus};
+pub use verifier::{CheckResult, CheckSpec, VerificationReport, Verifier};
+pub use worktree::{Worktree, WorktreePool};
 
 pub const CRATE_NAME: &str = "myriad-swarm";
