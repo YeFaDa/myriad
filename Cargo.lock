@@ -979,6 +979,7 @@ dependencies = [
  "myriad-core",
  "myriad-swarm",
  "ratatui",
+ "serde",
  "serde_json",
  "tempfile",
 ]

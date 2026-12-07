@@ -18,6 +18,7 @@ pub fn run(mut app: App, mut client: Option<DaemonClient>) -> io::Result<()> {
         }
 
         if let Some(daemon) = client.as_mut() {
+            let mut disconnected = false;
             match daemon.board_delta(app.board_cursor) {
                 Ok(events) => {
                     for event in events {
@@ -26,8 +27,17 @@ pub fn run(mut app: App, mut client: Option<DaemonClient>) -> io::Result<()> {
                 }
                 Err(error) => {
                     app.push_board(format!("daemon disconnected: {error}"));
-                    client = None;
+                    disconnected = true;
                 }
+            }
+            if !disconnected
+                && let Some(worker) = app.selected_worker().map(|worker| worker.id.clone())
+                && let Ok(update) = daemon.worker_log(&worker, app.log_cursor)
+            {
+                app.ingest_worker_log(update);
+            }
+            if disconnected {
+                client = None;
             }
         }
 
@@ -90,19 +100,31 @@ fn dispatch(app: &mut App, client: Option<&mut DaemonClient>, action: AppAction)
             }
         }
         AppAction::Pause { worker } => {
-            app.push_board(format!("pause requested: {worker}"));
             if let Some(client) = client {
-                match client.kill(&worker) {
-                    Ok(()) => app.push_board(format!("kill sent to {worker}")),
-                    Err(error) => app.push_board(format!("kill error: {error}")),
+                match client.pause(&worker) {
+                    Ok(true) => app.push_board(format!("paused {worker}")),
+                    Ok(false) => app.push_board(format!("pause failed: no worker {worker}")),
+                    Err(error) => app.push_board(format!("pause error: {error}")),
                 }
             }
         }
         AppAction::Resume { worker } => {
-            app.push_board(format!("resume {worker}: not supported by the daemon yet"))
+            if let Some(client) = client {
+                match client.resume(&worker) {
+                    Ok(true) => app.push_board(format!("resumed {worker}")),
+                    Ok(false) => app.push_board(format!("resume failed: no worker {worker}")),
+                    Err(error) => app.push_board(format!("resume error: {error}")),
+                }
+            }
         }
         AppAction::SwitchModel { worker, model } => {
-            app.push_board(format!("model {worker} -> {model} (local view only)"))
+            if let Some(client) = client {
+                match client.set_model(&worker, &model) {
+                    Ok(true) => app.push_board(format!("model {worker} -> {model}")),
+                    Ok(false) => app.push_board(format!("model switch failed for {worker}")),
+                    Err(error) => app.push_board(format!("model switch error: {error}")),
+                }
+            }
         }
     }
 }

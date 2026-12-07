@@ -3,7 +3,7 @@
 //! boundaries (drained between turns).
 
 use anyhow::bail;
-use myriad_core::agent::Agent;
+use myriad_core::agent::{Agent, AgentEvent};
 
 use crate::mailbox::MessageKind;
 use crate::runtime::WorkerContext;
@@ -28,12 +28,32 @@ impl AgentWorker {
         let WorkerContext {
             mut mailbox,
             mut kill,
+            mut pause,
+            model,
+            log,
             ..
         } = ctx;
         let mut prompt = prompt.into();
 
         loop {
-            let turn = self.agent.run_turn(prompt, |_| {});
+            // Pause guard: wait for resume or kill before each turn.
+            while *pause.borrow() {
+                tokio::select! {
+                    _ = pause.changed() => {}
+                    _ = kill.changed() => bail!("worker killed"),
+                }
+            }
+            // Model hot-swap: applied between turns.
+            let requested_model = model.borrow().clone();
+            if !requested_model.is_empty() && requested_model != self.agent.model() {
+                self.agent.set_model(requested_model);
+            }
+            let log_handle = log.clone();
+            let turn = self.agent.run_turn(prompt, move |event| {
+                if let AgentEvent::TextDelta(text) = event {
+                    log_handle.push(text);
+                }
+            });
             let outcome = tokio::select! {
                 result = turn => result?,
                 _ = kill.changed() => bail!("worker killed"),
@@ -118,6 +138,8 @@ mod tests {
         mailbox.set_parent("worker-1", "lead");
         mailbox.steer("worker-1", "lead", "be brief");
         let (_kill_tx, kill_rx) = watch::channel(false);
+        let (_pause_tx, pause_rx) = watch::channel(false);
+        let (_model_tx, model_rx) = watch::channel(String::new());
         let ctx = WorkerContext {
             task_id: "t".into(),
             worktree: Worktree {
@@ -126,6 +148,9 @@ mod tests {
             },
             mailbox: inbox,
             kill: kill_rx,
+            pause: pause_rx,
+            model: model_rx,
+            log: crate::runtime::WorkerLog::default(),
         };
 
         let result = AgentWorker::new(agent).run(ctx, "start").await.unwrap();

@@ -10,7 +10,19 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use myriad_swarm::BoardEvent;
+use serde::Deserialize;
 use serde_json::{Value, json};
+
+/// Incremental per-worker log snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct WorkerLogUpdate {
+    #[serde(default)]
+    pub lines: Vec<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub paused: bool,
+}
 
 /// Client for the daemon's newline-delimited JSON-RPC endpoint.
 pub struct DaemonClient {
@@ -91,7 +103,47 @@ impl DaemonClient {
             .unwrap_or(false))
     }
 
-    /// Stop a worker (the daemon's pause primitive today).
+    /// Pause a worker at its next turn boundary.
+    pub fn pause(&mut self, worker: &str) -> anyhow::Result<bool> {
+        let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
+        let value = self.request("swarm.pause", json!({ "task_id": task_id }))?;
+        Ok(value
+            .get("paused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    /// Resume a paused worker.
+    pub fn resume(&mut self, worker: &str) -> anyhow::Result<bool> {
+        let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
+        let value = self.request("swarm.resume", json!({ "task_id": task_id }))?;
+        Ok(value
+            .get("resumed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    /// Hot-swap a worker's model.
+    pub fn set_model(&mut self, worker: &str, model: &str) -> anyhow::Result<bool> {
+        let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
+        let value = self.request(
+            "swarm.set_model",
+            json!({ "task_id": task_id, "model": model }),
+        )?;
+        Ok(value
+            .get("updated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    /// Per-worker streamed log after `since`.
+    pub fn worker_log(&mut self, worker: &str, since: usize) -> anyhow::Result<WorkerLogUpdate> {
+        let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
+        let value = self.request("swarm.log", json!({ "task_id": task_id, "since": since }))?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Stop a worker.
     pub fn kill(&mut self, worker: &str) -> anyhow::Result<()> {
         let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
         self.request("swarm.kill", json!({ "task_id": task_id }))?;
@@ -101,7 +153,6 @@ impl DaemonClient {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
     use std::os::unix::net::UnixListener;
 
     use super::*;
@@ -134,6 +185,31 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].seq, 1);
         assert_eq!(events[0].kind, "task.added");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pause_rpc_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            let request: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["method"], "swarm.pause");
+            assert_eq!(request["params"]["task_id"], "a");
+            let response =
+                json!({ "jsonrpc": "2.0", "id": request["id"], "result": { "paused": true } });
+            stream
+                .write_all(format!("{response}\n").as_bytes())
+                .unwrap();
+        });
+        let mut client = DaemonClient::connect(&path).unwrap();
+        assert!(client.pause("worker-a").unwrap());
         server.join().unwrap();
     }
 }

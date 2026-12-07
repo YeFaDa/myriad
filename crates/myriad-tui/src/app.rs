@@ -2,6 +2,8 @@
 
 use myriad_swarm::BoardEvent;
 
+use crate::client::WorkerLogUpdate;
+
 /// Worker lifecycle as shown in the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkerStatus {
@@ -89,6 +91,10 @@ pub struct App {
     pub board: Vec<String>,
     pub board_cursor: u64,
     pub diff: String,
+    pub token_budget: Option<u64>,
+    pub tokens_used: u64,
+    pub worker_log: Vec<String>,
+    pub log_cursor: usize,
     pub input: String,
     pub should_quit: bool,
 }
@@ -116,6 +122,46 @@ impl App {
 
     pub fn selected_worker_mut(&mut self) -> Option<&mut WorkerView> {
         self.workers.get_mut(self.selected)
+    }
+
+    pub fn set_budget(&mut self, budget: u64) {
+        self.token_budget = Some(budget);
+    }
+
+    /// Fraction of the token budget consumed, clamped to `[0, 1]`.
+    pub fn budget_ratio(&self) -> f64 {
+        match self.token_budget {
+            Some(budget) if budget > 0 => (self.tokens_used as f64 / budget as f64).clamp(0.0, 1.0),
+            _ => 0.0,
+        }
+    }
+
+    pub fn budget_label(&self) -> String {
+        match self.token_budget {
+            Some(budget) => format!("{} / {} tokens", self.tokens_used, budget),
+            None => format!("{} tokens", self.tokens_used),
+        }
+    }
+
+    /// Merge an incremental log snapshot for the selected worker.
+    pub fn ingest_worker_log(&mut self, update: WorkerLogUpdate) {
+        self.log_cursor += update.lines.len();
+        self.worker_log.extend(update.lines);
+        if self.worker_log.len() > 2000 {
+            let excess = self.worker_log.len() - 2000;
+            self.worker_log.drain(..excess);
+        }
+        if let Some(worker) = self.selected_worker_mut() {
+            worker.paused = update.paused;
+            if !update.model.is_empty() {
+                worker.model = update.model;
+            }
+        }
+    }
+
+    fn reset_log(&mut self) {
+        self.worker_log.clear();
+        self.log_cursor = 0;
     }
 
     /// Replace the diff pane content (unified diff text).
@@ -182,12 +228,16 @@ impl App {
                 (!line.trim().is_empty()).then_some(AppAction::Submit(line))
             }
             UiKey::Up => {
-                self.selected = self.selected.saturating_sub(1);
+                if self.selected > 0 {
+                    self.selected -= 1;
+                    self.reset_log();
+                }
                 None
             }
             UiKey::Down => {
                 if self.selected + 1 < self.workers.len() {
                     self.selected += 1;
+                    self.reset_log();
                 }
                 None
             }
@@ -317,6 +367,32 @@ mod tests {
             })
         );
         assert_eq!(app.workers[0].model, "m2");
+    }
+
+    #[test]
+    fn budget_and_log_ingestion() {
+        let mut app = App::new();
+        app.upsert_worker(WorkerView::new("worker-a", "m1"));
+        app.set_budget(200);
+        app.tokens_used = 50;
+        assert!((app.budget_ratio() - 0.25).abs() < f64::EPSILON);
+        assert_eq!(app.budget_label(), "50 / 200 tokens");
+
+        app.ingest_worker_log(WorkerLogUpdate {
+            lines: vec!["thinking".into(), "editing".into()],
+            model: "m2".into(),
+            paused: true,
+        });
+        assert_eq!(app.log_cursor, 2);
+        assert_eq!(app.worker_log.len(), 2);
+        assert_eq!(app.workers[0].model, "m2");
+        assert!(app.workers[0].paused);
+
+        app.ingest_worker_log(WorkerLogUpdate {
+            lines: vec!["more".into()],
+            ..Default::default()
+        });
+        assert_eq!(app.log_cursor, 3);
     }
 
     #[test]

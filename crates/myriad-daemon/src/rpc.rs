@@ -203,6 +203,32 @@ impl DaemonState {
                 let instruction = field(&params, "instruction")?;
                 Ok(json!({ "delivered": self.runtime.steer(&task_id, &instruction) }))
             }
+            "swarm.pause" => {
+                let task_id = field(&params, "task_id")?;
+                Ok(json!({ "paused": self.runtime.pause(&task_id) }))
+            }
+            "swarm.resume" => {
+                let task_id = field(&params, "task_id")?;
+                Ok(json!({ "resumed": self.runtime.resume(&task_id) }))
+            }
+            "swarm.set_model" => {
+                let task_id = field(&params, "task_id")?;
+                let model = field(&params, "model")?;
+                Ok(json!({ "updated": self.runtime.set_model(&task_id, &model) }))
+            }
+            "swarm.log" => {
+                let task_id = field(&params, "task_id")?;
+                let since = params.get("since").and_then(Value::as_u64).unwrap_or(0) as usize;
+                match self.runtime.worker_log(&task_id, since) {
+                    Some((lines, model, paused)) => {
+                        Ok(json!({ "lines": lines, "model": model, "paused": paused }))
+                    }
+                    None => Err(RpcError {
+                        code: -32000,
+                        message: format!("no worker for task `{task_id}`"),
+                    }),
+                }
+            }
             "swarm.kill" => {
                 let task_id = field(&params, "task_id")?;
                 self.runtime.kill(&task_id);
@@ -341,9 +367,31 @@ mod tests {
         );
         let response = call(
             &state,
-            r#"{"jsonrpc":"2.0","id":2,"method":"swarm.spawn","params":{"task_id":"a","command":"echo hi > hi.txt"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"swarm.spawn","params":{"task_id":"a","command":"sleep 0.3; echo hi > hi.txt"}}"#,
         );
         assert_eq!(response["result"]["task_id"], "a", "{response}");
+
+        let response = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":20,"method":"swarm.set_model","params":{"task_id":"a","model":"model-2"}}"#,
+        );
+        assert_eq!(response["result"]["updated"], true, "{response}");
+        let response = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":21,"method":"swarm.pause","params":{"task_id":"a"}}"#,
+        );
+        assert_eq!(response["result"]["paused"], true, "{response}");
+        let response = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":22,"method":"swarm.log","params":{"task_id":"a"}}"#,
+        );
+        assert_eq!(response["result"]["model"], "model-2", "{response}");
+        assert_eq!(response["result"]["paused"], true, "{response}");
+        let response = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":23,"method":"swarm.resume","params":{"task_id":"a"}}"#,
+        );
+        assert_eq!(response["result"]["resumed"], true, "{response}");
 
         let worktree_file = repo.join(".myriad/worktrees/worker-a/hi.txt");
         for _ in 0..100 {
