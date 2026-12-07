@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use myriad_wire::Provider;
-use myriad_wire::providers::{Anthropic, OpenAiCompat};
+use myriad_wire::providers::{Anthropic, OpenAiCompat, Responses};
 use myriad_wire::resilience::{Budget, Resilience, TokenBucket};
 use serde::Deserialize;
 
@@ -14,6 +14,8 @@ use serde::Deserialize;
 pub enum ProviderKind {
     /// OpenAI chat-completions protocol (OpenAI, DeepSeek, local servers).
     OpenAi,
+    /// OpenAI Responses protocol (`/v1/responses`).
+    Responses,
     /// Anthropic Messages protocol.
     Anthropic,
 }
@@ -44,6 +46,14 @@ impl ProviderConfig {
             ProviderKind::OpenAi => {
                 let mut provider =
                     OpenAiCompat::new(&self.base_url, api_key).with_resilience(resilience);
+                for (name, value) in &self.headers {
+                    provider = provider.with_header(name.clone(), value.clone());
+                }
+                Box::new(provider)
+            }
+            ProviderKind::Responses => {
+                let mut provider =
+                    Responses::new(&self.base_url, api_key).with_resilience(resilience);
                 for (name, value) in &self.headers {
                     provider = provider.with_header(name.clone(), value.clone());
                 }

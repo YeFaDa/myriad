@@ -9,7 +9,7 @@ max_tool_rounds = 16
 # profile = "coder"      # loads profiles/coder.md into the system prompt
 
 [providers.deepseek]
-kind = "openai"         # OpenAI-compatible protocol
+kind = "openai"         # openai | responses | anthropic
 base_url = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"
 model = "deepseek-chat"
