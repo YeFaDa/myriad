@@ -6,6 +6,8 @@
 pub mod checkpoint;
 pub mod context;
 pub mod hooks;
+pub mod lsp;
+pub mod mcp;
 pub mod registry;
 pub mod sandbox;
 pub mod tools;
@@ -13,6 +15,8 @@ pub mod tools;
 pub use checkpoint::CheckpointStore;
 pub use context::ToolContext;
 pub use hooks::{HookDecision, Hooks};
+pub use lsp::{Diagnostic, LspClient};
+pub use mcp::{McpClient, McpTool};
 pub use registry::{ToolRegistry, ToolResult, ToolSpec};
 pub use sandbox::{SandboxMode, SandboxPolicy};
 
