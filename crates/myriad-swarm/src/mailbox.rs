@@ -31,6 +31,8 @@ pub struct Envelope {
 #[derive(Default)]
 pub struct Mailbox {
     inboxes: Mutex<HashMap<String, UnboundedSender<Envelope>>>,
+    /// Nuclear family: child -> parent.
+    parents: Mutex<HashMap<String, String>>,
 }
 
 impl Mailbox {
@@ -47,6 +49,28 @@ impl Mailbox {
 
     pub fn unregister(&self, worker: &str) {
         self.inboxes.lock().unwrap().remove(worker);
+        self.parents.lock().unwrap().remove(worker);
+    }
+
+    /// Declare `child` as a child of `parent` (nuclear family topology).
+    pub fn set_parent(&self, child: &str, parent: &str) {
+        self.parents
+            .lock()
+            .unwrap()
+            .insert(child.to_string(), parent.to_string());
+    }
+
+    /// Only parent/child and siblings sharing a parent may talk.
+    fn allowed(&self, from: &str, to: &str) -> bool {
+        if from == to {
+            return false;
+        }
+        let parents = self.parents.lock().unwrap();
+        let from_parent = parents.get(from);
+        let to_parent = parents.get(to);
+        from_parent.is_some_and(|parent| parent == to)
+            || to_parent.is_some_and(|parent| parent == from)
+            || (from_parent.is_some() && from_parent == to_parent)
     }
 
     pub fn workers(&self) -> Vec<String> {
@@ -72,12 +96,14 @@ impl Mailbox {
         match to {
             Some(worker) => inboxes
                 .get(worker)
+                .filter(|_| self.allowed(from, worker))
                 .and_then(|tx| tx.send(envelope).ok())
                 .map(|_| 1)
                 .unwrap_or(0),
             None => inboxes
-                .values()
-                .filter(|tx| tx.send(envelope.clone()).is_ok())
+                .iter()
+                .filter(|(worker, _)| self.allowed(from, worker))
+                .filter(|(_, tx)| tx.send(envelope.clone()).is_ok())
                 .count(),
         }
     }
@@ -104,6 +130,9 @@ mod tests {
         let mailbox = Mailbox::new();
         let mut alice = mailbox.register("alice");
         let mut bob = mailbox.register("bob");
+        mailbox.set_parent("alice", "lead");
+        mailbox.set_parent("bob", "lead");
+        let _stranger = mailbox.register("stranger");
 
         assert_eq!(
             mailbox.send("lead", Some("alice"), MessageKind::Message, "hi"),
@@ -113,7 +142,12 @@ mod tests {
         assert_eq!(envelope.content, "hi");
         assert!(bob.try_recv().is_err());
 
+        // Broadcast goes to the sender's nuclear family only.
         assert_eq!(mailbox.send("lead", None, MessageKind::Message, "all"), 2);
+        assert_eq!(
+            mailbox.send("lead", Some("stranger"), MessageKind::Message, "no"),
+            0
+        );
         assert!(alice.recv().await.is_some());
         assert!(bob.recv().await.is_some());
 
