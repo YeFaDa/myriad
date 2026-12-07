@@ -48,10 +48,6 @@ impl DaemonState {
         })
     }
 
-    pub fn graph(&self) -> std::sync::MutexGuard<'_, TaskGraph> {
-        self.graph.lock().unwrap()
-    }
-
     /// Handle one newline-delimited JSON-RPC line. Notifications (`id: null`)
     /// produce no response.
     pub fn handle_line(&self, line: &str) -> Option<String> {

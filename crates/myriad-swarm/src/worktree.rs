@@ -82,7 +82,17 @@ impl WorktreePool {
 
     /// Merge a worktree branch into `target` (the main checkout).
     pub fn merge(&self, worktree: &Worktree, target: &str) -> anyhow::Result<()> {
-        self.git_in(&self.repo, &["checkout", target])?;
+        let dirty = self.git_in(
+            &self.repo,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )?;
+        if !dirty.trim().is_empty() {
+            bail!("main worktree has uncommitted changes; commit or stash before merging");
+        }
+        let current = self.git_in(&self.repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        if current.trim() != target {
+            self.git_in(&self.repo, &["checkout", target])?;
+        }
         self.git_in(
             &self.repo,
             &[
@@ -124,6 +134,13 @@ impl WorktreePool {
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default()
 }
 
 fn sanitize(branch: &str) -> String {

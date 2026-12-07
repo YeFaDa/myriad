@@ -28,6 +28,10 @@ async fn main() -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
+    // A crashed daemon leaves a stale socket behind; bind would fail.
+    if std::path::Path::new(&socket).exists() {
+        std::fs::remove_file(&socket)?;
+    }
     let state = Arc::new(DaemonState::new(Store::open(&database)?)?);
     let listener = UnixListener::bind(&socket)?;
     eprintln!(
