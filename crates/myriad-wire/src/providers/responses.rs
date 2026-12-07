@@ -184,6 +184,11 @@ pub fn build_body(request: &ChatRequest) -> Value {
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
     }
+    if let Some(effort) = &request.reasoning_effort
+        && !effort.eq_ignore_ascii_case("off")
+    {
+        body["reasoning"] = json!({ "effort": effort });
+    }
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(
             request
@@ -365,6 +370,7 @@ mod tests {
             }],
             max_tokens: Some(100),
             temperature: None,
+            reasoning_effort: Some("medium".into()),
             session_id: None,
         };
         let body = build_body(&request);
@@ -374,6 +380,7 @@ mod tests {
         assert_eq!(body["input"][2]["type"], "function_call_output");
         assert_eq!(body["input"][2]["output"], "hello");
         assert_eq!(body["tools"][0]["name"], "Read");
+        assert_eq!(body["reasoning"]["effort"], "medium");
     }
 
     #[test]

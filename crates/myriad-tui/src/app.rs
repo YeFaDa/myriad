@@ -1,14 +1,91 @@
-//! Terminal-independent application state, hotkeys and event ingestion.
+//! Terminal-independent state: transcript, composer, swarm rail and overlays.
+//!
+//! The TUI is a pure view. It turns keys into [`Effect`]s and ingests
+//! [`UiEvent`]s coming from the session driver and the swarm daemon; nothing
+//! here talks to a model or a socket, so every rule is unit-testable.
 
-use myriad_swarm::BoardEvent;
+use myriad_core::stream::TurnEvent;
+use myriad_swarm::{BoardEvent, Task, TaskStatus};
 
-use crate::client::WorkerLogUpdate;
+/// Transcript entries kept before the oldest are dropped.
+pub const MAX_ITEMS: usize = 400;
+/// Board events kept in the rail ticker.
+pub const MAX_BOARD: usize = 200;
+/// Worker log lines kept for the inspector.
+pub const MAX_LOG: usize = 1000;
 
-/// Worker lifecycle as shown in the board.
+/// Slash commands offered by the composer palette.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/agent", "switch primary agent (A/B prompts): /agent [name]"),
+    ("/orch", "dual-model orchestrator: /orch on|off|planner|executor|status|<goal>"),
+    ("/swarm", "launch swarm: /swarm <goal> or /swarm audit <goal>"),
+    ("/swarm-audit", "authorized security Hunt -> Refute -> Verify swarm"),
+    ("/plan", "read-only investigation: /plan <goal>"),
+    ("/execute", "approve the plan, switch to Execute"),
+    ("/model", "hot-swap model: /model <id>"),
+    ("/models", "list the live model catalog"),
+    ("/login", "save an encrypted key: /login <provider> <key>"),
+    ("/mode", "show mode and guardrail counters"),
+    ("/refine-prompt", "propose evidence-backed prompt refinements"),
+    ("/compact", "show reversible compaction status"),
+    ("/clear", "reset the conversation"),
+    ("/help", "show help"),
+    ("/exit", "quit"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolState {
+    Running,
+    Ok,
+    Err,
+}
+
+/// One entry of the transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Thinking {
+        text: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        summary: String,
+        state: ToolState,
+        preview: String,
+        diff: Option<String>,
+    },
+    Notice {
+        level: NoticeLevel,
+        text: String,
+    },
+}
+
+/// Which surface owns the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus {
+    #[default]
+    Composer,
+    Rail,
+}
+
+/// Lifecycle of one swarm task as shown in the rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkerStatus {
     #[default]
-    Idle,
+    Pending,
     Running,
     Waiting,
     Verifying,
@@ -19,7 +96,7 @@ pub enum WorkerStatus {
 impl WorkerStatus {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Idle => "idle",
+            Self::Pending => "pending",
             Self::Running => "running",
             Self::Waiting => "waiting",
             Self::Verifying => "verifying",
@@ -27,12 +104,24 @@ impl WorkerStatus {
             Self::Failed => "failed",
         }
     }
+
+    fn from_task(status: TaskStatus) -> Self {
+        match status {
+            TaskStatus::Pending => Self::Pending,
+            TaskStatus::Running => Self::Running,
+            TaskStatus::Waiting => Self::Waiting,
+            TaskStatus::Verifying => Self::Verifying,
+            TaskStatus::Merged => Self::Merged,
+            TaskStatus::Failed => Self::Failed,
+        }
+    }
 }
 
-/// One row of the worker board.
+/// One row of the swarm rail.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkerView {
     pub id: String,
+    pub title: String,
     pub status: WorkerStatus,
     pub model: String,
     pub models: Vec<String>,
@@ -40,20 +129,30 @@ pub struct WorkerView {
     pub paused: bool,
     pub tokens: u64,
     pub last_message: String,
+    pub worktree: Option<String>,
 }
 
 impl WorkerView {
-    pub fn new(id: impl Into<String>, model: impl Into<String>) -> Self {
+    pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
             id: id.into(),
-            model: model.into(),
+            title: title.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn from_task(task: &Task) -> Self {
+        Self {
+            id: task.id.clone(),
+            title: task.title.clone(),
+            status: WorkerStatus::from_task(task.status),
+            worktree: task.worktree.clone(),
             ..Self::default()
         }
     }
 
     pub fn with_models(mut self, models: Vec<String>) -> Self {
         self.models = models;
-        self.model_index = 0;
         self
     }
 }
@@ -63,59 +162,242 @@ impl WorkerView {
 pub enum UiKey {
     Char(char),
     Enter,
+    ShiftEnter,
     Backspace,
-    Esc,
+    Delete,
+    Left,
+    Right,
     Up,
     Down,
-    F2,
-    F3,
-    F4,
+    Home,
+    End,
+    Tab,
+    BackTab,
+    Esc,
+    PageUp,
+    PageDown,
+    ScrollUp,
+    ScrollDown,
+    CtrlB,
     CtrlC,
+    CtrlM,
+    CtrlO,
+    CtrlU,
+    CtrlW,
+    F1,
+    F2,
 }
 
-/// Side effects requested by the UI; the runner forwards them to myriadd.
+/// Side effects requested by the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppAction {
+pub enum Effect {
+    /// Send a line to the session driver (chat turn or slash command).
     Submit(String),
-    Steer { worker: String, instruction: String },
-    Pause { worker: String },
-    Resume { worker: String },
-    SwitchModel { worker: String, model: String },
+    /// Interrupt an in-flight turn.
+    Cancel,
+    /// Toggle orchestrator mode (`plan` <-> `execute`).
+    ToggleMode,
+    /// Cycle primary agent prompt (`build` <-> custom `.md` agents).
+    CycleAgent,
+    /// Hot-swap the active model from the picker.
+    SelectModel(String),
+    /// Save an encrypted provider key without echoing it to the transcript.
+    Login {
+        provider: String,
+        key: String,
+    },
+    /// Fetch the live model catalog silently for the picker.
+    RequestModels,
+    /// Add a task to the swarm graph.
+    SwarmTask(String),
+    Steer {
+        worker: String,
+        instruction: String,
+    },
+    Pause {
+        worker: String,
+    },
+    Resume {
+        worker: String,
+    },
+    SwitchModel {
+        worker: String,
+        model: String,
+    },
+    Verify {
+        worker: String,
+    },
+    Kill {
+        worker: String,
+    },
+    Quit,
 }
 
-/// TUI application state.
-#[derive(Debug, Default)]
-pub struct App {
-    pub workers: Vec<WorkerView>,
-    pub selected: usize,
-    pub board: Vec<String>,
-    pub board_cursor: u64,
-    pub diff: String,
-    pub token_budget: Option<u64>,
-    pub tokens_used: u64,
-    pub worker_log: Vec<String>,
-    pub log_cursor: usize,
-    pub input: String,
-    pub should_quit: bool,
+/// Events pushed into the UI by the session driver.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiEvent {
+    Turn(TurnEvent),
+    Notice {
+        level: NoticeLevel,
+        text: String,
+    },
+    Status {
+        mode: Option<String>,
+        model: Option<String>,
+        provider: Option<String>,
+        busy: Option<bool>,
+    },
+    Tokens {
+        used: u64,
+        budget: Option<u64>,
+    },
+    Catalog {
+        models: Vec<String>,
+    },
+    OrchSummary(Option<String>),
+    Agent {
+        name: String,
+        agents: Vec<String>,
+    },
 }
 
-impl App {
-    pub fn new() -> Self {
-        Self::default()
+/// Multi-line text editor with a char-indexed cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Input {
+    pub text: String,
+    pub cursor: usize,
+}
+
+impl Input {
+    fn byte_index(&self) -> usize {
+        self.text
+            .char_indices()
+            .nth(self.cursor)
+            .map(|(index, _)| index)
+            .unwrap_or(self.text.len())
     }
 
-    /// Insert or update a worker row.
-    pub fn upsert_worker(&mut self, worker: WorkerView) {
-        match self
-            .workers
-            .iter()
-            .position(|existing| existing.id == worker.id)
-        {
-            Some(index) => self.workers[index] = worker,
-            None => self.workers.push(worker),
+    pub fn insert(&mut self, text: &str) {
+        let index = self.byte_index();
+        self.text.insert_str(index, text);
+        self.cursor += text.chars().count();
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let index = self.byte_index();
+        let previous = self.text[..index].chars().next_back().unwrap_or(' ');
+        self.text.remove(index - previous.len_utf8());
+        self.cursor -= 1;
+    }
+
+    pub fn delete(&mut self) {
+        let index = self.byte_index();
+        if index >= self.text.len() {
+            return;
+        }
+        self.text.remove(index);
+    }
+
+    pub fn delete_word(&mut self) {
+        while self.cursor > 0 && self.text[..self.byte_index()].ends_with(' ') {
+            self.backspace();
+        }
+        while self.cursor > 0 && !self.text[..self.byte_index()].ends_with(' ') {
+            self.backspace();
         }
     }
 
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    pub fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn move_right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.text.chars().count());
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = self.text[..self.byte_index()].rfind('\n').map_or(0, |i| {
+            self.text[..i].chars().count() + 1
+        });
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.text[self.byte_index()..]
+            .find('\n')
+            .map_or(self.text.chars().count(), |i| {
+                self.cursor + self.text[self.byte_index()..i].chars().count()
+            });
+    }
+
+    pub fn take(&mut self) -> String {
+        self.cursor = 0;
+        std::mem::take(&mut self.text)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.text.lines().count().max(1)
+    }
+}
+
+/// Slash-command completion popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Palette {
+    pub query: String,
+    pub selected: usize,
+}
+
+/// `@file` workspace path completion popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePicker {
+    pub query: String,
+    pub selected: usize,
+    pub start_char: usize,
+}
+
+/// Built-in provider presets offered in the encrypted Vault login modal.
+pub const LOGIN_PROVIDERS: &[&str] = &["opencode-go", "deepseek", "anthropic"];
+
+/// Centered interactive modal overlays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Modal {
+    ModelPicker {
+        query: String,
+        selected: usize,
+    },
+    Login {
+        provider_index: usize,
+        key: String,
+    },
+}
+
+/// Swarm sidebar: worker rows, board ticker and the single-worker inspector.
+#[derive(Debug, Default)]
+pub struct Rail {
+    pub visible: bool,
+    pub workers: Vec<WorkerView>,
+    pub models: Vec<String>,
+    pub selected: usize,
+    pub inspector: bool,
+    pub board: Vec<BoardEvent>,
+    pub board_cursor: u64,
+    pub log: Vec<String>,
+    pub log_cursor: usize,
+    pub diff: String,
+}
+
+impl Rail {
     pub fn selected_worker(&self) -> Option<&WorkerView> {
         self.workers.get(self.selected)
     }
@@ -124,83 +406,95 @@ impl App {
         self.workers.get_mut(self.selected)
     }
 
-    pub fn set_budget(&mut self, budget: u64) {
-        self.token_budget = Some(budget);
+    /// Task id the composer currently targets (inspector open), if any.
+    pub fn steer_target(&self) -> Option<String> {
+        self.inspector
+            .then(|| self.selected_worker().map(|worker| worker.id.clone()))
+            .flatten()
     }
 
-    /// Fraction of the token budget consumed, clamped to `[0, 1]`.
-    pub fn budget_ratio(&self) -> f64 {
-        match self.token_budget {
-            Some(budget) if budget > 0 => (self.tokens_used as f64 / budget as f64).clamp(0.0, 1.0),
-            _ => 0.0,
+    pub fn upsert(&mut self, worker: WorkerView) {
+        match self
+            .workers
+            .iter()
+            .position(|existing| existing.id == worker.id)
+        {
+            Some(index) => {
+                let existing = &mut self.workers[index];
+                existing.status = worker.status;
+                existing.title = worker.title;
+                if worker.worktree.is_some() {
+                    existing.worktree = worker.worktree;
+                }
+            }
+            None => self
+                .workers
+                .push(worker.with_models(self.models.clone())),
         }
     }
 
-    pub fn budget_label(&self) -> String {
-        match self.token_budget {
-            Some(budget) => format!("{} / {} tokens", self.tokens_used, budget),
-            None => format!("{} tokens", self.tokens_used),
+    pub fn select_next(&mut self) {
+        if self.selected + 1 < self.workers.len() {
+            self.selected += 1;
+            self.reset_inspector();
         }
     }
 
-    /// Merge an incremental log snapshot for the selected worker.
-    pub fn ingest_worker_log(&mut self, update: WorkerLogUpdate) {
-        self.log_cursor += update.lines.len();
-        self.worker_log.extend(update.lines);
-        if self.worker_log.len() > 2000 {
-            let excess = self.worker_log.len() - 2000;
-            self.worker_log.drain(..excess);
+    pub fn select_prev(&mut self) {
+        if self.selected > 0 {
+            self.selected -= 1;
+            self.reset_inspector();
+        }
+    }
+
+    fn reset_inspector(&mut self) {
+        self.inspector = false;
+        self.log.clear();
+        self.log_cursor = 0;
+        self.diff.clear();
+    }
+
+    /// Merge an incremental worker log snapshot.
+    pub fn ingest_log(&mut self, lines: Vec<String>, model: &str, paused: bool) {
+        self.log_cursor += lines.len();
+        self.log.extend(lines);
+        if self.log.len() > MAX_LOG {
+            let excess = self.log.len() - MAX_LOG;
+            self.log.drain(..excess);
         }
         if let Some(worker) = self.selected_worker_mut() {
-            worker.paused = update.paused;
-            if !update.model.is_empty() {
-                worker.model = update.model;
+            worker.paused = paused;
+            if !model.is_empty() {
+                worker.model = model.to_string();
             }
         }
     }
 
-    fn reset_log(&mut self) {
-        self.worker_log.clear();
-        self.log_cursor = 0;
-    }
-
-    /// Replace the diff pane content (unified diff text).
-    pub fn set_diff(&mut self, diff: impl Into<String>) {
-        self.diff = diff.into();
-    }
-
-    /// Append to the swarm board, keeping the last 500 lines.
-    pub fn push_board(&mut self, line: impl Into<String>) {
-        self.board.push(line.into());
-        if self.board.len() > 500 {
-            self.board.remove(0);
-        }
-    }
-
-    /// Merge one daemon board event: update the cursor, board and worker row.
+    /// Merge one daemon board event into the ticker and the matching row.
     pub fn ingest_board_event(&mut self, event: &BoardEvent) {
         self.board_cursor = self.board_cursor.max(event.seq);
-        self.push_board(format!("{} {}: {}", event.seq, event.kind, event.message));
+        self.board.push(event.clone());
+        if self.board.len() > MAX_BOARD {
+            let excess = self.board.len() - MAX_BOARD;
+            self.board.drain(..excess);
+        }
         let Some(task_id) = &event.task_id else {
             return;
         };
-        let worker_id = format!("worker-{task_id}");
-        let index = self
-            .workers
-            .iter()
-            .position(|worker| worker.id == worker_id || worker.id == *task_id);
-        let Some(index) = index else {
+        if !self.workers.iter().any(|worker| worker.id == *task_id) {
+            self.workers
+                .push(WorkerView::new(task_id.clone(), "").with_models(self.models.clone()));
+        }
+        let Some(worker) = self.workers.iter_mut().find(|worker| worker.id == *task_id) else {
             return;
         };
-        let worker = &mut self.workers[index];
         worker.last_message = event.message.clone();
+        if worker.title.is_empty() && event.kind == "task.added" {
+            worker.title = event.message.clone();
+        }
         match event.kind.as_str() {
             "worker.spawned" => worker.status = WorkerStatus::Running,
-            "worker.killed" => {
-                worker.status = WorkerStatus::Failed;
-                worker.paused = false;
-            }
-            "verify.failed" => {
+            "worker.killed" | "verify.failed" => {
                 worker.status = WorkerStatus::Failed;
                 worker.paused = false;
             }
@@ -211,73 +505,892 @@ impl App {
             _ => {}
         }
     }
+}
 
-    /// Handle a key; returns an action for the runner to dispatch.
-    pub fn handle_key(&mut self, key: UiKey) -> Option<AppAction> {
+/// TUI application state.
+#[derive(Debug, Default)]
+pub struct App {
+    pub workspace: String,
+    pub provider: String,
+    pub model: String,
+    pub mode: String,
+    pub agent_name: String,
+    pub agents: Vec<String>,
+    pub orch_summary: Option<String>,
+    pub busy: bool,
+    pub tokens_used: u64,
+    pub token_budget: Option<u64>,
+    pub items: Vec<Item>,
+    pub scroll: usize,
+    pub verbose: bool,
+    pub input: Input,
+    pub history: Vec<String>,
+    pub history_index: Option<usize>,
+    pub draft: String,
+    pub palette: Option<Palette>,
+    pub palette_dismissed: bool,
+    pub file_picker: Option<FilePicker>,
+    pub workspace_files: Vec<String>,
+    pub modal: Option<Modal>,
+    pub rail: Rail,
+    pub focus: Focus,
+    pub help: bool,
+    pub should_quit: bool,
+    pub tick: usize,
+    pub busy_ticks: usize,
+    pub ctrl_c_ticks: usize,
+}
+
+impl App {
+    pub fn new(workspace: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            workspace: workspace.into(),
+            model: model.into(),
+            mode: "execute".into(),
+            agent_name: "build".into(),
+            ..Self::default()
+        }
+    }
+
+    /// Fraction of the token budget consumed, clamped to `[0, 1]`.
+    pub fn budget_ratio(&self) -> f64 {
+        match self.token_budget {
+            Some(budget) if budget > 0 => (self.tokens_used as f64 / budget as f64).clamp(0.0, 1.0),
+            _ => 0.0,
+        }
+    }
+
+    pub fn push_item(&mut self, item: Item) {
+        self.items.push(item);
+        if self.items.len() > MAX_ITEMS {
+            let excess = self.items.len() - MAX_ITEMS;
+            self.items.drain(..excess);
+        }
+    }
+
+    pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
+        self.push_item(Item::Notice {
+            level,
+            text: text.into(),
+        });
+    }
+
+    /// Merge one driver event.
+    pub fn ingest(&mut self, event: UiEvent) {
+        match event {
+            UiEvent::Turn(turn) => self.ingest_turn(turn),
+            UiEvent::Notice { level, text } => self.push_notice(level, text),
+            UiEvent::Status {
+                mode,
+                model,
+                provider,
+                busy,
+            } => {
+                if let Some(mode) = mode {
+                    if mode != self.mode {
+                        self.mode = mode.clone();
+                        self.push_notice(NoticeLevel::Info, format!("mode \u{2192} {mode}"));
+                    }
+                }
+                if let Some(model) = model {
+                    self.model = model;
+                }
+                if let Some(provider) = provider {
+                    self.provider = provider;
+                }
+                if let Some(busy) = busy {
+                    self.busy = busy;
+                }
+            }
+            UiEvent::Tokens { used, budget } => {
+                self.tokens_used = used;
+                if budget.is_some() {
+                    self.token_budget = budget;
+                }
+            }
+            UiEvent::Catalog { models } => self.set_model_catalog(models),
+            UiEvent::OrchSummary(summary) => self.orch_summary = summary,
+            UiEvent::Agent { name, agents } => {
+                self.agent_name = name;
+                self.agents = agents;
+            }
+        }
+    }
+
+    fn ingest_turn(&mut self, turn: TurnEvent) {
+        match turn {
+            TurnEvent::Thinking { text } => match self.items.last_mut() {
+                Some(Item::Thinking { text: existing }) => existing.push_str(&text),
+                _ => self.push_item(Item::Thinking { text }),
+            },
+            TurnEvent::Text { text } => match self.items.last_mut() {
+                Some(Item::Assistant { text: existing }) => existing.push_str(&text),
+                _ => self.push_item(Item::Assistant { text }),
+            },
+            TurnEvent::ToolStarted { id, name, summary, .. } => {
+                self.push_item(Item::Tool {
+                    id,
+                    name,
+                    summary,
+                    state: ToolState::Running,
+                    preview: String::new(),
+                    diff: None,
+                });
+            }
+            TurnEvent::ToolFinished {
+                id,
+                name,
+                summary,
+                is_error,
+                preview,
+                diff,
+                ..
+            } => {
+                let state = if is_error { ToolState::Err } else { ToolState::Ok };
+                let index = self.items.iter().position(|item| {
+                    matches!(item, Item::Tool { id: item_id, .. } if *item_id == id)
+                });
+                match index.and_then(|index| self.items.get_mut(index)) {
+                    Some(Item::Tool {
+                        state: item_state,
+                        preview: item_preview,
+                        diff: item_diff,
+                        summary: item_summary,
+                        ..
+                    }) => {
+                        *item_state = state;
+                        *item_preview = preview;
+                        *item_diff = diff;
+                        *item_summary = summary;
+                    }
+                    _ => self.push_item(Item::Tool {
+                        id,
+                        name,
+                        summary,
+                        state,
+                        preview,
+                        diff,
+                    }),
+                }
+            }
+            TurnEvent::Mode { mode } => self.ingest(UiEvent::Status {
+                mode: Some(mode),
+                model: None,
+                provider: None,
+                busy: None,
+            }),
+            TurnEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => self.tokens_used = self.tokens_used.saturating_add(input_tokens + output_tokens),
+            TurnEvent::Done { .. } => {
+                self.busy = false;
+                self.busy_ticks = 0;
+            }
+            TurnEvent::Error { message } => {
+                self.busy = false;
+                self.busy_ticks = 0;
+                self.push_notice(NoticeLevel::Error, message);
+            }
+        }
+    }
+
+    /// Advance animations and timers (~60ms/tick).
+    pub fn tick(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        if self.busy {
+            self.busy_ticks = self.busy_ticks.saturating_add(1);
+        } else {
+            self.busy_ticks = 0;
+        }
+        self.ctrl_c_ticks = self.ctrl_c_ticks.saturating_sub(1);
+    }
+
+    /// Scan `self.workspace` for up to 400 relative file paths used by `@file` completion.
+    pub fn load_workspace_files(&mut self) {
+        let root = std::path::PathBuf::from(&self.workspace);
+        let mut files = Vec::new();
+        collect_workspace_files(&root, &root, &mut files, 400);
+        files.sort();
+        self.workspace_files = files;
+    }
+
+    /// Open the interactive model picker modal, requesting live catalog if empty.
+    pub fn open_model_picker(&mut self) -> Option<Effect> {
+        self.palette = None;
+        self.file_picker = None;
+        self.modal = Some(Modal::ModelPicker {
+            query: String::new(),
+            selected: 0,
+        });
+        self.rail.models.is_empty().then_some(Effect::RequestModels)
+    }
+
+    /// Open the encrypted Vault login modal.
+    pub fn open_login_modal(&mut self) {
+        self.palette = None;
+        self.file_picker = None;
+        let provider_index = LOGIN_PROVIDERS
+            .iter()
+            .position(|p| *p == self.provider)
+            .unwrap_or(0);
+        self.modal = Some(Modal::Login {
+            provider_index,
+            key: String::new(),
+        });
+    }
+
+    /// Models matching the active `Modal::ModelPicker` query.
+    pub fn model_picker_matches(&self) -> Vec<String> {
+        let query = match &self.modal {
+            Some(Modal::ModelPicker { query, .. }) => query.to_lowercase(),
+            _ => return Vec::new(),
+        };
+        let mut list = self.rail.models.clone();
+        if !self.model.is_empty()
+            && self.model != "unconfigured"
+            && !list.iter().any(|m| m == &self.model)
+        {
+            list.insert(0, self.model.clone());
+        }
+        list.into_iter()
+            .filter(|m| query.is_empty() || m.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    /// Workspace files matching the active `@file` query (capped at 12).
+    pub fn file_picker_matches(&self) -> Vec<String> {
+        let Some(picker) = &self.file_picker else {
+            return Vec::new();
+        };
+        let query = picker.query.to_lowercase();
+        self.workspace_files
+            .iter()
+            .filter(|path| query.is_empty() || path.to_lowercase().contains(&query))
+            .take(12)
+            .cloned()
+            .collect()
+    }
+
+    /// Seed the rail from the daemon's task list.
+    pub fn seed_tasks(&mut self, tasks: &[Task]) {
+        for task in tasks {
+            self.rail.upsert(WorkerView::from_task(task));
+        }
+    }
+
+    /// Publish the models a worker may be hot-swapped to.
+    pub fn set_model_catalog(&mut self, models: Vec<String>) {
+        for worker in &mut self.rail.workers {
+            if worker.models.is_empty() {
+                worker.models = models.clone();
+            }
+        }
+        self.rail.models = models;
+    }
+
+    pub(crate) fn refresh_palette(&mut self) {
+        let text = self.input.text.as_str();
+        let is_command = text.starts_with('/') && !text.contains([' ', '\n']);
+        if is_command && !self.palette_dismissed {
+            self.palette = Some(Palette {
+                query: text.to_string(),
+                selected: 0,
+            });
+            self.file_picker = None;
+            return;
+        }
+        self.palette = None;
+        self.refresh_file_picker();
+    }
+
+    fn refresh_file_picker(&mut self) {
+        if self.workspace_files.is_empty() {
+            self.file_picker = None;
+            return;
+        }
+        let prefix: String = self.input.text.chars().take(self.input.cursor).collect();
+        let chars: Vec<char> = prefix.chars().collect();
+        let mut idx = chars.len();
+        while idx > 0 && !chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        if idx < chars.len() && chars[idx] == '@' {
+            let query: String = chars[idx + 1..].iter().collect();
+            self.file_picker = Some(FilePicker {
+                query,
+                selected: 0,
+                start_char: idx,
+            });
+        } else {
+            self.file_picker = None;
+        }
+    }
+
+    /// Slash commands matching the current palette query.
+    pub fn palette_matches(&self) -> Vec<(&'static str, &'static str)> {
+        let Some(palette) = &self.palette else {
+            return Vec::new();
+        };
+        COMMANDS
+            .iter()
+            .filter(|(name, _)| name.starts_with(palette.query.as_str()))
+            .copied()
+            .collect()
+    }
+
+    fn complete_palette(&mut self) {
+        let matches = self.palette_matches();
+        let selected = self.palette.as_ref().map(|p| p.selected).unwrap_or(0);
+        let Some((name, _)) = matches.get(selected) else {
+            return;
+        };
+        self.input.text = format!("{name} ");
+        self.input.cursor = self.input.text.chars().count();
+        self.palette = None;
+    }
+
+    fn complete_file_picker(&mut self) -> bool {
+        let Some(picker) = self.file_picker.clone() else {
+            return false;
+        };
+        let matches = self.file_picker_matches();
+        let Some(path) = matches.get(picker.selected) else {
+            return false;
+        };
+        let chars: Vec<char> = self.input.text.chars().collect();
+        let start = picker.start_char.min(chars.len());
+        let end = self.input.cursor.min(chars.len());
+        let mut next: String = chars[..start].iter().collect();
+        next.push_str(path);
+        next.push(' ');
+        let next_cursor = next.chars().count();
+        next.extend(chars[end..].iter());
+        self.input.text = next;
+        self.input.cursor = next_cursor;
+        self.file_picker = None;
+        true
+    }
+
+    fn submit(&mut self) -> Option<Effect> {
+        if self.palette.is_some() && !self.palette_matches().is_empty() {
+            self.complete_palette();
+            return None;
+        }
+        if self.file_picker.is_some() && self.complete_file_picker() {
+            return None;
+        }
+        let line = self.input.take();
+        self.palette = None;
+        self.file_picker = None;
+        self.palette_dismissed = false;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.history_index = None;
+        self.draft.clear();
+        self.scroll = 0;
+
+        if trimmed == "/login" {
+            self.history.push("/login".into());
+            self.open_login_modal();
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/login ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(provider), Some(key)) = (parts.next(), parts.next()) {
+                self.history.push(format!("/login {provider} [redacted]"));
+                return Some(Effect::Login {
+                    provider: provider.to_string(),
+                    key: key.to_string(),
+                });
+            }
+            self.history.push("/login".into());
+            self.open_login_modal();
+            return None;
+        }
+
+        self.history.push(line.clone());
+
+        if trimmed == "/exit" || trimmed == "/quit" {
+            self.should_quit = true;
+            return Some(Effect::Quit);
+        }
+        if trimmed == "/model" || trimmed == "/models" {
+            return self.open_model_picker();
+        }
+        if let Some(worker) = self.rail.steer_target()
+            && !line.starts_with('/')
+        {
+            return Some(Effect::Steer {
+                worker,
+                instruction: line,
+            });
+        }
+        Some(Effect::Submit(line))
+    }
+
+    fn recall_history(&mut self, older: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        let index = match (self.history_index, older) {
+            (None, true) => {
+                self.draft = self.input.text.clone();
+                self.history.len() - 1
+            }
+            (Some(index), true) => index.saturating_sub(1),
+            (Some(index), false) => {
+                if index + 1 >= self.history.len() {
+                    self.history_index = None;
+                    self.input.text = std::mem::take(&mut self.draft);
+                    self.input.cursor = self.input.text.chars().count();
+                    self.refresh_palette();
+                    return;
+                }
+                index + 1
+            }
+            (None, false) => return,
+        };
+        self.history_index = Some(index);
+        self.input.text = self.history[index].clone();
+        self.input.cursor = self.input.text.chars().count();
+        self.refresh_palette();
+    }
+
+    /// Handle a key; returns the side effect the runner must dispatch.
+    pub fn handle_key(&mut self, key: UiKey) -> Option<Effect> {
+        if key == UiKey::CtrlC {
+            if self.modal.take().is_some() {
+                return None;
+            }
+            if self.busy {
+                self.busy = false;
+                self.busy_ticks = 0;
+                return Some(Effect::Cancel);
+            }
+            if self.ctrl_c_ticks > 0 {
+                self.should_quit = true;
+                return Some(Effect::Quit);
+            }
+            if !self.input.is_empty() {
+                self.input.clear();
+                self.palette = None;
+                self.file_picker = None;
+            }
+            self.ctrl_c_ticks = 35;
+            return None;
+        }
+        self.ctrl_c_ticks = 0;
+
+        if self.modal.is_some() {
+            return self.handle_modal_key(key);
+        }
+        if key == UiKey::F1 {
+            self.help = !self.help;
+            return None;
+        }
+        if self.help {
+            if matches!(key, UiKey::Esc | UiKey::Enter) {
+                self.help = false;
+            }
+            return None;
+        }
+        if key == UiKey::BackTab {
+            return Some(Effect::ToggleMode);
+        }
+        if key == UiKey::CtrlM {
+            return self.open_model_picker();
+        }
+        if key == UiKey::ScrollUp {
+            self.scroll = self.scroll.saturating_add(3);
+            return None;
+        }
+        if key == UiKey::ScrollDown {
+            self.scroll = self.scroll.saturating_sub(3);
+            return None;
+        }
+        if matches!(key, UiKey::CtrlB | UiKey::F2) {
+            self.rail.visible = !self.rail.visible;
+            if !self.rail.visible {
+                self.focus = Focus::Composer;
+                self.rail.inspector = false;
+            }
+            return None;
+        }
+        if key == UiKey::CtrlO {
+            self.verbose = !self.verbose;
+            return None;
+        }
+
+        match self.focus {
+            Focus::Rail => self.handle_rail_key(key),
+            Focus::Composer => self.handle_composer_key(key),
+        }
+    }
+
+    fn handle_modal_key(&mut self, key: UiKey) -> Option<Effect> {
+        let Some(modal) = self.modal.take() else {
+            return None;
+        };
+        match modal {
+            Modal::ModelPicker { mut query, mut selected } => match key {
+                UiKey::Esc => None,
+                UiKey::Enter => {
+                    self.modal = Some(Modal::ModelPicker {
+                        query: query.clone(),
+                        selected,
+                    });
+                    let matches = self.model_picker_matches();
+                    let picked = matches.get(selected).cloned();
+                    self.modal = None;
+                    picked.map(Effect::SelectModel)
+                }
+                UiKey::Up => {
+                    self.modal = Some(Modal::ModelPicker {
+                        query: query.clone(),
+                        selected,
+                    });
+                    let len = self.model_picker_matches().len();
+                    if len > 0 {
+                        selected = (selected as isize - 1).rem_euclid(len as isize) as usize;
+                    }
+                    self.modal = Some(Modal::ModelPicker { query, selected });
+                    None
+                }
+                UiKey::Down => {
+                    self.modal = Some(Modal::ModelPicker {
+                        query: query.clone(),
+                        selected,
+                    });
+                    let len = self.model_picker_matches().len();
+                    if len > 0 {
+                        selected = (selected + 1) % len;
+                    }
+                    self.modal = Some(Modal::ModelPicker { query, selected });
+                    None
+                }
+                UiKey::Backspace => {
+                    query.pop();
+                    self.modal = Some(Modal::ModelPicker { query, selected: 0 });
+                    None
+                }
+                UiKey::CtrlU => {
+                    self.modal = Some(Modal::ModelPicker {
+                        query: String::new(),
+                        selected: 0,
+                    });
+                    None
+                }
+                UiKey::Char(ch) => {
+                    query.push(ch);
+                    self.modal = Some(Modal::ModelPicker { query, selected: 0 });
+                    None
+                }
+                _ => {
+                    self.modal = Some(Modal::ModelPicker { query, selected });
+                    None
+                }
+            },
+            Modal::Login {
+                mut provider_index,
+                key: mut api_key,
+            } => match key {
+                UiKey::Esc => None,
+                UiKey::Tab | UiKey::Right | UiKey::Down => {
+                    provider_index = (provider_index + 1) % LOGIN_PROVIDERS.len();
+                    self.modal = Some(Modal::Login {
+                        provider_index,
+                        key: api_key,
+                    });
+                    None
+                }
+                UiKey::Left | UiKey::Up => {
+                    provider_index = (provider_index + LOGIN_PROVIDERS.len() - 1) % LOGIN_PROVIDERS.len();
+                    self.modal = Some(Modal::Login {
+                        provider_index,
+                        key: api_key,
+                    });
+                    None
+                }
+                UiKey::Enter => {
+                    let trimmed = api_key.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.modal = Some(Modal::Login {
+                            provider_index,
+                            key: api_key,
+                        });
+                        return None;
+                    }
+                    Some(Effect::Login {
+                        provider: LOGIN_PROVIDERS[provider_index].to_string(),
+                        key: trimmed,
+                    })
+                }
+                UiKey::Backspace => {
+                    api_key.pop();
+                    self.modal = Some(Modal::Login {
+                        provider_index,
+                        key: api_key,
+                    });
+                    None
+                }
+                UiKey::CtrlU => {
+                    self.modal = Some(Modal::Login {
+                        provider_index,
+                        key: String::new(),
+                    });
+                    None
+                }
+                UiKey::Char(ch) => {
+                    api_key.push(ch);
+                    self.modal = Some(Modal::Login {
+                        provider_index,
+                        key: api_key,
+                    });
+                    None
+                }
+                _ => {
+                    self.modal = Some(Modal::Login {
+                        provider_index,
+                        key: api_key,
+                    });
+                    None
+                }
+            },
+        }
+    }
+
+    fn handle_composer_key(&mut self, key: UiKey) -> Option<Effect> {
         match key {
-            UiKey::Char(c) => {
-                self.input.push(c);
+            UiKey::Char(ch) => {
+                self.input.insert(&ch.to_string());
+                self.palette_dismissed = false;
+                self.refresh_palette();
                 None
             }
+            UiKey::ShiftEnter => {
+                self.input.insert("\n");
+                self.refresh_palette();
+                None
+            }
+            UiKey::Enter => self.submit(),
             UiKey::Backspace => {
-                self.input.pop();
+                self.input.backspace();
+                self.refresh_palette();
                 None
             }
-            UiKey::Enter => {
-                let line = std::mem::take(&mut self.input);
-                (!line.trim().is_empty()).then_some(AppAction::Submit(line))
+            UiKey::Delete => {
+                self.input.delete();
+                self.refresh_palette();
+                None
+            }
+            UiKey::Left => {
+                self.input.move_left();
+                self.refresh_palette();
+                None
+            }
+            UiKey::Right => {
+                self.input.move_right();
+                self.refresh_palette();
+                None
+            }
+            UiKey::Home => {
+                self.input.move_home();
+                None
+            }
+            UiKey::End => {
+                self.input.move_end();
+                None
+            }
+            UiKey::CtrlU => {
+                self.input.clear();
+                self.refresh_palette();
+                None
+            }
+            UiKey::CtrlW => {
+                self.input.delete_word();
+                self.refresh_palette();
+                None
             }
             UiKey::Up => {
-                if self.selected > 0 {
-                    self.selected -= 1;
-                    self.reset_log();
+                if self.palette.is_some() {
+                    self.move_palette(-1);
+                    None
+                } else if self.file_picker.is_some() {
+                    self.move_file_picker(-1);
+                    None
+                } else {
+                    self.recall_history(true);
+                    None
                 }
-                None
             }
             UiKey::Down => {
-                if self.selected + 1 < self.workers.len() {
-                    self.selected += 1;
-                    self.reset_log();
+                if self.palette.is_some() {
+                    self.move_palette(1);
+                    None
+                } else if self.file_picker.is_some() {
+                    self.move_file_picker(1);
+                    None
+                } else {
+                    self.recall_history(false);
+                    None
+                }
+            }
+            UiKey::Tab => {
+                if self.palette.is_some() && !self.palette_matches().is_empty() {
+                    self.complete_palette();
+                    None
+                } else if self.file_picker.is_some() && self.complete_file_picker() {
+                    None
+                } else if self.rail.visible {
+                    self.focus = Focus::Rail;
+                    None
+                } else {
+                    Some(Effect::CycleAgent)
+                }
+            }
+            UiKey::Esc => {
+                if self.palette.take().is_some() {
+                    self.palette_dismissed = true;
+                } else if self.file_picker.take().is_some() {
+                } else if self.busy {
+                    self.busy = false;
+                    self.busy_ticks = 0;
+                    return Some(Effect::Cancel);
                 }
                 None
             }
-            UiKey::F2 => {
-                let instruction = std::mem::take(&mut self.input);
-                let worker = self.selected_worker()?.id.clone();
-                (!instruction.trim().is_empty()).then_some(AppAction::Steer {
+            UiKey::PageUp => {
+                self.scroll = self.scroll.saturating_add(10);
+                None
+            }
+            UiKey::PageDown => {
+                self.scroll = self.scroll.saturating_sub(10);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn move_file_picker(&mut self, delta: isize) {
+        let matches = self.file_picker_matches().len();
+        let Some(picker) = self.file_picker.as_mut() else {
+            return;
+        };
+        if matches == 0 {
+            return;
+        }
+        let next = picker.selected as isize + delta;
+        picker.selected = next.rem_euclid(matches as isize) as usize;
+    }
+
+    fn move_palette(&mut self, delta: isize) {
+        let matches = self.palette_matches().len();
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
+        if matches == 0 {
+            return;
+        }
+        let next = palette.selected as isize + delta;
+        palette.selected = next.rem_euclid(matches as isize) as usize;
+    }
+
+    fn handle_rail_key(&mut self, key: UiKey) -> Option<Effect> {
+        match key {
+            UiKey::Char('j') | UiKey::Down => {
+                self.rail.select_next();
+                None
+            }
+            UiKey::Char('k') | UiKey::Up => {
+                self.rail.select_prev();
+                None
+            }
+            UiKey::Enter | UiKey::Char('l') => {
+                self.rail.inspector = !self.rail.inspector;
+                None
+            }
+            UiKey::Char('s') => {
+                let instruction = self.input.take();
+                let worker = self.rail.selected_worker()?.id.clone();
+                (!instruction.trim().is_empty()).then_some(Effect::Steer {
                     worker,
                     instruction,
                 })
             }
-            UiKey::F3 => {
-                let worker = self.selected_worker_mut()?;
+            UiKey::Char('p') => {
+                let worker = self.rail.selected_worker_mut()?;
                 worker.paused = !worker.paused;
-                if worker.paused {
-                    Some(AppAction::Pause {
-                        worker: worker.id.clone(),
-                    })
+                let id = worker.id.clone();
+                Some(if worker.paused {
+                    Effect::Pause { worker: id }
                 } else {
-                    Some(AppAction::Resume {
-                        worker: worker.id.clone(),
-                    })
-                }
+                    Effect::Resume { worker: id }
+                })
             }
-            UiKey::F4 => {
-                let worker = self.selected_worker_mut()?;
+            UiKey::Char('m') => {
+                let worker = self.rail.selected_worker_mut()?;
                 if worker.models.is_empty() {
                     return None;
                 }
                 worker.model_index = (worker.model_index + 1) % worker.models.len();
                 worker.model = worker.models[worker.model_index].clone();
-                Some(AppAction::SwitchModel {
+                Some(Effect::SwitchModel {
                     worker: worker.id.clone(),
                     model: worker.model.clone(),
                 })
             }
-            UiKey::Esc | UiKey::CtrlC => {
-                self.should_quit = true;
+            UiKey::Char('v') => Some(Effect::Verify {
+                worker: self.rail.selected_worker()?.id.clone(),
+            }),
+            UiKey::Char('x') => Some(Effect::Kill {
+                worker: self.rail.selected_worker()?.id.clone(),
+            }),
+            UiKey::Char('n') => {
+                let title = self.input.take();
+                (!title.trim().is_empty()).then_some(Effect::SwarmTask(title))
+            }
+            UiKey::Esc | UiKey::Char('h') | UiKey::Tab => {
+                if self.rail.inspector && key != UiKey::Tab {
+                    self.rail.inspector = false;
+                } else {
+                    self.focus = Focus::Composer;
+                }
                 None
             }
+            _ => None,
+        }
+    }
+}
+
+fn collect_workspace_files(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut Vec<String>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_workspace_files(root, &path, out, limit);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().into_owned());
         }
     }
 }
@@ -286,128 +1399,375 @@ impl App {
 mod tests {
     use super::*;
 
-    fn worker(id: &str) -> WorkerView {
-        WorkerView::new(id, "m")
+    fn app() -> App {
+        App::new("/tmp/ws", "model-a")
     }
 
     #[test]
-    fn upserts_and_navigates() {
-        let mut app = App::new();
-        app.upsert_worker(worker("a"));
-        app.upsert_worker(worker("b"));
-        app.upsert_worker(WorkerView {
-            status: WorkerStatus::Merged,
-            ..worker("a")
+    fn input_edits_at_the_cursor() {
+        let mut input = Input::default();
+        input.insert("hello");
+        input.move_left();
+        input.insert("X");
+        assert_eq!(input.text, "hellXo");
+        input.backspace();
+        assert_eq!(input.text, "hello");
+        input.move_end();
+        input.delete_word();
+        assert_eq!(input.text, "");
+        input.insert("a\nb");
+        assert_eq!(input.line_count(), 2);
+        input.move_home();
+        assert_eq!(input.cursor, 2);
+    }
+
+    #[test]
+    fn streams_text_thinking_and_tool_lifecycle() {
+        let mut app = app();
+        app.ingest(UiEvent::Status {
+            mode: None,
+            model: None,
+            provider: None,
+            busy: Some(true),
         });
-        assert_eq!(app.workers.len(), 2);
-        assert_eq!(app.workers[0].status, WorkerStatus::Merged);
-        app.handle_key(UiKey::Down);
-        assert_eq!(app.selected_worker().unwrap().id, "b");
-        app.handle_key(UiKey::Down);
-        assert_eq!(app.selected, 1, "clamped at the end");
+        app.ingest(UiEvent::Turn(TurnEvent::Thinking { text: "hm".into() }));
+        app.ingest(UiEvent::Turn(TurnEvent::Thinking { text: "m".into() }));
+        app.ingest(UiEvent::Turn(TurnEvent::ToolStarted {
+            id: "c1".into(),
+            name: "Read".into(),
+            summary: "Read(a.rs)".into(),
+            arguments: serde_json::json!({}),
+        }));
+        app.ingest(UiEvent::Turn(TurnEvent::ToolFinished {
+            id: "c1".into(),
+            name: "Read".into(),
+            summary: "Read(a.rs)".into(),
+            is_error: false,
+            preview: "1 line".into(),
+            diff: None,
+            bytes: 6,
+        }));
+        app.ingest(UiEvent::Turn(TurnEvent::Text { text: "done".into() }));
+        app.ingest(UiEvent::Turn(TurnEvent::Text { text: ".".into() }));
+        app.ingest(UiEvent::Turn(TurnEvent::Done {
+            stop_reason: "end_turn".into(),
+        }));
+
+        assert_eq!(
+            app.items,
+            vec![
+                Item::Thinking { text: "hmm".into() },
+                Item::Tool {
+                    id: "c1".into(),
+                    name: "Read".into(),
+                    summary: "Read(a.rs)".into(),
+                    state: ToolState::Ok,
+                    preview: "1 line".into(),
+                    diff: None,
+                },
+                Item::Assistant {
+                    text: "done.".into()
+                },
+            ]
+        );
+        assert!(!app.busy);
     }
 
     #[test]
-    fn edits_and_submits_input() {
-        let mut app = App::new();
-        for c in "steer b".chars() {
-            app.handle_key(UiKey::Char(c));
+    fn usage_accumulates_and_errors_stop_the_turn() {
+        let mut app = app();
+        app.busy = true;
+        app.ingest(UiEvent::Turn(TurnEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+        }));
+        app.ingest(UiEvent::Turn(TurnEvent::Error {
+            message: "boom".into(),
+        }));
+        assert_eq!(app.tokens_used, 15);
+        assert!(!app.busy);
+        assert_eq!(
+            app.items.last(),
+            Some(&Item::Notice {
+                level: NoticeLevel::Error,
+                text: "boom".into()
+            })
+        );
+    }
+
+    #[test]
+    fn palette_filters_and_completes() {
+        let mut app = app();
+        for ch in "/pl".chars() {
+            app.handle_key(UiKey::Char(ch));
         }
-        app.handle_key(UiKey::Backspace);
+        assert_eq!(app.palette_matches().len(), 1);
+        assert_eq!(app.palette_matches()[0].0, "/plan");
+        assert_eq!(app.handle_key(UiKey::Enter), None, "first Enter completes");
+        assert_eq!(app.input.text, "/plan ");
         assert_eq!(
             app.handle_key(UiKey::Enter),
-            Some(AppAction::Submit("steer ".into()))
-        );
-        assert!(app.input.is_empty());
-        assert!(
-            app.handle_key(UiKey::Enter).is_none(),
-            "empty lines are ignored"
+            Some(Effect::Submit("/plan ".into()))
         );
     }
 
     #[test]
-    fn hotkeys_steer_pause_and_switch_model() {
-        let mut app = App::new();
-        app.upsert_worker(
-            WorkerView::new("worker-a", "m1").with_models(vec!["m1".into(), "m2".into()]),
-        );
+    fn esc_dismisses_the_palette_until_retyped() {
+        let mut app = app();
+        app.handle_key(UiKey::Char('/'));
+        assert!(app.palette.is_some());
+        app.handle_key(UiKey::Esc);
+        assert!(app.palette.is_none());
+        app.handle_key(UiKey::Backspace);
+        app.handle_key(UiKey::Char('/'));
+        assert!(app.palette.is_some());
+    }
 
-        for c in "check tests".chars() {
-            app.handle_key(UiKey::Char(c));
-        }
+    #[test]
+    fn history_recall_restores_the_draft() {
+        let mut app = app();
+        app.input.insert("first");
+        app.handle_key(UiKey::Enter);
+        app.input.insert("second");
+        app.handle_key(UiKey::Enter);
+        app.input.insert("draft");
+        app.handle_key(UiKey::Up);
+        assert_eq!(app.input.text, "second");
+        app.handle_key(UiKey::Up);
+        assert_eq!(app.input.text, "first");
+        app.handle_key(UiKey::Down);
+        app.handle_key(UiKey::Down);
+        assert_eq!(app.input.text, "draft");
+    }
+
+    #[test]
+    fn rail_focus_drives_swarm_effects() {
+        let mut app = app();
+        app.rail.visible = true;
+        app.rail.workers.push(
+            WorkerView::new("a", "write a").with_models(vec!["m1".into(), "m2".into()]),
+        );
+        app.rail.workers.push(WorkerView::new("b", "write b"));
+        app.handle_key(UiKey::Tab);
+        assert_eq!(app.focus, Focus::Rail);
+        app.handle_key(UiKey::Char('j'));
+        assert_eq!(app.rail.selected_worker().unwrap().id, "b");
+        app.handle_key(UiKey::Char('k'));
+
         assert_eq!(
-            app.handle_key(UiKey::F2),
-            Some(AppAction::Steer {
-                worker: "worker-a".into(),
-                instruction: "check tests".into()
+            app.handle_key(UiKey::Char('p')),
+            Some(Effect::Pause {
+                worker: "a".into()
             })
         );
-        assert!(app.input.is_empty());
-
         assert_eq!(
-            app.handle_key(UiKey::F3),
-            Some(AppAction::Pause {
-                worker: "worker-a".into()
+            app.handle_key(UiKey::Char('p')),
+            Some(Effect::Resume {
+                worker: "a".into()
             })
         );
-        assert!(app.workers[0].paused);
         assert_eq!(
-            app.handle_key(UiKey::F3),
-            Some(AppAction::Resume {
-                worker: "worker-a".into()
-            })
-        );
-        assert!(!app.workers[0].paused);
-
-        assert_eq!(
-            app.handle_key(UiKey::F4),
-            Some(AppAction::SwitchModel {
-                worker: "worker-a".into(),
+            app.handle_key(UiKey::Char('m')),
+            Some(Effect::SwitchModel {
+                worker: "a".into(),
                 model: "m2".into()
             })
         );
-        assert_eq!(app.workers[0].model, "m2");
+        assert_eq!(
+            app.handle_key(UiKey::Char('v')),
+            Some(Effect::Verify {
+                worker: "a".into()
+            })
+        );
+        assert_eq!(
+            app.handle_key(UiKey::Char('x')),
+            Some(Effect::Kill {
+                worker: "a".into()
+            })
+        );
+
+        app.input.insert("focus on tests");
+        assert_eq!(
+            app.handle_key(UiKey::Char('s')),
+            Some(Effect::Steer {
+                worker: "a".into(),
+                instruction: "focus on tests".into()
+            })
+        );
+        assert!(app.input.text.is_empty());
     }
 
     #[test]
-    fn budget_and_log_ingestion() {
-        let mut app = App::new();
-        app.upsert_worker(WorkerView::new("worker-a", "m1"));
-        app.set_budget(200);
-        app.tokens_used = 50;
-        assert!((app.budget_ratio() - 0.25).abs() < f64::EPSILON);
-        assert_eq!(app.budget_label(), "50 / 200 tokens");
-
-        app.ingest_worker_log(WorkerLogUpdate {
-            lines: vec!["thinking".into(), "editing".into()],
-            model: "m2".into(),
-            paused: true,
-        });
-        assert_eq!(app.log_cursor, 2);
-        assert_eq!(app.worker_log.len(), 2);
-        assert_eq!(app.workers[0].model, "m2");
-        assert!(app.workers[0].paused);
-
-        app.ingest_worker_log(WorkerLogUpdate {
-            lines: vec!["more".into()],
-            ..Default::default()
-        });
-        assert_eq!(app.log_cursor, 3);
+    fn composer_steers_the_inspected_worker() {
+        let mut app = app();
+        app.rail.visible = true;
+        app.rail.workers.push(WorkerView::new("a", "write a"));
+        app.rail.inspector = true;
+        app.input.insert("also update the README");
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::Steer {
+                worker: "a".into(),
+                instruction: "also update the README".into()
+            })
+        );
+        app.input.insert("/mode");
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::Submit("/mode".into())),
+            "slash commands stay local to the session"
+        );
     }
 
     #[test]
-    fn ingests_board_events_into_worker_and_cursor() {
-        let mut app = App::new();
-        app.upsert_worker(worker("worker-a"));
-        app.ingest_board_event(&BoardEvent {
-            seq: 7,
+    fn swarm_command_routes_to_driver_and_rail_n_adds_task() {
+        let mut app = app();
+        app.input.insert("/swarm refactor parser");
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::Submit("/swarm refactor parser".into()))
+        );
+        app.rail.visible = true;
+        app.handle_key(UiKey::Tab);
+        app.input.insert("quick task");
+        assert_eq!(
+            app.handle_key(UiKey::Char('n')),
+            Some(Effect::SwarmTask("quick task".into()))
+        );
+    }
+
+    #[test]
+    fn board_events_create_and_update_rows() {
+        let mut app = app();
+        app.rail.ingest_board_event(&BoardEvent {
+            seq: 1,
+            kind: "task.added".into(),
+            task_id: Some("a".into()),
+            message: "write a".into(),
+        });
+        assert_eq!(app.rail.workers.len(), 1);
+        assert_eq!(app.rail.workers[0].title, "write a");
+        assert_eq!(app.rail.workers[0].status, WorkerStatus::Pending);
+
+        app.rail.ingest_board_event(&BoardEvent {
+            seq: 2,
             kind: "verify.merged".into(),
             task_id: Some("a".into()),
-            message: "task a merged".into(),
+            message: "1 file".into(),
         });
-        assert_eq!(app.board_cursor, 7);
-        assert_eq!(app.workers[0].status, WorkerStatus::Merged);
-        assert_eq!(app.workers[0].last_message, "task a merged");
-        assert!(app.board[0].contains("verify.merged"));
+        assert_eq!(app.rail.workers[0].status, WorkerStatus::Merged);
+        assert_eq!(app.rail.board_cursor, 2);
+        assert_eq!(app.rail.board.len(), 2);
+    }
+
+    #[test]
+    fn seeds_rows_from_daemon_tasks() {
+        let mut app = app();
+        app.seed_tasks(&[Task {
+            id: "a".into(),
+            title: "write a".into(),
+            deps: vec![],
+            status: TaskStatus::Running,
+            worker: Some("worker-a".into()),
+            worktree: Some("/tmp/wt".into()),
+        }]);
+        assert_eq!(app.rail.workers[0].status, WorkerStatus::Running);
+        assert_eq!(app.rail.workers[0].worktree.as_deref(), Some("/tmp/wt"));
+    }
+
+    #[test]
+    fn ctrl_keys_toggle_rail_verbosity_and_quit() {
+        let mut app = app();
+        app.handle_key(UiKey::CtrlB);
+        assert!(app.rail.visible);
+        app.handle_key(UiKey::CtrlB);
+        assert!(!app.rail.visible);
+        app.handle_key(UiKey::CtrlO);
+        assert!(app.verbose);
+        app.handle_key(UiKey::F1);
+        assert!(app.help);
+        app.handle_key(UiKey::Char('x'));
+        assert!(app.help, "help stays open");
+        assert!(app.input.text.is_empty(), "help swallows input");
+        app.handle_key(UiKey::Esc);
+        assert!(!app.help);
+        assert_eq!(app.handle_key(UiKey::CtrlC), None, "first Ctrl+C arms quit");
+        assert!(app.ctrl_c_ticks > 0);
+        assert!(!app.should_quit);
+        assert_eq!(app.handle_key(UiKey::CtrlC), Some(Effect::Quit));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn paging_moves_the_scroll_offset() {
+        let mut app = app();
+        app.handle_key(UiKey::PageUp);
+        app.handle_key(UiKey::PageUp);
+        assert_eq!(app.scroll, 20);
+        app.handle_key(UiKey::PageDown);
+        assert_eq!(app.scroll, 10);
+        app.handle_key(UiKey::ScrollUp);
+        assert_eq!(app.scroll, 13);
+        app.handle_key(UiKey::ScrollDown);
+        assert_eq!(app.scroll, 10);
+    }
+
+    #[test]
+    fn shift_tab_toggles_mode_and_esc_cancels_busy_turn() {
+        let mut app = app();
+        assert_eq!(app.handle_key(UiKey::BackTab), Some(Effect::ToggleMode));
+        assert_eq!(app.handle_key(UiKey::Tab), Some(Effect::CycleAgent));
+        app.busy = true;
+        app.tick();
+        assert_eq!(app.busy_ticks, 1);
+        assert_eq!(app.handle_key(UiKey::Esc), Some(Effect::Cancel));
+        assert!(!app.busy);
+        assert_eq!(app.busy_ticks, 0);
+    }
+
+    #[test]
+    fn model_picker_and_login_modal_flow() {
+        let mut app = app();
+        app.set_model_catalog(vec!["deepseek-chat".into(), "claude-sonnet-4-5".into()]);
+        assert_eq!(app.handle_key(UiKey::CtrlM), None);
+        assert!(matches!(app.modal, Some(Modal::ModelPicker { .. })));
+        app.handle_key(UiKey::Char('c'));
+        app.handle_key(UiKey::Char('l'));
+        assert_eq!(app.model_picker_matches(), vec!["claude-sonnet-4-5"]);
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::SelectModel("claude-sonnet-4-5".into()))
+        );
+        assert!(app.modal.is_none());
+
+        app.input.insert("/login");
+        assert_eq!(app.handle_key(UiKey::Enter), None);
+        assert!(matches!(app.modal, Some(Modal::Login { .. })));
+        app.handle_key(UiKey::Tab);
+        for ch in "sk-test-123".chars() {
+            app.handle_key(UiKey::Char(ch));
+        }
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::Login {
+                provider: "deepseek".into(),
+                key: "sk-test-123".into(),
+            })
+        );
+        assert!(app.modal.is_none());
+        assert!(!app.history.iter().any(|h| h.contains("sk-test-123")));
+    }
+
+    #[test]
+    fn file_picker_completes_at_mentions() {
+        let mut app = app();
+        app.workspace_files = vec!["Cargo.toml".into(), "src/main.rs".into(), "src/lib.rs".into()];
+        for ch in "check @src/m".chars() {
+            app.handle_key(UiKey::Char(ch));
+        }
+        assert_eq!(app.file_picker_matches(), vec!["src/main.rs"]);
+        app.handle_key(UiKey::Tab);
+        assert_eq!(app.input.text, "check src/main.rs ");
+        assert!(app.file_picker.is_none());
     }
 }

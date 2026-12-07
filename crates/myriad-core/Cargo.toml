@@ -17,6 +17,8 @@ toml.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
+ring = "0.17"
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3"

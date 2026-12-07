@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Myriad Hub</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<div class="app hide-inspector" id="app">
+
+  <header class="titlebar">
+    <div class="tb-group">
+      <button type="button" class="icon-btn" id="btn-rail" title="Toggle rail (Ctrl+B)" aria-label="Toggle rail"></button>
+      <span class="brand"><span class="mark">◆</span>Myriad</span>
+      <span class="ws-path" id="ws-path" title="">—</span>
+    </div>
+    <div class="tb-group right">
+      <span class="meta-pill" id="pill-tokens" title="Tokens used in this process"><span class="label">0 tok</span></span>
+      <button type="button" class="icon-btn" id="btn-theme" title="Toggle light / dark theme" aria-label="Toggle theme"></button>
+      <button type="button" class="vault-trigger" id="btn-vault-open" title="Encrypted API key vault &amp; workspace settings">
+        <i class="dot"></i><span class="label">Vault</span>
+      </button>
+      <button type="button" class="icon-btn" id="btn-inspector" title="Toggle inspector (Ctrl+I)" aria-label="Toggle inspector"></button>
+    </div>
+  </header>
+
+  <aside class="rail" id="rail" aria-label="Workspace rail">
+    <div class="rail-top">
+      <button type="button" class="new-session-btn" id="btn-session-new" title="Start a new session"></button>
+      <button type="button" class="icon-btn small" id="btn-sessions-refresh" title="Refresh session tree" aria-label="Refresh sessions"></button>
+    </div>
+
+    <section class="section" id="sec-sessions">
+      <div class="section-head">
+        <h2>Sessions</h2>
+      </div>
+      <div class="list" id="session-list"></div>
+    </section>
+
+    <section class="section" id="sec-agents">
+      <div class="section-head">
+        <div class="section-title">
+          <h2>Swarm</h2>
+          <i class="dot" id="daemon-dot" title="myriadd swarm daemon"></i>
+        </div>
+        <div class="actions">
+          <button type="button" class="icon-btn small" id="btn-swarm-refresh" title="Refresh swarm" aria-label="Refresh swarm"></button>
+          <button type="button" class="icon-btn small" id="btn-task-new" title="Add a swarm task" aria-label="Add swarm task"></button>
+        </div>
+      </div>
+      <div class="banner" id="daemon-banner" hidden></div>
+      <form class="inline-form" id="task-form" hidden>
+        <input type="text" id="task-id" placeholder="task id (e.g. auth-audit)" spellcheck="false">
+        <input type="text" id="task-title" placeholder="title" spellcheck="false">
+        <div class="row">
+          <button type="submit" class="btn small primary">Add task</button>
+          <button type="button" class="btn small ghost" id="btn-task-cancel">Cancel</button>
+        </div>
+      </form>
+      <div class="list" id="agent-list"></div>
+    </section>
+
+    <footer class="rail-foot" id="rail-foot"></footer>
+  </aside>
+
+  <main class="center" id="center">
+    <div class="canvas" id="canvas">
+      <div class="canvas-inner" id="transcript">
+        <div class="hero" id="hero">
+          <div class="hero-mark">◆</div>
+          <h1>What should we build or audit?</h1>
+          <p>Plan ↔ Execute orchestrator with hard guardrails, swarm workers in isolated worktrees, and a self-optimizing prompt loop.</p>
+          <div class="chips">
+            <button type="button" class="chip" data-prompt="/plan Map this workspace and propose the three highest-leverage changes">/plan architecture review</button>
+            <button type="button" class="chip" data-prompt="Use the Subagent to audit error handling and summarise the findings">Subagent audit</button>
+            <button type="button" class="chip" data-prompt="Read Cargo.toml and explain the crate layering">Explain crate layering</button>
+          </div>
+          <div class="hero-offline" id="hero-offline" hidden>
+            <span>No provider is configured yet.</span>
+            <button type="button" class="btn small" id="btn-hero-vault">Add a key in the Vault</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <form class="composer" id="composer" autocomplete="off">
+        <div class="slash-menu" id="slash-menu" hidden role="listbox"></div>
+        <textarea id="input" rows="1" placeholder="Ask Myriad — type / for commands" spellcheck="false"></textarea>
+        <div class="composer-foot">
+          <div class="composer-controls">
+            <div class="seg" id="mode-seg" role="group" aria-label="Orchestrator mode">
+              <button type="button" data-mode="plan" title="Read-only investigation">Plan</button>
+              <button type="button" data-mode="execute" title="Full tool access, step-capped">Execute</button>
+            </div>
+            <div class="picker" id="model-picker">
+              <button type="button" class="model-btn" id="btn-model" aria-haspopup="listbox" aria-expanded="false">
+                <span class="model-id" id="model-current">Select model</span>
+                <i class="caret"></i>
+              </button>
+              <div class="model-pop" id="model-pop" hidden>
+                <div class="model-pop-head">
+                  <input type="text" id="model-filter" placeholder="Filter models" spellcheck="false" autocomplete="off">
+                  <button type="button" class="icon-btn small" id="btn-models-refresh" title="Fetch live /models" aria-label="Refresh models"></button>
+                </div>
+                <div class="model-list" id="model-list" role="listbox"></div>
+                <div class="model-pop-foot" id="model-foot"></div>
+              </div>
+            </div>
+          </div>
+          <div class="composer-actions">
+            <span class="hint" id="composer-hint">Enter sends · Shift+Enter newline</span>
+            <button type="submit" class="btn primary send-btn" id="btn-send">Send</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </main>
+
+  <aside class="inspector" id="inspector" aria-label="Inspector">
+    <div class="inspector-head">
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="diff" class="active">Diff</button>
+        <button type="button" role="tab" data-tab="log">Log</button>
+        <button type="button" role="tab" data-tab="board">Board</button>
+        <button type="button" role="tab" data-tab="optimize">Optimize</button>
+        <button type="button" role="tab" data-tab="compaction">Compact</button>
+      </div>
+      <button type="button" class="icon-btn small" id="btn-inspector-close" title="Close inspector (Ctrl+I)" aria-label="Close inspector"></button>
+    </div>
+    <div class="pane" data-pane="diff" id="pane-diff"></div>
+    <div class="pane" data-pane="log" id="pane-log" hidden></div>
+    <div class="pane" data-pane="board" id="pane-board" hidden></div>
+    <div class="pane" data-pane="optimize" id="pane-optimize" hidden></div>
+    <div class="pane" data-pane="compaction" id="pane-compaction" hidden></div>
+  </aside>
+</div>
+
+<div class="modal-backdrop" id="vault-modal" hidden role="dialog" aria-modal="true" aria-labelledby="vault-modal-title">
+  <div class="modal-dialog">
+    <div class="modal-head">
+      <div class="modal-title-group">
+        <h2 id="vault-modal-title">Vault &amp; Workspace</h2>
+        <span class="badge">AES-256-GCM</span>
+      </div>
+      <button type="button" class="icon-btn small" id="btn-vault-close" aria-label="Close"></button>
+    </div>
+    <div class="modal-body">
+      <section class="modal-section">
+        <p class="modal-desc">API keys are encrypted locally with AES-256-GCM and never leave this machine.</p>
+        <form class="stack" id="vault-form">
+          <select id="vault-provider" aria-label="Provider">
+            <option value="opencode-go">opencode-go</option>
+            <option value="deepseek">deepseek</option>
+            <option value="anthropic">anthropic</option>
+          </select>
+          <input type="password" id="vault-key" placeholder="Paste API key" autocomplete="off" spellcheck="false">
+          <button type="submit" class="btn primary" id="btn-vault-save">Save &amp; connect</button>
+        </form>
+        <div class="list compact" id="vault-list"></div>
+      </section>
+      <section class="modal-section">
+        <div class="modal-section-label">Workspace actions</div>
+        <div class="actions-row">
+          <button type="button" class="btn small ghost" id="qa-refresh">Refresh all</button>
+          <button type="button" class="btn small ghost" id="qa-optimize">Prompt Optimize</button>
+          <button type="button" class="btn small ghost" id="qa-models">Reload models</button>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<div class="scrim" id="scrim" hidden></div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<script type="module" src="/assets/js/app.js"></script>
+</body>
+</html>

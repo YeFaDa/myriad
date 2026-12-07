@@ -34,6 +34,7 @@ pub struct AgentOptions {
     pub system: String,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    pub reasoning_effort: Option<String>,
     pub max_tool_rounds: usize,
 }
 
@@ -44,6 +45,7 @@ impl AgentOptions {
             system: crate::prompt::CODING_AGENT.to_string(),
             max_tokens: None,
             temperature: None,
+            reasoning_effort: None,
             max_tool_rounds: 16,
         }
     }
@@ -57,10 +59,12 @@ pub enum AgentEvent {
     ToolCallStarted {
         id: String,
         name: String,
+        arguments: serde_json::Value,
     },
     ToolCallFinished {
         id: String,
         name: String,
+        arguments: serde_json::Value,
         result: LocalToolResult,
     },
 }
@@ -83,6 +87,8 @@ pub struct Agent {
     session: SessionTree,
     artifacts: ArtifactStore,
     allowlist: Option<Vec<String>>,
+    denylist: Option<Vec<String>>,
+    turn_suffix: Option<String>,
 }
 
 impl Agent {
@@ -102,6 +108,8 @@ impl Agent {
             session: SessionTree::in_memory(),
             artifacts,
             allowlist: None,
+            denylist: None,
+            turn_suffix: None,
         }
     }
 
@@ -117,6 +125,24 @@ impl Agent {
     /// Restrict which tools may run and are advertised (used by Plan mode).
     pub fn set_allowlist(&mut self, tools: Option<Vec<String>>) {
         self.allowlist = tools;
+    }
+
+    /// Hide specific tools from schema and reject at dispatch (e.g. control tools when `/orch` is off).
+    pub fn set_denylist(&mut self, tools: Option<Vec<String>>) {
+        self.denylist = tools;
+    }
+
+    /// Dynamic suffix appended at the end of the system prompt (preserves static prefix cache).
+    pub fn set_turn_suffix(&mut self, suffix: Option<String>) {
+        self.turn_suffix = suffix;
+    }
+
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.options.reasoning_effort.as_deref()
+    }
+
+    pub fn set_reasoning_effort(&mut self, effort: Option<String>) {
+        self.options.reasoning_effort = effort;
     }
 
     pub fn set_provider(&mut self, provider: Arc<dyn Provider>) {
@@ -135,6 +161,10 @@ impl Agent {
         self.options.model = model.into();
     }
 
+    pub fn set_system(&mut self, system: impl Into<String>) {
+        self.options.system = system.into();
+    }
+
     pub fn tools_mut(&mut self) -> &mut ToolRegistry {
         &mut self.tools
     }
@@ -147,6 +177,11 @@ impl Agent {
 
     pub fn session(&self) -> &SessionTree {
         &self.session
+    }
+
+    /// Mutable session tree access (branching / rewinding the cursor).
+    pub fn session_mut(&mut self) -> &mut SessionTree {
+        &mut self.session
     }
 
     /// Active branch messages, oldest first.
@@ -174,9 +209,15 @@ impl Agent {
                 anyhow::bail!("exceeded {} tool rounds", self.options.max_tool_rounds);
             }
 
+            let system = match &self.turn_suffix {
+                Some(suffix) if !suffix.trim().is_empty() => {
+                    format!("{}\n\n{}", self.options.system.trim_end(), suffix.trim())
+                }
+                _ => self.options.system.clone(),
+            };
             let request = ChatRequest {
                 model: self.options.model.clone(),
-                system: Some(self.options.system.clone()),
+                system: Some(system),
                 messages: self.session.active_history(),
                 // Plan mode hides write tools from the schema as well as
                 // rejecting them at dispatch time (defence in depth).
@@ -184,9 +225,16 @@ impl Agent {
                     .tools
                     .specs()
                     .into_iter()
-                    .filter(|spec| match &self.allowlist {
-                        Some(allowed) => allowed.iter().any(|name| name == &spec.name),
-                        None => true,
+                    .filter(|spec| {
+                        let allowed = match &self.allowlist {
+                            Some(allowed) => allowed.iter().any(|name| name == &spec.name),
+                            None => true,
+                        };
+                        let denied = match &self.denylist {
+                            Some(denied) => denied.iter().any(|name| name == &spec.name),
+                            None => false,
+                        };
+                        allowed && !denied
                     })
                     .map(|spec| ToolSpec {
                         name: spec.name,
@@ -196,6 +244,7 @@ impl Agent {
                     .collect(),
                 max_tokens: self.options.max_tokens,
                 temperature: self.options.temperature,
+                reasoning_effort: self.options.reasoning_effort.clone(),
                 session_id: Some(self.session_id.clone()),
             };
             let mut stream = self.provider.stream(request).await?;
@@ -297,25 +346,32 @@ impl Agent {
                         on_event(AgentEvent::ToolCallStarted {
                             id: call.id.clone(),
                             name: call.name.clone(),
+                            arguments: call.arguments.clone(),
                         });
-                        match &self.allowlist {
-                            Some(allowed) if !allowed.iter().any(|name| name == &call.name) => {
-                                LocalToolResult::error(format!(
-                                    "tool `{}` is disabled in the current mode",
-                                    call.name
-                                ))
-                            }
-                            _ => {
-                                self.tools
-                                    .execute(&self.ctx, &call.name, call.arguments)
-                                    .await
-                            }
+                        let is_allowed = match &self.allowlist {
+                            Some(allowed) => allowed.iter().any(|name| name == &call.name),
+                            None => true,
+                        };
+                        let is_denied = match &self.denylist {
+                            Some(denied) => denied.iter().any(|name| name == &call.name),
+                            None => false,
+                        };
+                        if !is_allowed || is_denied {
+                            LocalToolResult::error(format!(
+                                "tool `{}` is disabled in the current mode",
+                                call.name
+                            ))
+                        } else {
+                            self.tools
+                                .execute(&self.ctx, &call.name, call.arguments.clone())
+                                .await
                         }
                     }
                 };
                 on_event(AgentEvent::ToolCallFinished {
                     id: call.id.clone(),
                     name: call.name.clone(),
+                    arguments: call.arguments.clone(),
                     result: result.clone(),
                 });
                 let stored = self

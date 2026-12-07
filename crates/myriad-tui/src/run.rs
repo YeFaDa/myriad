@@ -1,144 +1,365 @@
-//! Crossterm event loop: live board polling plus hotkey dispatch.
+//! Crossterm event loop: keyboard, session events and daemon polling.
 
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 
-use crate::app::{App, AppAction, UiKey};
+use crate::app::{App, Effect, Item, Modal, NoticeLevel, UiEvent, UiKey};
 use crate::client::DaemonClient;
 use crate::render;
 
-/// Run the TUI until the user quits. `client` enables live board streaming.
-pub fn run(mut app: App, mut client: Option<DaemonClient>) -> io::Result<()> {
+/// Channel pair connecting the TUI to the async session driver.
+pub struct Session {
+    /// Lines submitted by the user (chat turns and slash commands).
+    pub commands: UnboundedSender<String>,
+    /// Events produced by the driver while a turn runs.
+    pub events: UnboundedReceiver<UiEvent>,
+    /// Monotonic cancellation signal incremented on `Effect::Cancel`.
+    pub cancel: watch::Sender<u64>,
+}
+
+/// Daemon polling cadence, in event-loop iterations (~60 ms each).
+const POLL_EVERY: u32 = 4;
+
+/// Run the TUI until the user quits.
+pub fn run(mut app: App, mut client: Option<DaemonClient>, mut session: Session) -> io::Result<()> {
+    if let Some(daemon) = client.as_mut()
+        && let Ok(tasks) = daemon.tasks()
+    {
+        app.seed_tasks(&tasks);
+    }
+    app.load_workspace_files();
+
     let mut terminal = ratatui::init();
+    let _ = crossterm::execute!(
+        io::stdout(),
+        event::EnableBracketedPaste,
+        event::EnableMouseCapture
+    );
+    let mut iterations = 0u32;
+
     let result = loop {
         if let Err(error) = terminal.draw(|frame| render::draw(frame, &app)) {
             break Err(error);
         }
 
-        if let Some(daemon) = client.as_mut() {
-            let mut disconnected = false;
-            match daemon.board_delta(app.board_cursor) {
-                Ok(events) => {
-                    for event in events {
-                        app.ingest_board_event(&event);
-                    }
-                }
-                Err(error) => {
-                    app.push_board(format!("daemon disconnected: {error}"));
-                    disconnected = true;
-                }
-            }
-            if !disconnected
-                && let Some(worker) = app.selected_worker().map(|worker| worker.id.clone())
-            {
-                if let Ok(update) = daemon.worker_log(&worker, app.log_cursor) {
-                    app.ingest_worker_log(update);
-                }
-                if let Ok(diff) = daemon.worker_diff(&worker) {
-                    app.diff = diff;
-                }
-            }
-            if disconnected {
-                client = None;
-            }
+        while let Ok(event) = session.events.try_recv() {
+            app.ingest(event);
+        }
+
+        iterations += 1;
+        if iterations % POLL_EVERY == 0
+            && let Some(daemon) = client.as_mut()
+            && !poll_daemon(&mut app, daemon)
+        {
+            app.push_notice(
+                NoticeLevel::Warn,
+                "daemon disconnected \u{2014} the swarm rail is offline",
+            );
+            client = None;
         }
 
         if app.should_quit {
             break Ok(());
         }
 
-        match event::poll(Duration::from_millis(50)) {
-            Ok(false) => continue,
-            Err(error) => break Err(error),
+        match event::poll(Duration::from_millis(60)) {
             Ok(true) => {}
+            Ok(false) => {
+                app.tick();
+                continue;
+            }
+            Err(error) => break Err(error),
         }
+
         match event::read() {
             Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                let mapped = match key.code {
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        Some(UiKey::CtrlC)
-                    }
-                    KeyCode::Char(c) => Some(UiKey::Char(c)),
-                    KeyCode::Enter => Some(UiKey::Enter),
-                    KeyCode::Backspace => Some(UiKey::Backspace),
-                    KeyCode::Esc => Some(UiKey::Esc),
-                    KeyCode::Up => Some(UiKey::Up),
-                    KeyCode::Down => Some(UiKey::Down),
-                    KeyCode::F(2) => Some(UiKey::F2),
-                    KeyCode::F(3) => Some(UiKey::F3),
-                    KeyCode::F(4) => Some(UiKey::F4),
+                if let Some(mapped) = map_key(key)
+                    && let Some(effect) = app.handle_key(mapped)
+                    && !dispatch(&mut app, client.as_mut(), &session, effect)
+                {
+                    break Ok(());
+                }
+            }
+            Ok(Event::Mouse(mouse)) => {
+                let mapped = match mouse.kind {
+                    MouseEventKind::ScrollUp => Some(UiKey::ScrollUp),
+                    MouseEventKind::ScrollDown => Some(UiKey::ScrollDown),
                     _ => None,
                 };
-                if let Some(key) = mapped
-                    && let Some(action) = app.handle_key(key)
+                if let Some(mapped) = mapped
+                    && let Some(effect) = app.handle_key(mapped)
+                    && !dispatch(&mut app, client.as_mut(), &session, effect)
                 {
-                    dispatch(&mut app, client.as_mut(), action);
+                    break Ok(());
+                }
+            }
+            Ok(Event::Paste(text)) => {
+                let cleaned = text.replace(['\r', '\n'], "");
+                match &mut app.modal {
+                    Some(Modal::Login { key, .. }) => key.push_str(&cleaned),
+                    Some(Modal::ModelPicker { query, selected }) => {
+                        query.push_str(&cleaned);
+                        *selected = 0;
+                    }
+                    None => {
+                        app.input.insert(&text);
+                        app.refresh_palette();
+                    }
                 }
             }
             Ok(_) => {}
             Err(error) => break Err(error),
         }
+        app.tick();
     };
+
+    let _ = crossterm::execute!(
+        io::stdout(),
+        event::DisableMouseCapture,
+        event::DisableBracketedPaste
+    );
     ratatui::restore();
     result
 }
 
-fn dispatch(app: &mut App, client: Option<&mut DaemonClient>, action: AppAction) {
-    match action {
-        AppAction::Submit(line) => {
-            if let Some(client) = client {
-                let id = format!("task-{}", app.board.len() + 1);
-                match client.submit_task(&id, &line) {
-                    Ok(created) => app.push_board(format!("submitted task `{created}`: {line}")),
-                    Err(error) => app.push_board(format!("submit error: {error}")),
-                }
-            } else {
-                app.push_board(format!("submitted (offline): {line}"));
+fn map_key(key: KeyEvent) -> Option<UiKey> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    Some(match key.code {
+        KeyCode::Char('c') if ctrl => UiKey::CtrlC,
+        KeyCode::Char('b') if ctrl => UiKey::CtrlB,
+        KeyCode::Char('m') if ctrl => UiKey::CtrlM,
+        KeyCode::Char('o') if ctrl => UiKey::CtrlO,
+        KeyCode::Char('u') if ctrl => UiKey::CtrlU,
+        KeyCode::Char('w') if ctrl => UiKey::CtrlW,
+        KeyCode::Char('j') if ctrl => UiKey::ShiftEnter,
+        KeyCode::Char(_) if ctrl => return None,
+        KeyCode::Char(ch) => UiKey::Char(ch),
+        KeyCode::Enter if shift || key.modifiers.contains(KeyModifiers::ALT) => UiKey::ShiftEnter,
+        KeyCode::Enter => UiKey::Enter,
+        KeyCode::Backspace => UiKey::Backspace,
+        KeyCode::Delete => UiKey::Delete,
+        KeyCode::Left => UiKey::Left,
+        KeyCode::Right => UiKey::Right,
+        KeyCode::Up => UiKey::Up,
+        KeyCode::Down => UiKey::Down,
+        KeyCode::Home => UiKey::Home,
+        KeyCode::End => UiKey::End,
+        KeyCode::Tab => UiKey::Tab,
+        KeyCode::BackTab => UiKey::BackTab,
+        KeyCode::Esc => UiKey::Esc,
+        KeyCode::PageUp => UiKey::PageUp,
+        KeyCode::PageDown => UiKey::PageDown,
+        KeyCode::F(1) => UiKey::F1,
+        KeyCode::F(2) => UiKey::F2,
+        _ => return None,
+    })
+}
+
+/// Apply one UI effect. Returns `false` when the loop must stop.
+fn dispatch(
+    app: &mut App,
+    client: Option<&mut DaemonClient>,
+    session: &Session,
+    effect: Effect,
+) -> bool {
+    let commands = &session.commands;
+    match effect {
+        Effect::Quit => return false,
+        Effect::Cancel => {
+            app.busy = false;
+            app.busy_ticks = 0;
+            let next = session.cancel.borrow().wrapping_add(1);
+            let _ = session.cancel.send(next);
+        }
+        Effect::ToggleMode => {
+            if commands.send("/mode toggle".into()).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
             }
         }
-        AppAction::Steer {
+        Effect::CycleAgent => {
+            if commands.send("/agent --next".into()).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::SelectModel(model) => {
+            if commands.send(format!("/model {model}")).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::Login { provider, key } => {
+            if commands.send(format!("/login {provider} {key}")).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::RequestModels => {
+            let _ = commands.send("/models --silent".into());
+        }
+        Effect::Submit(line) => {
+            app.push_item(Item::User { text: line.clone() });
+            app.busy = true;
+            if commands.send(line).is_err() {
+                app.busy = false;
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::SwarmTask(title) => match client {
+            Some(daemon) => {
+                let id = format!("t{}", app.rail.workers.len() + 1);
+                match daemon.submit_task(&id, &title) {
+                    Ok(created) => {
+                        app.push_notice(NoticeLevel::Info, format!("queued `{created}`: {title}"))
+                    }
+                    Err(error) => app.push_notice(
+                        NoticeLevel::Error,
+                        format!("swarm submit failed: {error}"),
+                    ),
+                }
+            }
+            None => app.push_notice(
+                NoticeLevel::Warn,
+                "myriadd is not running \u{2014} start it to use the swarm",
+            ),
+        },
+        Effect::Steer {
             worker,
             instruction,
         } => {
-            app.push_board(format!("steer {worker}: {instruction}"));
-            if let Some(client) = client {
-                match client.steer(&worker, &instruction) {
-                    Ok(true) => app.push_board(format!("steer delivered to {worker}")),
-                    Ok(false) => {
-                        app.push_board(format!("steer not delivered (no worker {worker})"))
+            app.push_notice(
+                NoticeLevel::Info,
+                format!("steer \u{2192} {worker}: {instruction}"),
+            );
+            if let Some(daemon) = client {
+                match daemon.steer(&worker, &instruction) {
+                    Ok(true) => {}
+                    Ok(false) => app.push_notice(
+                        NoticeLevel::Warn,
+                        format!("no running worker for `{worker}`"),
+                    ),
+                    Err(error) => {
+                        app.push_notice(NoticeLevel::Error, format!("steer failed: {error}"))
                     }
-                    Err(error) => app.push_board(format!("steer error: {error}")),
                 }
             }
         }
-        AppAction::Pause { worker } => {
-            if let Some(client) = client {
-                match client.pause(&worker) {
-                    Ok(true) => app.push_board(format!("paused {worker}")),
-                    Ok(false) => app.push_board(format!("pause failed: no worker {worker}")),
-                    Err(error) => app.push_board(format!("pause error: {error}")),
+        Effect::Pause { worker } => toggle_worker(app, client, worker, true),
+        Effect::Resume { worker } => toggle_worker(app, client, worker, false),
+        Effect::SwitchModel { worker, model } => {
+            if let Some(daemon) = client {
+                match daemon.set_model(&worker, &model) {
+                    Ok(true) => app.push_notice(
+                        NoticeLevel::Info,
+                        format!("{worker} model \u{2192} {model}"),
+                    ),
+                    Ok(false) => app.push_notice(
+                        NoticeLevel::Warn,
+                        format!("no running worker for `{worker}`"),
+                    ),
+                    Err(error) => {
+                        app.push_notice(NoticeLevel::Error, format!("{error}"))
+                    }
                 }
             }
         }
-        AppAction::Resume { worker } => {
-            if let Some(client) = client {
-                match client.resume(&worker) {
-                    Ok(true) => app.push_board(format!("resumed {worker}")),
-                    Ok(false) => app.push_board(format!("resume failed: no worker {worker}")),
-                    Err(error) => app.push_board(format!("resume error: {error}")),
+        Effect::Verify { worker } => {
+            if let Some(daemon) = client {
+                match daemon.verify(&worker) {
+                    Ok(passed) => {
+                        let level = if passed {
+                            NoticeLevel::Info
+                        } else {
+                            NoticeLevel::Warn
+                        };
+                        app.push_notice(
+                            level,
+                            format!(
+                                "verify {worker}: {}",
+                                if passed { "passed and merged" } else { "failed" }
+                            ),
+                        );
+                        if let Ok(diff) = daemon.worker_diff(&worker) {
+                            app.rail.diff = diff;
+                        }
+                    }
+                    Err(error) => {
+                        app.push_notice(NoticeLevel::Error, format!("verify failed: {error}"))
+                    }
                 }
             }
         }
-        AppAction::SwitchModel { worker, model } => {
-            if let Some(client) = client {
-                match client.set_model(&worker, &model) {
-                    Ok(true) => app.push_board(format!("model {worker} -> {model}")),
-                    Ok(false) => app.push_board(format!("model switch failed for {worker}")),
-                    Err(error) => app.push_board(format!("model switch error: {error}")),
+        Effect::Kill { worker } => {
+            if let Some(daemon) = client {
+                match daemon.kill(&worker) {
+                    Ok(()) => {
+                        app.push_notice(NoticeLevel::Warn, format!("kill requested for {worker}"))
+                    }
+                    Err(error) => {
+                        app.push_notice(NoticeLevel::Error, format!("kill failed: {error}"))
+                    }
                 }
             }
         }
     }
+    true
+}
+
+/// Pause or resume one worker and report the outcome in the transcript.
+fn toggle_worker(
+    app: &mut App,
+    client: Option<&mut DaemonClient>,
+    worker: String,
+    pausing: bool,
+) {
+    let Some(daemon) = client else {
+        return;
+    };
+    let outcome = if pausing {
+        daemon.pause(&worker)
+    } else {
+        daemon.resume(&worker)
+    };
+    match outcome {
+        Ok(true) => app.push_notice(
+            NoticeLevel::Info,
+            format!("{} {worker}", if pausing { "paused" } else { "resumed" }),
+        ),
+        Ok(false) => app.push_notice(
+            NoticeLevel::Warn,
+            format!("no running worker for `{worker}`"),
+        ),
+        Err(error) => app.push_notice(NoticeLevel::Error, format!("{error}")),
+    }
+}
+
+/// Pull incremental swarm state from `myriadd`. Returns `false` when the
+/// connection is gone so the runner can drop it.
+fn poll_daemon(app: &mut App, daemon: &mut DaemonClient) -> bool {
+    match daemon.board_delta(app.rail.board_cursor) {
+        Ok(events) => {
+            for event in &events {
+                app.rail.ingest_board_event(event);
+            }
+        }
+        Err(_) => return false,
+    }
+
+    if !app.rail.visible {
+        return true;
+    }
+    let Some(worker) = app.rail.selected_worker().map(|worker| worker.id.clone()) else {
+        return true;
+    };
+    if let Ok(update) = daemon.worker_log(&worker, app.rail.log_cursor) {
+        app.rail.ingest_log(update.lines, &update.model, update.paused);
+    }
+    if app.rail.inspector
+        && let Ok(diff) = daemon.worker_diff(&worker)
+    {
+        app.rail.diff = diff;
+    }
+    true
 }

@@ -6,10 +6,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use myriad_core::agent::{Agent, AgentEvent};
-use myriad_core::config::Config;
-use myriad_core::orchestrator::{Guardrails, Orchestrator};
-use myriad_core::prompt::SystemPrompt;
+use myriad_core::compaction::CompactionIndex;
+use myriad_core::config::{Config, ProviderConfig};
+use myriad_core::optimizer::{FrictionKind, OrchestratorMetrics, PromptFrictionLog};
+use myriad_core::orchestrator::{Guardrails, Mode, ModelSlot, ModelSpec, Orchestrator, SavedOrchConfig};
+use myriad_core::prompt::{AgentDef, SystemPrompt, discover_primary_agents, discover_project_rules};
 use myriad_core::session::SessionTree;
+use myriad_core::stream::{TurnEvent, stop_reason_label};
+use myriad_core::subagent::SubagentTool;
+use myriad_swarm::{SwarmMode, SwarmTool, build_swarm_directive};
 use myriad_tools::{ToolContext, ToolRegistry};
 use myriad_wire::Provider;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -18,20 +23,41 @@ const USAGE: &str = "\
 myriad - native high-performance Coding & Cyber swarm agent
 
 Usage:
-  myriad [--help | --version]
-  myriad                         Start the interactive REPL.
+  myriad                         Launch the interactive TUI (streaming chat + swarm rail).
+  myriad web [--port 4848] [--no-open]   Launch the local Web Hub and open it in your browser.
+  myriad auth set <provider>     Save an API key in the AES-256-GCM encrypted vault.
+  myriad auth list|remove <p>    List or remove stored encrypted provider keys.
+  myriad tui                     Launch the interactive TUI explicitly.
+  myriad repl                    Launch the plain-text REPL (for scripts/pipes).
   myriad models [--json]         Fetch live model catalog from the configured provider.
                 [--provider P]
+  myriad [--help | --version]
 
-Commands inside the REPL:
+TUI keys:
+  tab            switch primary agent (build <-> .myriad/agents/*.md)
+  shift+tab      toggle Plan (read-only) <-> Execute
+  ctrl+m         open interactive model picker
+  ctrl+b / F2    toggle the swarm rail      ctrl+o   verbose tool output and diffs
+  F1             help                       esc      interrupt active turn
+  j/k \u{00b7} \u{21b5}       select a task \u{00b7} inspect    s/p/m    steer \u{00b7} pause \u{00b7} model
+  v / x / n      verify+merge \u{00b7} kill \u{00b7} new task   ctrl+c (\u{00d7}2) quit
+
+Commands inside Chat / REPL:
+  /agent [name]          List or switch primary agent prompts (Tab cycles).
   /plan <goal>           Enter Plan mode (read-only) and investigate the goal.
   /execute               Approve the plan and switch to Execute mode.
+  /orch [on|off|status|planner|executor|models|<goal>]  Vertical dual-model orchestrator.
   /mode                  Show the current mode and guardrail counters.
   /models                Fetch and list models from the active provider.
   /model <id>            Hot-swap model (auto-routes protocol & endpoint via catalog).
+  /swarm <goal>          Launch parallel worktree swarm (read-only scouts in Plan mode).
+  /swarm-audit <goal>    Authorized security Hunt -> Refute -> Verify swarm.
+  /refine-prompt         Propose evidence-backed prompt refinements.
+  /compact               Show reversible hierarchical compaction status.
   /clear                 Reset the conversation (old branches stay on disk).
+  /login <p> <key>       Save an encrypted provider key and start the session.
   /help                  Show this help.
-  /exit, /quit           Leave the REPL.
+  /exit, /quit           Leave the session.
 
 The daemon binary is `myriadd`.
 ";
@@ -48,10 +74,17 @@ async fn main() -> anyhow::Result<()> {
             print!("{USAGE}");
             return Ok(());
         }
-        Some("tui") => {
-            let client = myriad_tui::DaemonClient::connect_default().ok();
-            myriad_tui::run(myriad_tui::App::new(), client)?;
-            return Ok(());
+        None | Some("tui") => {
+            return cmd_tui().await;
+        }
+        Some("web") => {
+            return cmd_web(&args[1..]).await;
+        }
+        Some("auth") => {
+            return cmd_auth(&args[1..]);
+        }
+        Some("repl") => {
+            return repl().await;
         }
         Some("models") => {
             return cmd_models(&args[1..]).await;
@@ -61,10 +94,1056 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("try `myriad --help`");
             std::process::exit(2);
         }
-        None => {}
+    }
+}
+
+/// Build the default [`Orchestrator`] with core tools + built-in [`SubagentTool`].
+fn build_session(
+    config: &Config,
+    cwd: &std::path::Path,
+) -> anyhow::Result<(
+    String,
+    myriad_core::config::ProviderConfig,
+    myriad_wire::resilience::Resilience,
+    Orchestrator,
+    std::path::PathBuf,
+)> {
+    let config_path = Config::default_path();
+    let (provider_name, provider_config) = config.selected_provider_or_preset()?;
+    let resilience = config.limits.resilience();
+    let provider: Arc<dyn Provider> = Arc::from(provider_config.build_with(resilience.clone())?);
+    let model = config
+        .agent
+        .model
+        .clone()
+        .unwrap_or_else(|| provider_config.model.clone());
+
+    let mut ctx = ToolContext::new(cwd).with_hooks(config.hooks.hooks());
+    if let Some(policy) = config.sandbox.policy(cwd)? {
+        ctx = ctx.with_sandbox(policy);
+    }
+    let profile_dirs = vec![
+        cwd.join("profiles"),
+        config_path
+            .parent()
+            .map(|dir| dir.join("profiles"))
+            .unwrap_or_default(),
+    ];
+    let mut tools = ToolRegistry::core();
+    tools.push(Box::new(SubagentTool::new(
+        Arc::clone(&provider),
+        &model,
+        profile_dirs.clone(),
+    )));
+
+    let mut system_prompt = SystemPrompt::new();
+    if let Some(profile) = &config.agent.profile {
+        match myriad_core::prompt::load_profile_from(&profile_dirs, profile) {
+            Ok(instructions) => system_prompt = system_prompt.role(profile.clone(), instructions),
+            Err(error) => eprintln!("warning: {error}"),
+        }
+    }
+    if let Some(rules) = discover_project_rules(&cwd) {
+        system_prompt = system_prompt.project_rules(rules);
+    }
+    system_prompt = system_prompt.dynamic(format!("Workspace: {}", cwd.display()));
+
+    let mut options = myriad_core::agent::AgentOptions::new(&model);
+    options.system = system_prompt.render();
+    options.max_tokens = config.agent.max_tokens;
+    options.temperature = config.agent.temperature;
+    if let Some(rounds) = config.agent.max_tool_rounds {
+        options.max_tool_rounds = rounds;
     }
 
-    repl().await
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    let session_path = cwd
+        .join(".myriad/sessions")
+        .join(format!("session-{stamp}.jsonl"));
+    let session = SessionTree::open(&session_path)?;
+    let agent = Agent::new(provider.clone(), tools, ctx, options).with_session(session);
+    let saved_orch = SavedOrchConfig::load_default();
+    let mut orchestrator =
+        Orchestrator::new(agent, Guardrails::default()).with_enabled(saved_orch.enabled);
+
+    let planner_slot = saved_orch
+        .planner
+        .as_deref()
+        .and_then(|raw| resolve_model_slot(config, &provider_config, &[], &resilience, raw).ok())
+        .unwrap_or_else(|| orchestrator.planner_slot().clone());
+    let executor_slot = saved_orch
+        .executor
+        .as_deref()
+        .and_then(|raw| resolve_model_slot(config, &provider_config, &[], &resilience, raw).ok())
+        .unwrap_or_else(|| orchestrator.executor_slot().clone());
+    orchestrator = orchestrator.with_roles(planner_slot, executor_slot);
+
+    let swarm_tool = SwarmTool::new(
+        cwd,
+        provider,
+        &model,
+        profile_dirs,
+        orchestrator.plan_mode_flag(),
+    )?;
+    orchestrator.agent_mut().tools_mut().push(Box::new(swarm_tool));
+
+    Ok((
+        provider_name.to_string(),
+        provider_config.clone(),
+        resilience,
+        orchestrator,
+        session_path,
+    ))
+}
+
+fn resolve_model_slot(
+    config: &Config,
+    base_pcfg: &ProviderConfig,
+    catalog: &[myriad_wire::ModelInfo],
+    resilience: &myriad_wire::resilience::Resilience,
+    raw: &str,
+) -> anyhow::Result<ModelSlot> {
+    let spec = ModelSpec::parse(raw)?;
+    let provider = match spec.provider.as_deref() {
+        Some(pname) => {
+            let pcfg = config
+                .providers
+                .get(pname)
+                .cloned()
+                .or_else(|| ProviderConfig::preset(pname))
+                .ok_or_else(|| anyhow::anyhow!("unknown provider `{pname}`"))?;
+            let (prov, _, _) = pcfg.build_for_model(&spec.model, catalog, resilience.clone())?;
+            Arc::from(prov)
+        }
+        None => {
+            let (prov, _, _) = base_pcfg.build_for_model(&spec.model, catalog, resilience.clone())?;
+            Arc::from(prov)
+        }
+    };
+    Ok(ModelSlot::new(provider, spec.model).with_effort(spec.reasoning_effort))
+}
+
+fn orch_mode_label(orch: &Orchestrator) -> String {
+    orch.mode().to_string()
+}
+
+fn orch_summary_label(orch: &Orchestrator) -> Option<String> {
+    orch.is_enabled().then(|| {
+        format!(
+            "Plan: {} | Exec: {}",
+            orch.planner_slot().display_label(),
+            orch.executor_slot().display_label()
+        )
+    })
+}
+
+fn render_agent_system(
+    agent_def: &AgentDef,
+    config: &Config,
+    cwd: &std::path::Path,
+) -> String {
+    let config_path = Config::default_path();
+    let profile_dirs = vec![
+        cwd.join("profiles"),
+        config_path
+            .parent()
+            .map(|dir| dir.join("profiles"))
+            .unwrap_or_default(),
+    ];
+    let mut system_prompt = SystemPrompt::new().base(&agent_def.prompt);
+    if let Some(profile) = &config.agent.profile
+        && let Ok(instructions) = myriad_core::prompt::load_profile_from(&profile_dirs, profile)
+    {
+        system_prompt = system_prompt.role(profile.clone(), instructions);
+    }
+    if let Some(rules) = discover_project_rules(&cwd) {
+        system_prompt = system_prompt.project_rules(rules);
+    }
+    system_prompt = system_prompt.dynamic(format!("Workspace: {}", cwd.display()));
+    system_prompt.render()
+}
+
+/// Owns the live session and turns submitted lines into UI events.
+///
+/// The TUI never blocks on a turn: it pushes a line here and renders the
+/// [`TurnEvent`]s that stream back, so tokens, tool calls and diffs appear
+/// while the model is still working.
+struct Driver {
+    config: Config,
+    cwd: std::path::PathBuf,
+    agents: Vec<AgentDef>,
+    active_agent: usize,
+    session: Option<(
+        String,
+        myriad_core::config::ProviderConfig,
+        myriad_wire::resilience::Resilience,
+        Orchestrator,
+    )>,
+    catalog: Vec<myriad_wire::ModelInfo>,
+    metrics: OrchestratorMetrics,
+    friction: PromptFrictionLog,
+    compaction: CompactionIndex,
+}
+
+impl Driver {
+    fn new(config: Config, cwd: std::path::PathBuf) -> Self {
+        let agents = discover_primary_agents(&cwd);
+        let session = build_session(&config, &cwd)
+            .ok()
+            .map(|(name, pcfg, resilience, orch, _path)| (name, pcfg, resilience, orch));
+        Self {
+            config,
+            cwd,
+            agents,
+            active_agent: 0,
+            session,
+            catalog: Vec::new(),
+            metrics: OrchestratorMetrics::default(),
+            friction: PromptFrictionLog::new(),
+            compaction: CompactionIndex::new(),
+        }
+    }
+
+    fn agent_names(&self) -> Vec<String> {
+        self.agents.iter().map(|a| a.name.clone()).collect()
+    }
+
+    fn active_agent_name(&self) -> String {
+        self.agents
+            .get(self.active_agent)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "build".into())
+    }
+
+    async fn run(
+        mut self,
+        mut lines: tokio::sync::mpsc::UnboundedReceiver<String>,
+        events: tokio::sync::mpsc::UnboundedSender<myriad_tui::UiEvent>,
+        mut cancel: tokio::sync::watch::Receiver<u64>,
+    ) {
+        self.announce(&events);
+        if let Some((_, pcfg, resilience, _)) = &self.session {
+            let pcfg = pcfg.clone();
+            let resilience = resilience.clone();
+            let events_bg = events.clone();
+            tokio::spawn(async move {
+                if let Ok(models) = pcfg.fetch_models(&resilience).await {
+                    let ids = models.iter().map(|m| m.id.clone()).collect();
+                    let _ = events_bg.send(myriad_tui::UiEvent::Catalog { models: ids });
+                }
+            });
+        }
+        while let Some(line) = lines.recv().await {
+            self.handle(&line, &events, &mut cancel).await;
+            let _ = events.send(myriad_tui::UiEvent::Status {
+                mode: None,
+                model: None,
+                provider: None,
+                busy: Some(false),
+            });
+        }
+    }
+
+    fn announce(&self, events: &tokio::sync::mpsc::UnboundedSender<myriad_tui::UiEvent>) {
+        match &self.session {
+            Some((provider, _, _, orch)) => {
+                let _ = events.send(myriad_tui::UiEvent::Status {
+                    mode: Some(orch_mode_label(orch)),
+                    model: Some(orch.agent().model().to_string()),
+                    provider: Some(provider.clone()),
+                    busy: Some(false),
+                });
+                let _ = events.send(myriad_tui::UiEvent::OrchSummary(orch_summary_label(orch)));
+                let _ = events.send(myriad_tui::UiEvent::Agent {
+                    name: self.active_agent_name(),
+                    agents: self.agent_names(),
+                });
+            }
+            None => notice(
+                events,
+                myriad_tui::NoticeLevel::Warn,
+                "no API key stored yet \u{2014} /login opencode-go <key> (or deepseek / anthropic) saves it encrypted and starts the session",
+            ),
+        }
+    }
+
+    async fn login(
+        &mut self,
+        rest: &str,
+        events: &tokio::sync::mpsc::UnboundedSender<myriad_tui::UiEvent>,
+    ) {
+        let mut parts = rest.split_whitespace();
+        let (Some(provider_name), Some(key)) = (parts.next(), parts.next()) else {
+            notice(
+                events,
+                myriad_tui::NoticeLevel::Warn,
+                "usage: /login <opencode-go|deepseek|anthropic> <api_key>",
+            );
+            return;
+        };
+        if let Err(error) = myriad_core::CredentialVault::open_default().set(provider_name, key) {
+            notice(
+                events,
+                myriad_tui::NoticeLevel::Error,
+                format!("vault error: {error}"),
+            );
+            return;
+        }
+        match build_session(&self.config, &self.cwd) {
+            Ok((name, pcfg, resilience, orch, _path)) => {
+                let model = orch.agent().model().to_string();
+                let mode = orch.mode().to_string();
+                self.session = Some((name.clone(), pcfg, resilience, orch));
+                let _ = events.send(myriad_tui::UiEvent::Status {
+                    mode: Some(mode),
+                    model: Some(model.clone()),
+                    provider: Some(name),
+                    busy: Some(false),
+                });
+                notice(
+                    events,
+                    myriad_tui::NoticeLevel::Info,
+                    format!("saved encrypted key for `{provider_name}` and activated `{model}`"),
+                );
+            }
+            Err(error) => notice(
+                events,
+                myriad_tui::NoticeLevel::Error,
+                format!("key saved, but session init failed: {error}"),
+            ),
+        }
+    }
+
+    async fn handle(
+        &mut self,
+        line: &str,
+        events: &tokio::sync::mpsc::UnboundedSender<myriad_tui::UiEvent>,
+        cancel: &mut tokio::sync::watch::Receiver<u64>,
+    ) {
+        let input = line.trim();
+        if input.is_empty() {
+            return;
+        }
+        if input == "/agent" || input.starts_with("/agent ") {
+            let arg = input.strip_prefix("/agent").unwrap_or("").trim();
+            if arg.is_empty() {
+                let list = self
+                    .agents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let mark = if i == self.active_agent { "*" } else { " " };
+                        let desc = if a.description.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {}", a.description)
+                        };
+                        let src = a
+                            .source
+                            .as_ref()
+                            .map(|p| format!(" ({})", p.display()))
+                            .unwrap_or_default();
+                        format!("  {mark} {}{desc}{src}", a.name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                notice(
+                    events,
+                    myriad_tui::NoticeLevel::Info,
+                    format!("primary agents (Tab to cycle):\n{list}"),
+                );
+                return;
+            }
+            let target_idx = if arg == "--next" {
+                if self.agents.is_empty() {
+                    0
+                } else {
+                    (self.active_agent + 1) % self.agents.len()
+                }
+            } else {
+                match self
+                    .agents
+                    .iter()
+                    .position(|a| a.name.eq_ignore_ascii_case(arg))
+                {
+                    Some(idx) => idx,
+                    None => {
+                        notice(
+                            events,
+                            myriad_tui::NoticeLevel::Warn,
+                            format!(
+                                "unknown agent `{arg}` — available: {}",
+                                self.agent_names().join(", ")
+                            ),
+                        );
+                        return;
+                    }
+                }
+            };
+            self.active_agent = target_idx;
+            let def = &self.agents[target_idx];
+            let rendered = render_agent_system(def, &self.config, &self.cwd);
+            let names = self.agent_names();
+            if let Some((_, _, _, orch)) = self.session.as_mut() {
+                orch.agent_mut().set_system(rendered);
+            }
+            let _ = events.send(myriad_tui::UiEvent::Agent {
+                name: def.name.clone(),
+                agents: names,
+            });
+            let detail = if def.description.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", def.description)
+            };
+            notice(
+                events,
+                myriad_tui::NoticeLevel::Info,
+                format!("agent → {}{detail}", def.name),
+            );
+            return;
+        }
+        if input == "/help" {
+            notice(events, myriad_tui::NoticeLevel::Info, TUI_HELP);
+            return;
+        }
+        if let Some(rest) = input.strip_prefix("/login ") {
+            self.login(rest, events).await;
+            return;
+        }
+
+        let Self {
+            config,
+            cwd,
+            session,
+            catalog,
+            metrics,
+            friction,
+            compaction,
+            ..
+        } = self;
+        let Some((_, pcfg, resilience, orch)) = session.as_mut() else {
+            notice(
+                events,
+                myriad_tui::NoticeLevel::Warn,
+                "no provider configured \u{2014} /login <provider> <key>",
+            );
+            return;
+        };
+
+        let mut prompt_override: Option<String> = None;
+
+        if input == "/orch" || input == "/orch status" {
+            notice(events, myriad_tui::NoticeLevel::Info, orch.status_report());
+            return;
+        }
+        if let Some(rest) = input.strip_prefix("/orch ") {
+            let sub = rest.trim();
+            let mut saved = SavedOrchConfig::load_default();
+            match sub {
+                "on" => {
+                    orch.set_enabled(true);
+                    orch.set_mode(Mode::Plan);
+                    saved.enabled = true;
+                    let _ = saved.save_default();
+                    status(events, orch, false);
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Info,
+                        format!("orchestrator enabled (Plan) — {}", orch_summary_label(orch).unwrap_or_default()),
+                    );
+                    return;
+                }
+                "off" => {
+                    orch.set_enabled(false);
+                    saved.enabled = false;
+                    let _ = saved.save_default();
+                    status(events, orch, false);
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Info,
+                        "orchestrator disabled — returned to normal agent mode",
+                    );
+                    return;
+                }
+                "toggle" => {
+                    if !orch.is_enabled() {
+                        orch.set_enabled(true);
+                        orch.set_mode(Mode::Plan);
+                        saved.enabled = true;
+                        let _ = saved.save_default();
+                    } else if orch.mode() == Mode::Plan {
+                        orch.approve_plan();
+                    } else {
+                        orch.set_mode(Mode::Plan);
+                    }
+                    status(events, orch, false);
+                    return;
+                }
+                "plan" => {
+                    orch.set_enabled(true);
+                    orch.set_mode(Mode::Plan);
+                    status(events, orch, false);
+                    return;
+                }
+                "exec" | "execute" => {
+                    orch.approve_plan();
+                    status(events, orch, false);
+                    return;
+                }
+                _ if sub.starts_with("planner ") => {
+                    let spec = sub.strip_prefix("planner ").unwrap_or("").trim();
+                    match resolve_model_slot(config, pcfg, catalog.as_slice(), resilience, spec) {
+                        Ok(slot) => {
+                            orch.set_planner(slot);
+                            saved.planner = Some(spec.to_string());
+                            let _ = saved.save_default();
+                            status(events, orch, false);
+                            notice(events, myriad_tui::NoticeLevel::Info, format!("planner → {spec}"));
+                        }
+                        Err(e) => notice(events, myriad_tui::NoticeLevel::Error, e.to_string()),
+                    }
+                    return;
+                }
+                _ if sub.starts_with("executor ") => {
+                    let spec = sub.strip_prefix("executor ").unwrap_or("").trim();
+                    match resolve_model_slot(config, pcfg, catalog.as_slice(), resilience, spec) {
+                        Ok(slot) => {
+                            orch.set_executor(slot);
+                            saved.executor = Some(spec.to_string());
+                            let _ = saved.save_default();
+                            status(events, orch, false);
+                            notice(events, myriad_tui::NoticeLevel::Info, format!("executor → {spec}"));
+                        }
+                        Err(e) => notice(events, myriad_tui::NoticeLevel::Error, e.to_string()),
+                    }
+                    return;
+                }
+                _ if sub.starts_with("models ") => {
+                    let mut parts = sub.strip_prefix("models ").unwrap_or("").split_whitespace();
+                    let (Some(p_spec), Some(e_spec)) = (parts.next(), parts.next()) else {
+                        notice(events, myriad_tui::NoticeLevel::Warn, "usage: /orch models <planner_spec> <executor_spec>");
+                        return;
+                    };
+                    match (
+                        resolve_model_slot(config, pcfg, catalog.as_slice(), resilience, p_spec),
+                        resolve_model_slot(config, pcfg, catalog.as_slice(), resilience, e_spec),
+                    ) {
+                        (Ok(p_slot), Ok(e_slot)) => {
+                            orch.set_planner(p_slot);
+                            orch.set_executor(e_slot);
+                            saved.planner = Some(p_spec.to_string());
+                            saved.executor = Some(e_spec.to_string());
+                            let _ = saved.save_default();
+                            status(events, orch, false);
+                            notice(events, myriad_tui::NoticeLevel::Info, format!("orch models → Plan: {p_spec} | Exec: {e_spec}"));
+                        }
+                        (Err(e), _) | (_, Err(e)) => notice(events, myriad_tui::NoticeLevel::Error, e.to_string()),
+                    }
+                    return;
+                }
+                goal => {
+                    orch.set_enabled(true);
+                    orch.set_mode(Mode::Plan);
+                    saved.enabled = true;
+                    let _ = saved.save_default();
+                    status(events, orch, false);
+                    prompt_override = Some(goal.to_string());
+                }
+            }
+        }
+
+        if input == "/swarm" || input.starts_with("/swarm ") || input == "/swarm-audit" || input.starts_with("/swarm-audit ") {
+            let (mode, goal) = if let Some(rest) = input.strip_prefix("/swarm-audit") {
+                (SwarmMode::Audit, rest.trim())
+            } else {
+                let raw = input.strip_prefix("/swarm").unwrap_or("").trim();
+                if let Some(rest) = raw.strip_prefix("audit")
+                    && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                {
+                    (SwarmMode::Audit, rest.trim())
+                } else {
+                    (SwarmMode::General, raw)
+                }
+            };
+            let is_git = cwd.join(".git").exists();
+            let in_plan = orch.is_enabled() && orch.mode() == Mode::Plan;
+            prompt_override = Some(build_swarm_directive(mode, goal, is_git, in_plan));
+        }
+
+        if prompt_override.is_none() {
+            match input {
+                "/execute" => {
+                    orch.approve_plan();
+                    status(events, orch, false);
+                    return;
+                }
+                "/plan" => {
+                    orch.set_mode(Mode::Plan);
+                    status(events, orch, false);
+                    return;
+                }
+                "/mode toggle" => {
+                    if orch.mode() == Mode::Plan {
+                        orch.approve_plan();
+                    } else {
+                        orch.set_mode(Mode::Plan);
+                    }
+                    status(events, orch, false);
+                    return;
+                }
+            "/mode" => {
+                notice(
+                    events,
+                    myriad_tui::NoticeLevel::Info,
+                    format!(
+                        "mode {} \u{00b7} steps {}/{} \u{00b7} failures {}/{} \u{00b7} session nodes {}",
+                        orch.mode(),
+                        orch.steps(),
+                        orch.guardrails().max_steps,
+                        orch.consecutive_failures(),
+                        orch.guardrails().max_consecutive_failures,
+                        orch.agent().session().len(),
+                    ),
+                );
+                return;
+            }
+            "/clear" => {
+                match orch.agent_mut().clear_history() {
+                    Ok(()) => notice(
+                        events,
+                        myriad_tui::NoticeLevel::Info,
+                        "conversation cleared (previous branches stay on disk)",
+                    ),
+                    Err(error) => notice(
+                        events,
+                        myriad_tui::NoticeLevel::Error,
+                        format!("clear failed: {error}"),
+                    ),
+                }
+                return;
+            }
+            "/refine-prompt" => {
+                let tuning = metrics.suggest_tuning(
+                    orch.guardrails().max_steps,
+                    orch.guardrails().max_consecutive_failures,
+                );
+                let patch = friction
+                    .propose_profile_patch("", 1)
+                    .unwrap_or_else(|| "no prompt friction recorded yet".into());
+                notice(
+                    events,
+                    myriad_tui::NoticeLevel::Info,
+                    format!("guardrail tuning: {:?}\n{patch}", tuning.reasons),
+                );
+                return;
+            }
+            "/compact" => {
+                let history = orch.agent().history();
+                let status = compaction.status(&history);
+                notice(
+                    events,
+                    myriad_tui::NoticeLevel::Info,
+                    format!(
+                        "compaction: {} visible / {} total messages \u{00b7} {} active folds \u{00b7} {} \u{2192} {} bytes",
+                        status.visible_messages,
+                        status.total_messages,
+                        status.active_folds,
+                        status.raw_bytes,
+                        status.projected_bytes
+                    ),
+                );
+                return;
+            }
+            "/models" | "/models --silent" => {
+                let silent = input == "/models --silent";
+                match pcfg.fetch_models(resilience).await {
+                    Ok(models) => {
+                        let listing = models
+                            .iter()
+                            .take(40)
+                            .map(|model| {
+                                format!(
+                                    "  {:<32} {:<18} {}",
+                                    model.id,
+                                    model.recommended_api.as_deref().unwrap_or("-"),
+                                    model
+                                        .context_limit
+                                        .map(|limit| format!("{}k", limit / 1000))
+                                        .unwrap_or_else(|| "-".into())
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let ids = models.iter().map(|model| model.id.clone()).collect();
+                        *catalog = models;
+                        let _ = events
+                            .send(myriad_tui::UiEvent::Catalog { models: ids });
+                        if !silent {
+                            notice(
+                                events,
+                                myriad_tui::NoticeLevel::Info,
+                                format!("{} models\n{listing}", catalog.len()),
+                            );
+                        }
+                    }
+                    Err(error) => notice(
+                        events,
+                        myriad_tui::NoticeLevel::Error,
+                        format!("model catalog failed: {error}"),
+                    ),
+                }
+                return;
+            }
+            _ => {}
+            }
+        }
+
+        if prompt_override.is_none()
+            && let Some(target_model) = input.strip_prefix("/model ")
+        {
+            let target_model = target_model.trim();
+            if target_model.is_empty() {
+                notice(
+                    events,
+                    myriad_tui::NoticeLevel::Warn,
+                    "usage: /model <id>",
+                );
+                return;
+            }
+            if catalog.is_empty()
+                && let Ok(models) = pcfg.fetch_models(resilience).await
+            {
+                *catalog = models;
+            }
+            match pcfg.build_for_model(target_model, catalog.as_slice(), resilience.clone()) {
+                Ok((provider, kind, endpoint)) => {
+                    orch.agent_mut().set_provider(Arc::from(provider));
+                    orch.agent_mut().set_model(target_model);
+                    status(events, orch, false);
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Info,
+                        format!("model \u{2192} {target_model} ({kind:?} @ {endpoint})"),
+                    );
+                }
+                Err(error) => notice(
+                    events,
+                    myriad_tui::NoticeLevel::Error,
+                    format!("model switch failed: {error}"),
+                ),
+            }
+            return;
+        }
+
+        if prompt_override.is_none() && input.starts_with('/') && !input.starts_with("/plan ") {
+            notice(
+                events,
+                myriad_tui::NoticeLevel::Warn,
+                format!("unknown command `{input}` \u{2014} /help lists everything"),
+            );
+            return;
+        }
+
+        let _ = events.send(myriad_tui::UiEvent::Status {
+            mode: None,
+            model: None,
+            provider: None,
+            busy: Some(true),
+        });
+        let _ = cancel.borrow_and_update();
+        let mut is_plan_prefix = prompt_override.is_none() && input.starts_with("/plan ");
+        let mut current_prompt = prompt_override.unwrap_or_else(|| input.to_string());
+
+        for handoff_round in 0..=2 {
+            let sink = events.clone();
+            let forward = move |event: AgentEvent| {
+                let _ = sink.send(myriad_tui::UiEvent::Turn(TurnEvent::from_agent(event)));
+            };
+            let outcome = tokio::select! {
+                _ = cancel.changed() => {
+                    notice(events, myriad_tui::NoticeLevel::Warn, "turn interrupted");
+                    status(events, orch, false);
+                    return;
+                }
+                res = async {
+                    if is_plan_prefix {
+                        let goal = current_prompt.strip_prefix("/plan ").unwrap_or(&current_prompt);
+                        orch.plan(goal.trim(), forward).await
+                    } else {
+                        orch.turn(&current_prompt, forward).await
+                    }
+                } => res,
+            };
+            metrics.turns += 1;
+
+            match outcome {
+                Ok(out) => {
+                    let _ = events.send(myriad_tui::UiEvent::Turn(TurnEvent::Usage {
+                        input_tokens: out.usage.input_tokens,
+                        output_tokens: out.usage.output_tokens,
+                    }));
+                    let _ = events.send(myriad_tui::UiEvent::Turn(TurnEvent::Done {
+                        stop_reason: stop_reason_label(&out.stop_reason),
+                    }));
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if message.contains("step limit") {
+                        metrics.step_rollbacks += 1;
+                    } else if message.contains("failure limit") {
+                        metrics.failure_rollbacks += 1;
+                        friction.record(FrictionKind::InvalidToolArgs);
+                    }
+                    let _ = events.send(myriad_tui::UiEvent::Turn(TurnEvent::Error { message }));
+                    break;
+                }
+            }
+
+            if orch.is_enabled()
+                && handoff_round < 2
+                && let Some(next_mode) = orch.take_last_handoff()
+            {
+                status(events, orch, true);
+                notice(
+                    events,
+                    myriad_tui::NoticeLevel::Info,
+                    format!("handoff \u{2192} {next_mode} ({})", orch.agent().model()),
+                );
+                current_prompt = match next_mode {
+                    Mode::Execute => "Plan approved. Execute the plan in order and verify each check.".into(),
+                    Mode::Plan => "Review the execution report above and provide an updated continuation plan or final answer.".into(),
+                };
+                is_plan_prefix = false;
+                continue;
+            }
+            break;
+        }
+        status(events, orch, false);
+    }
+}
+
+fn notice(
+    events: &tokio::sync::mpsc::UnboundedSender<myriad_tui::UiEvent>,
+    level: myriad_tui::NoticeLevel,
+    text: impl Into<String>,
+) {
+    let _ = events.send(myriad_tui::UiEvent::Notice {
+        level,
+        text: text.into(),
+    });
+}
+
+fn status(
+    events: &tokio::sync::mpsc::UnboundedSender<myriad_tui::UiEvent>,
+    orch: &Orchestrator,
+    busy: bool,
+) {
+    let _ = events.send(myriad_tui::UiEvent::Status {
+        mode: Some(orch_mode_label(orch)),
+        model: Some(orch.agent().model().to_string()),
+        provider: None,
+        busy: Some(busy),
+    });
+    let _ = events.send(myriad_tui::UiEvent::OrchSummary(orch_summary_label(orch)));
+}
+
+const TUI_HELP: &str = "\
+/agent [name]    switch primary agent prompt (Tab cycles A/B)
+/orch on|off|status|planner|executor|<goal>  vertical dual-model orchestrator
+/swarm <goal> | /swarm audit <goal>        parallel worktree swarm / Hunt->Refute->Verify
+/plan <goal>     read-only investigation, then hand off to Execute
+/execute         approve the plan and switch to Execute
+/mode            show mode and guardrail counters
+/model <id>      hot-swap the model (protocol auto-routed)
+/models          list the live model catalog
+/refine-prompt   propose evidence-backed prompt refinements
+/compact         show reversible compaction status
+/clear           reset the conversation (branches stay on disk)
+/login <p> <key> save an encrypted provider key
+/help            this help";
+
+async fn cmd_tui() -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("cannot determine working directory")?;
+    let config = Config::load_default()?;
+    let client = myriad_tui::DaemonClient::connect_default().ok();
+
+    let driver = Driver::new(config, cwd.clone());
+    let agent_names = driver.agent_names();
+    let active_agent = driver.active_agent_name();
+    let mut app = match &driver.session {
+        Some((provider, _, _, orch)) => {
+            let mut app = myriad_tui::App::new(cwd.display().to_string(), orch.agent().model());
+            app.provider = provider.clone();
+            app.mode = orch_mode_label(orch);
+            app.orch_summary = orch_summary_label(orch);
+            app
+        }
+        None => {
+            let mut app = myriad_tui::App::new(cwd.display().to_string(), "unconfigured");
+            app.mode = "execute".into();
+            app
+        }
+    };
+    app.agent_name = active_agent;
+    app.agents = agent_names;
+
+    let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
+    tokio::spawn(driver.run(command_rx, event_tx, cancel_rx));
+
+    tokio::task::block_in_place(move || {
+        myriad_tui::run(
+            app,
+            client,
+            myriad_tui::Session {
+                commands: command_tx,
+                events: event_rx,
+                cancel: cancel_tx,
+            },
+        )
+    })?;
+    Ok(())
+}
+
+async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
+    let mut port: u16 = 4848;
+    let mut explicit_port = false;
+    let mut open_browser = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" | "-p" => {
+                i += 1;
+                port = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("`--port` requires a port number"))?
+                    .parse()
+                    .context("invalid port number")?;
+                explicit_port = true;
+            }
+            "--no-open" => {
+                open_browser = false;
+            }
+            other => anyhow::bail!("unknown option for `web`: `{other}`"),
+        }
+        i += 1;
+    }
+
+    let cwd = std::env::current_dir().context("cannot determine working directory")?;
+    let config = Config::load_default()?;
+    let (orchestrator, provider_config, resilience) = match build_session(&config, &cwd) {
+        Ok((_name, pcfg, resilience, orch, _path)) => (Some(orch), Some(pcfg), resilience),
+        Err(error) => {
+            eprintln!(
+                "note: starting web hub without active provider ({error}); click Add key / Vault in the top bar to save a key"
+            );
+            (None, None, config.limits.resilience())
+        }
+    };
+
+    let state = Arc::new(tokio::sync::Mutex::new(myriad_web::WebState::new(
+        cwd,
+        orchestrator,
+        provider_config,
+        resilience,
+    )));
+    let (listener, bound_port) = myriad_web::bind_port(port, !explicit_port).await?;
+    if bound_port != port {
+        eprintln!("note: port {port} is busy, fell back to {bound_port}");
+    }
+    let url = format!("http://127.0.0.1:{bound_port}");
+    eprintln!("myriad web listening on {url}");
+    if open_browser {
+        open_in_browser(&url);
+    }
+    myriad_web::serve_listener(listener, state).await
+}
+
+fn open_in_browser(url: &str) {
+    use std::process::{Command, Stdio};
+
+    let mut candidates: Vec<(String, Vec<&str>)> = Vec::new();
+    if cfg!(target_os = "macos") {
+        candidates.push(("open".into(), vec![url]));
+    } else if cfg!(target_os = "windows") {
+        candidates.push(("cmd".into(), vec!["/C", "start", "", url]));
+    } else {
+        if let Ok(browser) = std::env::var("BROWSER")
+            && !browser.trim().is_empty()
+        {
+            candidates.push((browser, vec![url]));
+        }
+        candidates.push(("xdg-open".into(), vec![url]));
+        candidates.push(("gio".into(), vec!["open", url]));
+    }
+
+    for (cmd, args) in candidates {
+        if Command::new(&cmd)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return;
+        }
+    }
+    eprintln!("note: could not open browser automatically; open {url} manually");
+}
+
+fn cmd_auth(args: &[String]) -> anyhow::Result<()> {
+    let vault = myriad_core::CredentialVault::open_default();
+    match args.first().map(String::as_str) {
+        Some("list") | None => {
+            let names = vault.list()?;
+            if names.is_empty() {
+                println!("No credentials stored in encrypted vault.");
+            } else {
+                println!("Encrypted vault providers:");
+                for name in names {
+                    println!("  - {name}");
+                }
+            }
+            Ok(())
+        }
+        Some("set") => {
+            let provider = args
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("usage: myriad auth set <provider> [api_key]"))?;
+            let key = match args.get(2) {
+                Some(k) => k.clone(),
+                None => {
+                    print!("Enter API key for `{provider}`: ");
+                    std::io::stdout().flush()?;
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    line.trim().to_string()
+                }
+            };
+            anyhow::ensure!(!key.is_empty(), "API key cannot be empty");
+            vault.set(provider, &key)?;
+            println!("Saved encrypted key for `{provider}` in local vault.");
+            Ok(())
+        }
+        Some("remove" | "rm") => {
+            let provider = args
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("usage: myriad auth remove <provider>"))?;
+            if vault.remove(provider)? {
+                println!("Removed `{provider}` from encrypted vault.");
+            } else {
+                println!("No entry found for `{provider}`.");
+            }
+            Ok(())
+        }
+        Some(other) => anyhow::bail!("unknown `auth` subcommand `{other}` (expected: set, list, remove)"),
+    }
 }
 
 async fn cmd_models(args: &[String]) -> anyhow::Result<()> {
@@ -204,7 +1283,7 @@ async fn repl() -> anyhow::Result<()> {
             Err(error) => eprintln!("warning: {error}"),
         }
     }
-    if let Ok(rules) = std::fs::read_to_string(cwd.join("AGENTS.md")) {
+    if let Some(rules) = discover_project_rules(&cwd) {
         system_prompt = system_prompt.project_rules(rules);
     }
     system_prompt = system_prompt.dynamic(format!("Workspace: {}", cwd.display()));

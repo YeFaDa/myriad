@@ -22,6 +22,8 @@ pub struct ChatRequest {
     pub tools: Vec<ToolSpec>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// Optional thinking / reasoning effort (`off`, `low`, `medium`, `high`, `max`).
+    pub reasoning_effort: Option<String>,
     /// Stable per-session identifier used for gateway affinity & prompt caching.
     pub session_id: Option<String>,
 }

@@ -29,6 +29,7 @@ nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#gcc -c cargo test --workspace
 2. 严禁把任何真实 API Key / Token / 本地临时配置提交到仓库。
 3. 保护 Prompt Caching：静态系统提示词与工具 Schema 放前缀，动态状态（时间、Board Delta、`<plan_review>`）一律追加在末尾。
 4. 写代码前先读对应模块与 `HANDBOOK.md`，优先做小步、可测试的垂直改动。
+5. 前端（TUI / Web）统一消费 `myriad-core::stream::TurnEvent`，不要各自解析 `AgentEvent` 或自造事件形状；工具摘要、结果预览与内联 diff 由内核派生，两端只负责渲染。
 
 ---
 
@@ -50,3 +51,5 @@ nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#gcc -c cargo test --workspace
 | 长程上下文可逆折叠（ACP） | `/home/yz/refs/billion-context` | MIT + 署名条款 | `paper/` 论文、`kernel/` LSM 式分层增量压缩、`compress`/`decompress`/`search_context`/`acp_status` 四工具、96–99% 前缀缓存保活、`SESSION-IDENTITY.md` / `MESSAGE-IDENTITY.md` |
 | 垂直双模 Orchestrator 原型 | `/home/yz/opencode-agy-orchestrator` | MIT | 同会话 `Planner ↔ Executor` 状态机、三道硬护栏、`model:variant` 选择器、单测边界用例 |
 | 水平 Swarm 团队原型 | `/home/yz/opencode-ensemble` | MIT | Swarm Board 游标增量、`family.ts`、`playbook.ts` 轨迹提炼、`preserved/*` 分支保护、`Hunt → Refute → Verify` |
+| COUI 17 视觉设计语言 | `/home/yz/refs/coui` | Apache-2.0 | `coui17` 分支中性灰阶/表面层级、`container8` 半透明容器、圆角阶梯 (XS–XXL)、高斯模糊与亮暗双主题 Token |
+| Claude Code 双胞胎 TUI 范本 | `/home/yz/refs/kimi-code` | Apache-2.0 | 极简融底 TUI 视觉、欢迎卡片、斜杠/模型/登录弹层与终端交互节奏 |

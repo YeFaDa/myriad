@@ -11,6 +11,7 @@ pub mod playbook;
 pub mod runtime;
 pub mod scheduler;
 pub mod task;
+pub mod tool;
 pub mod verifier;
 pub mod worktree;
 
@@ -22,6 +23,7 @@ pub use playbook::{PlaybookEntry, PlaybookStore, TrajectoryRecord};
 pub use runtime::{SwarmRuntime, WorkerContext};
 pub use scheduler::{SchedulePolicy, ScheduleReport, Scheduler};
 pub use task::{Task, TaskGraph, TaskId, TaskStatus};
+pub use tool::{SwarmMode, SwarmTool, build_swarm_directive};
 pub use verifier::{CheckResult, CheckSpec, VerificationReport, Verifier};
 pub use worktree::{Worktree, WorktreePool};
 

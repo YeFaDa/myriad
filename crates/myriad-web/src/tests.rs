@@ -1,0 +1,665 @@
+//! Router, SSE and swarm-proxy tests — all without binding a TCP port.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use async_trait::async_trait;
+use myriad_core::agent::{Agent, AgentOptions};
+use myriad_core::orchestrator::{Guardrails, Orchestrator};
+use myriad_tools::{ToolContext, ToolRegistry};
+use myriad_wire::resilience::Resilience;
+use myriad_wire::{
+    ChatRequest, EventStream, Provider, Result as WireResult, StopReason, StreamEvent, Usage,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio::sync::Mutex;
+
+use crate::{WebState, dispatch};
+
+/// Provider that replays scripted event sequences.
+struct ScriptedProvider {
+    scripts: StdMutex<VecDeque<Vec<StreamEvent>>>,
+}
+
+#[async_trait]
+impl Provider for ScriptedProvider {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    async fn stream(&self, _request: ChatRequest) -> WireResult<EventStream> {
+        let events = self
+            .scripts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_default();
+        Ok(Box::pin(futures_util::stream::iter(
+            events.into_iter().map(Ok),
+        )))
+    }
+}
+
+fn orchestrator(scripts: Vec<Vec<StreamEvent>>, dir: &Path) -> Orchestrator {
+    let provider = Arc::new(ScriptedProvider {
+        scripts: StdMutex::new(scripts.into()),
+    });
+    let agent = Agent::new(
+        provider,
+        ToolRegistry::core(),
+        ToolContext::new(dir),
+        AgentOptions::new("test-model"),
+    );
+    Orchestrator::new(agent, Guardrails::default())
+}
+
+fn state(dir: &Path, orchestrator: Option<Orchestrator>) -> Arc<Mutex<WebState>> {
+    let mut state = WebState::new(dir, orchestrator, None, Resilience::new());
+    state.vault_dir = Some(dir.join("vault"));
+    state.socket_path = dir.join("myriadd.sock");
+    Arc::new(Mutex::new(state))
+}
+
+fn text_round(text: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::TextDelta { text: text.into() },
+        StreamEvent::Done {
+            stop_reason: StopReason::EndTurn,
+            usage: Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+            },
+        },
+    ]
+}
+
+fn tool_round(id: &str, name: &str, arguments: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::ToolCallStart {
+            id: id.into(),
+            name: name.into(),
+        },
+        StreamEvent::ToolCallDelta {
+            id: id.into(),
+            arguments_delta: arguments.into(),
+        },
+        StreamEvent::Done {
+            stop_reason: StopReason::ToolUse,
+            usage: Usage::default(),
+        },
+    ]
+}
+
+async fn call(
+    method: &str,
+    target: &str,
+    body: Value,
+    state: &Arc<Mutex<WebState>>,
+) -> (String, String, Value) {
+    let payload = serde_json::to_vec(&body).unwrap();
+    let (status, content_type, raw) = dispatch(method, target, &payload, state).await;
+    let value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status.to_string(), content_type.to_string(), value)
+}
+
+fn parse_sse(body: &str) -> Vec<Value> {
+    body.split("\n\n")
+        .filter(|frame| !frame.trim().is_empty())
+        .map(|frame| {
+            let data = frame
+                .strip_prefix("data: ")
+                .unwrap_or_else(|| panic!("frame must start with `data: `: {frame:?}"));
+            serde_json::from_str(data).expect("frame payload is JSON")
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// shell + status + optimize
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn serves_shell_assets_and_offline_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path(), None);
+
+    let (status, content_type, body) = dispatch("GET", "/", &[], &state).await;
+    assert_eq!(status, "200 OK");
+    assert!(content_type.contains("text/html"));
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("Myriad Hub"), "{html}");
+
+    let (status, content_type, body) = dispatch("GET", "/assets/app.css", &[], &state).await;
+    assert_eq!(status, "200 OK");
+    assert!(content_type.contains("text/css"));
+    assert!(!body.is_empty());
+
+    let (status, content_type, body) = dispatch("GET", "/assets/js/app.js", &[], &state).await;
+    assert_eq!(status, "200 OK");
+    assert!(content_type.contains("javascript"));
+    assert!(!body.is_empty());
+
+    let (status, _, body) = dispatch("GET", "/assets/js/nope.js", &[], &state).await;
+    assert_eq!(status, "404 Not Found");
+    assert!(!body.is_empty());
+
+    let (status, _, body) = dispatch("GET", "/api/status", &[], &state).await;
+    assert_eq!(status, "200 OK");
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["mode"], "offline");
+    assert_eq!(value["configured"], false);
+    assert_eq!(value["busy"], false);
+    assert!(value["workspace"].is_string());
+
+    let (status, _, _) = dispatch("GET", "/api/nope", &[], &state).await;
+    assert_eq!(status, "404 Not Found");
+}
+
+#[tokio::test]
+async fn optimize_reports_tuning_compaction_and_playbook() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path(), None);
+
+    let (status, _, value) = call("GET", "/api/optimize", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert!(value["tuning"]["suggested_max_steps"].is_number());
+    assert_eq!(value["compaction"]["active_folds"], 0);
+    assert_eq!(value["guardrails"]["max_steps"], 32);
+    assert!(value["friction"].as_array().unwrap().len() == 4);
+    assert_eq!(value["playbook"]["versions"], 0);
+    assert!(value["refine_prompt_patch"].is_null());
+}
+
+// ---------------------------------------------------------------------------
+// chat: blocking + SSE
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn blocking_chat_returns_reply_tools_and_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+    let orchestrator = orchestrator(
+        vec![
+            tool_round("c1", "Read", r#"{"path":"a.txt"}"#),
+            text_round("The file says hello."),
+        ],
+        dir.path(),
+    );
+    let state = state(dir.path(), Some(orchestrator));
+
+    let (status, _, value) = call(
+        "POST",
+        "/api/chat",
+        json!({ "message": "read a.txt" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["reply"], "The file says hello.");
+    assert_eq!(value["mode"], "execute");
+    assert_eq!(value["model"], "test-model");
+    assert_eq!(value["stop_reason"], "end_turn");
+    assert_eq!(value["usage"]["input_tokens"], 7);
+    assert_eq!(value["tools"][0], "Read -> ok (13 bytes)");
+
+    let (status, _, value) = call("POST", "/api/chat", json!({ "message": "  " }), &state).await;
+    assert_eq!(status, "400 Bad Request");
+    assert_eq!(value["error"], "empty message");
+}
+
+#[tokio::test]
+async fn streams_turn_events_over_sse() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+    let orchestrator = orchestrator(
+        vec![
+            tool_round("c1", "Read", r#"{"path":"a.txt"}"#),
+            text_round("done"),
+        ],
+        dir.path(),
+    );
+    let state = state(dir.path(), Some(orchestrator));
+
+    let payload = serde_json::to_vec(&json!({ "message": "read a.txt" })).unwrap();
+    let (status, content_type, body) =
+        dispatch("POST", "/api/chat/stream", &payload, &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(content_type, "text/event-stream");
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.ends_with("\n\n"), "stream must end with a frame break");
+
+    let events = parse_sse(&text);
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "mode",
+            "tool_started",
+            "tool_finished",
+            "text",
+            "usage",
+            "mode",
+            "done"
+        ],
+        "{events:?}"
+    );
+    assert_eq!(events[0]["mode"], "execute");
+    assert_eq!(events[1]["name"], "Read");
+    assert_eq!(events[1]["summary"], "Read(a.txt)");
+    assert_eq!(events[2]["is_error"], false);
+    assert!(events[2]["preview"].as_str().unwrap().contains("hello"));
+    assert_eq!(events[3]["text"], "done");
+    assert_eq!(events[4]["input_tokens"], 7);
+    assert_eq!(events[5]["mode"], "execute");
+    assert_eq!(events[6]["stop_reason"], "end_turn");
+}
+
+#[tokio::test]
+async fn plan_prefix_switches_mode_and_streams_diff_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let orchestrator = orchestrator(
+        vec![
+            tool_round(
+                "c1",
+                "Edit",
+                r#"{"path":"a.rs","old_string":"one\ntwo","new_string":"one\n2"}"#,
+            ),
+            text_round("planned"),
+        ],
+        dir.path(),
+    );
+    let state = state(dir.path(), Some(orchestrator));
+
+    let payload = serde_json::to_vec(&json!({ "message": "/plan fix a.rs" })).unwrap();
+    let (_, _, body) = dispatch("POST", "/api/chat/stream", &payload, &state).await;
+    let events = parse_sse(&String::from_utf8(body).unwrap());
+
+    assert_eq!(events[0]["type"], "mode");
+    assert_eq!(events[0]["mode"], "execute", "mode before the turn");
+    let started = events
+        .iter()
+        .find(|event| event["type"] == "tool_started")
+        .unwrap();
+    assert_eq!(started["summary"], "Edit(a.rs) +2 \u{2212}2");
+    let finished = events
+        .iter()
+        .find(|event| event["type"] == "tool_finished")
+        .unwrap();
+    assert_eq!(finished["is_error"], true, "write tools are blocked in plan mode");
+    let last_mode = events
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "mode")
+        .unwrap();
+    assert_eq!(last_mode["mode"], "plan", "plan() keeps plan mode");
+}
+
+#[tokio::test]
+async fn streaming_without_a_provider_reports_an_error_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path(), None);
+
+    let payload = serde_json::to_vec(&json!({ "message": "hello" })).unwrap();
+    let (status, content_type, body) =
+        dispatch("POST", "/api/chat/stream", &payload, &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(content_type, "text/event-stream");
+    let events = parse_sse(&String::from_utf8(body).unwrap());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "error");
+    assert!(events[0]["message"].as_str().unwrap().contains("no provider"));
+}
+
+// ---------------------------------------------------------------------------
+// sessions
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sessions_expose_branches_and_fork_moves_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let orchestrator = orchestrator(vec![text_round("first"), text_round("second")], dir.path());
+    let state = state(dir.path(), Some(orchestrator));
+
+    let (_, _, value) = call("GET", "/api/sessions", json!({}), &state).await;
+    assert_eq!(value["configured"], true);
+    assert_eq!(value["nodes"].as_array().unwrap().len(), 0, "empty session");
+    assert_eq!(value["branches"].as_array().unwrap().len(), 0);
+
+    call("POST", "/api/chat", json!({ "message": "hello" }), &state).await;
+
+    let (_, _, value) = call("GET", "/api/sessions", json!({}), &state).await;
+    let nodes = value["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2, "user + assistant: {value}");
+    assert_eq!(nodes[0]["role"], "user");
+    assert_eq!(nodes[0]["depth"], 0);
+    assert_eq!(nodes[1]["role"], "assistant");
+    assert_eq!(nodes[1]["active"], true);
+    let branches = value["branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0]["active"], true);
+    assert_eq!(branches[0]["label"], "hello");
+
+    let root = nodes[0]["id"].as_str().unwrap().to_string();
+    let (_, _, value) = call(
+        "POST",
+        "/api/session/fork",
+        json!({ "node_id": root.clone() }),
+        &state,
+    )
+    .await;
+    assert_eq!(value["cursor"], root, "cursor rewound to the root");
+    assert_eq!(value["branches"].as_array().unwrap().len(), 1);
+
+    let (status, _, value) = call(
+        "POST",
+        "/api/session/fork",
+        json!({ "node_id": "missing" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "400 Bad Request");
+    assert!(value["error"].as_str().unwrap().contains("unknown session node"));
+
+    let (status, _, value) = call("POST", "/api/session/clear", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["ok"], true);
+    let (_, _, value) = call("GET", "/api/sessions", json!({}), &state).await;
+    assert_eq!(value["cursor"], Value::Null);
+}
+
+#[tokio::test]
+async fn orch_switches_mode_and_reports_busy_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let orchestrator = orchestrator(vec![text_round("ok")], dir.path());
+    let state = state(dir.path(), Some(orchestrator));
+
+    let (status, _, value) = call("POST", "/api/orch", json!({ "mode": "plan" }), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["mode"], "plan");
+
+    let (status, _, value) = call("POST", "/api/orch", json!({ "mode": "bogus" }), &state).await;
+    assert_eq!(status, "400 Bad Request");
+    assert!(value["error"].as_str().unwrap().contains("unknown mode"));
+
+    let (status, _, value) = call(
+        "POST",
+        "/api/orch",
+        json!({ "model": "other-model" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "503 Service Unavailable", "no provider config: {value}");
+}
+
+// ---------------------------------------------------------------------------
+// swarm proxy
+// ---------------------------------------------------------------------------
+
+/// Minimal `myriadd` stand-in answering the JSON-RPC surface used by the hub.
+async fn fake_daemon(socket: PathBuf) -> tokio::task::JoinHandle<()> {
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    let method = request["method"].as_str().unwrap_or_default().to_string();
+                    let params = request["params"].clone();
+                    let response = match fake_result(&method, &params) {
+                        Ok(result) => json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "result": result,
+                        }),
+                        Err((code, message)) => json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": { "code": code, "message": message },
+                        }),
+                    };
+                    let _ = writer
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await;
+                    let _ = writer.flush().await;
+                }
+            });
+        }
+    })
+}
+
+fn fake_result(method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    let task_id = params["task_id"].as_str().unwrap_or_default();
+    Ok(match method {
+        "swarm.status" => json!({ "tasks": 1, "counts": { "running": 1 }, "ready": ["b"] }),
+        "task.list" => json!([{
+            "id": "a",
+            "title": "first",
+            "deps": [],
+            "status": "running",
+            "worker": "worker-a",
+            "worktree": "/tmp/wt",
+        }]),
+        "board.delta" => json!([
+            { "seq": 1, "kind": "task.added", "task_id": "a", "message": "first" },
+            { "seq": 2, "kind": "worker.spawned", "task_id": "a", "message": "branch worker/a" },
+        ]),
+        "swarm.log" if task_id == "missing" => {
+            return Err((-32000, format!("no worker for task `{task_id}`")));
+        }
+        "swarm.log" => json!({
+            "lines": ["line 1", "line 2"],
+            "model": "model-x",
+            "paused": false,
+        }),
+        "swarm.diff" => json!({ "diff": "--- a/x.rs\n+++ b/x.rs\n@@\n+hi\n" }),
+        "swarm.steer" => json!({ "delivered": true, "instruction": params["instruction"] }),
+        "swarm.pause" => json!({ "paused": true }),
+        "swarm.resume" => json!({ "resumed": true }),
+        "swarm.set_model" => json!({ "updated": true, "model": params["model"] }),
+        "swarm.kill" => json!({ "killed": task_id }),
+        "swarm.spawn" => json!({ "task_id": task_id, "branch": "worker/a" }),
+        "swarm.verify" => json!({
+            "passed": true,
+            "diff_non_empty": true,
+            "diff_stat": "1 file changed",
+            "checks": [],
+        }),
+        "task.add" => json!({ "id": params["id"] }),
+        "task.transition" => json!({ "id": params["id"], "status": params["status"] }),
+        other => return Err((-32601, format!("method not found: {other}"))),
+    })
+}
+
+#[tokio::test]
+async fn swarm_proxy_endpoints_talk_to_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path(), None);
+    let socket = state.lock().await.socket_path.clone();
+    let daemon = fake_daemon(socket).await;
+
+    // snapshot: tasks + counts + board delta + cursor
+    let (status, _, value) = call("GET", "/api/swarm/snapshot?since=0", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["connected"], true);
+    assert_eq!(value["tasks"][0]["id"], "a");
+    assert_eq!(value["counts"]["running"], 1);
+    assert_eq!(value["ready"][0], "b");
+    assert_eq!(value["events"].as_array().unwrap().len(), 2);
+    assert_eq!(value["cursor"], 2);
+
+    // log + diff
+    let (status, _, value) = call(
+        "GET",
+        "/api/swarm/worker/a/log?since=1",
+        json!({}),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(value["next"], 3);
+    assert_eq!(value["model"], "model-x");
+    assert_eq!(value["paused"], false);
+
+    let (status, _, value) = call("GET", "/api/swarm/worker/a/diff", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert!(value["diff"].as_str().unwrap().contains("+hi"));
+
+    // actions
+    let (status, _, value) = call(
+        "POST",
+        "/api/swarm/worker/a/steer",
+        json!({ "instruction": "focus on tests" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["result"]["delivered"], true);
+
+    for (action, expected) in [
+        ("pause", "paused"),
+        ("resume", "resumed"),
+        ("kill", "killed"),
+    ] {
+        let (status, _, value) = call(
+            "POST",
+            &format!("/api/swarm/worker/a/{action}"),
+            json!({}),
+            &state,
+        )
+        .await;
+        assert_eq!(status, "200 OK", "{action}");
+        assert!(value["result"][expected].is_string() || value["result"][expected].is_boolean());
+    }
+
+    let (status, _, value) = call(
+        "POST",
+        "/api/swarm/worker/a/model",
+        json!({ "model": "model-y" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["result"]["model"], "model-y");
+
+    let (status, _, value) = call(
+        "POST",
+        "/api/swarm/worker/a/verify",
+        json!({ "target": "main" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["result"]["passed"], true);
+
+    let (status, _, value) = call(
+        "POST",
+        "/api/swarm/worker/a/spawn",
+        json!({ "command": "cargo test" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["result"]["branch"], "worker/a");
+
+    let (status, _, value) = call(
+        "POST",
+        "/api/swarm/task",
+        json!({ "id": "b", "title": "second", "deps": ["a"] }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["id"], "b");
+
+    // daemon-side errors surface as 502 with the daemon message
+    let (status, _, value) = call(
+        "GET",
+        "/api/swarm/worker/missing/log",
+        json!({}),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "502 Bad Gateway");
+    assert!(value["error"].as_str().unwrap().contains("no worker"));
+
+    // validation happens before the socket call
+    let (status, _, value) = call("POST", "/api/swarm/worker/a/steer", json!({}), &state).await;
+    assert_eq!(status, "400 Bad Request");
+    assert!(value["error"].as_str().unwrap().contains("instruction"));
+
+    let (status, _, _) = call("POST", "/api/swarm/worker/a/nope", json!({}), &state).await;
+    assert_eq!(status, "404 Not Found");
+
+    daemon.abort();
+}
+
+#[tokio::test]
+async fn swarm_reports_offline_when_the_daemon_is_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path(), None);
+
+    let (status, _, value) = call("GET", "/api/swarm/snapshot", json!({}), &state).await;
+    assert_eq!(status, "200 OK", "offline must not be an error page");
+    assert_eq!(value["connected"], false);
+    assert_eq!(value["tasks"].as_array().unwrap().len(), 0);
+    assert!(value["error"].as_str().unwrap().contains("myriadd"));
+
+    let (status, _, value) = call("POST", "/api/swarm/worker/a/pause", json!({}), &state).await;
+    assert_eq!(status, "503 Service Unavailable");
+    assert_eq!(value["connected"], false);
+
+    let (_, _, value) = call("GET", "/api/swarm", json!({}), &state).await;
+    assert_eq!(value["connected"], false);
+}
+
+// ---------------------------------------------------------------------------
+// compaction
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn compaction_fold_and_unfold_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let orchestrator = orchestrator(vec![text_round("ok")], dir.path());
+    let state = state(dir.path(), Some(orchestrator));
+
+    call("POST", "/api/chat", json!({ "message": "hello" }), &state).await;
+
+    let (status, _, value) = call(
+        "POST",
+        "/api/compaction/fold",
+        json!({ "start": 0, "end": 1, "summary": "greeting" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["fold_id"], "f0001");
+    assert_eq!(value["compaction"]["active_folds"], 1);
+
+    let (status, _, value) = call(
+        "POST",
+        "/api/compaction/unfold",
+        json!({ "fold_id": "f0001" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["compaction"]["active_folds"], 0);
+
+    let (status, _, _) = call(
+        "POST",
+        "/api/compaction/fold",
+        json!({ "start": 0, "end": 99 }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "400 Bad Request");
+}

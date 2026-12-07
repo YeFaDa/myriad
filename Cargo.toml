@@ -16,6 +16,7 @@ myriad-core = { path = "crates/myriad-core" }
 myriad-swarm = { path = "crates/myriad-swarm" }
 myriad-daemon = { path = "crates/myriad-daemon" }
 myriad-tui = { path = "crates/myriad-tui" }
+myriad-web = { path = "crates/myriad-web" }
 myriad-cli = { path = "crates/myriad-cli" }
 
 # async runtime

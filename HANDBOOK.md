@@ -25,9 +25,9 @@
 ```text
 +-------------------------------------------------------------------+
 | L3: 无状态前端层 (Clients via JSON-RPC 2.0 / WebSocket)            |
-|  - myriad-tui (ratatui 单兵视图 + Swarm 看板 + 单 Worker 实时流)    |
+|  - myriad-tui (ratatui 流式对话终端 + 可折叠 Swarm 侧栏 + Worker 检查器) |
 |  - myriad-cli (无头批处理 / 脚本触发 / 监控命令)                    |
-|  - myriad-web (可选：轻量多 Agent 看板与 Diff 审查界面)             |
+|  - myriad-web (桌面级 Web Hub：SSE 流式对话 + Swarm 控制 + Diff 审查) |
 +-------------------------------------------------------------------+
                                  │ Unix Socket / stdio (JSON-RPC 2.0)
                                  ▼
@@ -108,6 +108,13 @@
 - 核心对象：`swarm` → `worker` → `thread` → `turn` → `item`（text / thinking / tool_call / tool_result / diff / mailbox_event）。
 - 支持客户端随时 `attach` / `detach` 到任意正在后台运行的 Swarm，断开终端不影响任务执行。
 
+### 3.6 前端事件契约（TurnEvent — TUI 与 Web 共用）
+前端**不直接消费** `AgentEvent`，而是消费 `myriad-core::stream::TurnEvent`：
+- 事件集：`Thinking` / `Text` / `ToolStarted{id,name,summary,arguments}` / `ToolFinished{id,name,summary,is_error,preview,diff,bytes}` / `Mode` / `Usage` / `Done` / `Error`，`serde` 以 `type` 字段打标（Web 直接作为 SSE `data:` 帧）。
+- 内核统一派生 UI 数据：`tool_summary()` 产出 `Edit(path) +3 −1` 这类一行摘要，`result_preview()` 产出有界结果预览，`tool_diff()` 基于 `Edit`/`Write` 的参数用 LCS 生成真实行级 diff（因此**工具结果还没回读，前端已经能显示改动**）。
+- 驱动层（CLI 会话任务 / Web SSE 处理器）负责补齐 `Mode` / `Usage` / `Done` / `Error` 等生命周期事件。
+- 好处：两端渲染同一份事件流，任何一端新增能力都不会与内核脱节。
+
 ---
 
 ## 4. 推荐 Rust Workspace 目录结构
@@ -173,7 +180,8 @@ myriad/
 - [x] 端到端验证目标场景：**强模型拆解规划 → 3 个 DeepSeek Worker 在独立 Worktree 并行编码 → Verifier 跑测试并交叉审查 → 自动合并主分支**。
 
 ### Phase 3：极客 TUI 看板、OS 沙箱与生态扩展（第 6–7 周）
-- [x] 用 `ratatui` 打造 `myriad-tui`：Workers 列表、Swarm Board 游标增量、Token Budget 仪表盘、实时 Worker 日志流与语法高亮 Diff（自动拉取选中 Worker Diff + 回车提交任务）、快捷键一键切入任意 Worker 插话/暂停/换模型。
+- [x] 用 `ratatui` 打造 `myriad-tui`：**流式对话优先终端**（参考 pi / Claude Code 形态）——顶部状态条（workspace / PLAN·EXECUTE / 模型 / token）、流式 transcript（thinking 折叠、工具调用卡片 `● Edit(path) +3 −1`、内联彩色 diff、Markdown 渲染）、可折叠 Swarm 侧栏（任务列表 + Board 游标增量 + 单 Worker 检查器：worktree diff + 实时流 + steer/pause/model/verify/kill）、斜杠命令补全与历史回溯、按 `unicode-width` 处理中文双宽换行。
+  - 架构：TUI 是纯视图，键盘 → `Effect`，会话驱动（异步任务）与 `myriadd` → `UiEvent`；UI 循环不再被一次 turn 阻塞，token 边生成边渲染。
 - [x] 集成 Linux `Landlock` 沙箱与 `PreToolUse` Hooks（并已接通 `config.toml` 配置项）。
 - [x] 接入 MCP Client 与按需 LSP 诊断（`Write`/`Edit` 后自动附加诊断）。
 
@@ -182,7 +190,8 @@ myriad/
 - [x] **原生可逆分层 Compaction（借鉴 ACP 思路）**：基于 JSONL Session Tree 的 LSM 式渐进折叠（保留 `tool_call/result` 原子对保护），提供 `fold` / `unfold` / `search` / `status` / `project` 无损回溯（`myriad-core::compaction`）。
 - [x] **三线指标驱动的自优化闭环**：Orchestrator 护栏参数自动调优 + Playbook 版本持久化与回滚 + **`/refine-prompt`** 违纪摩擦最小补丁生成（`myriad-swarm::playbook` & `myriad-core::optimizer`）。
 - [x] 增强 Cyber 安全研究工作流（`Hunt → Refute → Verify` 三阶段审计 DAG 模板与误报过滤，`myriad-swarm::cyber`）。
-- [ ] 可选：轻量 Web Swarm 看板；以及外部 CLI Worker Adapter（按需把 Claude Code / Codex / OpenCode 纳管为异构 Worker）。
+- [x] **桌面级 Web Hub（`myriad web`）**：标题栏 + 左栏（Sessions / Agents / Vault）+ 对话画布 + 右侧审查面板（Diff / Log / Board / Optimize / Compaction）；`POST /api/chat/stream` 以 SSE 真流式推送 `TurnEvent`；Swarm 全量控制经 REST 代理到 `myriadd`（steer / pause / resume / kill / model / verify / spawn / task）。离线（无 provider / 无 myriadd）时保持完整外壳与可操作状态。
+- [ ] 可选：外部 CLI Worker Adapter（按需把 Claude Code / Codex / OpenCode 纳管为异构 Worker）。
 
 ---
 

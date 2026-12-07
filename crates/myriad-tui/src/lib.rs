@@ -1,18 +1,25 @@
 //! Terminal UI for Myriad.
 //!
-//! The TUI is a stateless client view: a worker board on the left, the
-//! selected worker's live stream on the right, the swarm board and an input
-//! line below. State handling and rendering are separated so they can be
-//! unit-tested without a terminal.
+//! The TUI is a stateless view over two event sources: the async session
+//! driver (streaming turn events) and `myriadd` (swarm board, worker streams
+//! and worktree diffs). Keys become [`Effect`]s, events update [`App`], and
+//! rendering is a pure function of that state, so every rule is unit-testable
+//! without a terminal.
 
 pub mod app;
 pub mod client;
 pub mod diff;
+pub mod markdown;
 pub mod render;
 pub mod run;
+pub mod theme;
+pub mod wrap;
 
-pub use app::{App, AppAction, UiKey, WorkerStatus, WorkerView};
-pub use client::DaemonClient;
-pub use run::run;
+pub use app::{
+    App, COMMANDS, Effect, FilePicker, Focus, Input, Item, LOGIN_PROVIDERS, Modal, NoticeLevel,
+    Palette, Rail, ToolState, UiEvent, UiKey, WorkerStatus, WorkerView,
+};
+pub use client::{DaemonClient, WorkerLogUpdate};
+pub use run::{Session, run};
 
 pub const CRATE_NAME: &str = "myriad-tui";

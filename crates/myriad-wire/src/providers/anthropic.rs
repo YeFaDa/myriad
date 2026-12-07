@@ -242,6 +242,22 @@ pub fn build_body(request: &ChatRequest) -> Value {
     if let Some(system) = &request.system {
         body["system"] = json!(system);
     }
+    if let Some(effort) = &request.reasoning_effort
+        && !effort.eq_ignore_ascii_case("off")
+    {
+        let budget = match effort.to_ascii_lowercase().as_str() {
+            "low" => 4096u32,
+            "medium" => 10240,
+            "high" => 24576,
+            "max" => 32768,
+            _ => 10240,
+        };
+        body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+        let current_max = body["max_tokens"].as_u64().unwrap_or(0) as u32;
+        if current_max <= budget {
+            body["max_tokens"] = json!(budget + 2048);
+        }
+    }
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
     }
@@ -465,6 +481,7 @@ mod tests {
             tools: vec![],
             max_tokens: None,
             temperature: Some(0.2),
+            reasoning_effort: None,
             session_id: None,
         };
         let body = build_body(&request);
@@ -514,6 +531,7 @@ mod tests {
             tools: vec![],
             max_tokens: None,
             temperature: None,
+            reasoning_effort: Some("high".into()),
             session_id: None,
         };
         let body = build_body(&request);
@@ -521,5 +539,8 @@ mod tests {
         assert_eq!(messages.len(), 3, "user, assistant, merged tool results");
         assert_eq!(messages[2]["role"], "user");
         assert_eq!(messages[2]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["budget_tokens"], 24576);
+        assert!(body["max_tokens"].as_u64().unwrap() > 24576);
     }
 }

@@ -1,0 +1,113 @@
+// Thin fetch layer over the Myriad web API plus the SSE turn client.
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
+
+async function request(path, options = {}) {
+  const response = await fetch(path, options);
+  const text = await response.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { raw: text };
+    }
+  }
+  if (!response.ok) {
+    const message =
+      (data && (data.error || data.message)) || `${response.status} ${response.statusText}`;
+    const error = new Error(message);
+    error.status = response.status;
+    error.data = data;
+    throw error;
+  }
+  return data;
+}
+
+const post = (path, body) =>
+  request(path, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify(body ?? {}),
+  });
+
+export const api = {
+  status: () => request('/api/status'),
+  models: () => request('/api/models'),
+  orch: (body) => post('/api/orch', body),
+  auth: (provider, apiKey) => post('/api/auth', { provider, api_key: apiKey }),
+  vaultRemove: (provider) => post('/api/vault/remove', { provider }),
+
+  sessions: () => request('/api/sessions'),
+  fork: (nodeId) => post('/api/session/fork', { node_id: nodeId }),
+  clearSession: () => post('/api/session/clear', {}),
+
+  swarmSnapshot: (since = 0) => request(`/api/swarm/snapshot?since=${since}`),
+  taskAdd: (id, title, deps = []) => post('/api/swarm/task', { id, title, deps }),
+  taskTransition: (id, status) => post(`/api/swarm/task/${encodeURIComponent(id)}/transition`, { status }),
+  workerLog: (id, since = 0) =>
+    request(`/api/swarm/worker/${encodeURIComponent(id)}/log?since=${since}`),
+  workerDiff: (id) => request(`/api/swarm/worker/${encodeURIComponent(id)}/diff`),
+  workerAction: (id, action, body = {}) =>
+    post(`/api/swarm/worker/${encodeURIComponent(id)}/${action}`, body),
+
+  optimize: () => request('/api/optimize'),
+  fold: (start, end, summary) => post('/api/compaction/fold', { start, end, summary }),
+  unfold: (foldId) => post('/api/compaction/unfold', { fold_id: foldId }),
+};
+
+/**
+ * Stream one orchestrator turn.
+ *
+ * `POST /api/chat/stream` answers with `text/event-stream`; every frame is a
+ * single `data: {json TurnEvent}` line. Frames are decoded incrementally so
+ * partial TCP reads never split an event.
+ */
+export async function streamTurn(message, onEvent, signal) {
+  const response = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ message }),
+    signal,
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    let message = `${response.status} ${response.statusText}`;
+    try {
+      const data = JSON.parse(text);
+      if (data && data.error) message = data.error;
+    } catch {
+      /* keep the status line */
+    }
+    throw new Error(message);
+  }
+  if (!response.body) throw new Error('streaming is not supported by this browser');
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary >= 0) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      const payload = frame
+        .split('\n')
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trim())
+        .join('\n');
+      if (payload) {
+        try {
+          onEvent(JSON.parse(payload));
+        } catch (error) {
+          console.warn('skipping malformed SSE frame', payload, error);
+        }
+      }
+      boundary = buffer.indexOf('\n\n');
+    }
+  }
+}

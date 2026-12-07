@@ -117,14 +117,69 @@ impl ProviderConfig {
         })
     }
 
-    /// Read the API key from the configured environment variable.
+    /// Read the API key: encrypted local vault first, then environment variable.
     pub fn api_key(&self) -> anyhow::Result<String> {
+        let inferred = if self.base_url.contains("opencode.ai") {
+            Some("opencode-go")
+        } else if self.base_url.contains("deepseek.com") {
+            Some("deepseek")
+        } else if self.base_url.contains("anthropic.com") {
+            Some("anthropic")
+        } else {
+            None
+        };
+        self.api_key_for(inferred)
+    }
+
+    /// Read the API key for `provider_name`: checks encrypted [`crate::vault::CredentialVault`]
+    /// first (by provider name or `api_key_env`), then falls back to `std::env::var`.
+    pub fn api_key_for(&self, provider_name: Option<&str>) -> anyhow::Result<String> {
+        let vault = crate::vault::CredentialVault::open_default();
+        if let Some(name) = provider_name
+            && let Ok(Some(key)) = vault.get(name)
+        {
+            return Ok(key);
+        }
+        if !self.api_key_env.is_empty()
+            && let Ok(Some(key)) = vault.get(&self.api_key_env)
+        {
+            return Ok(key);
+        }
         std::env::var(&self.api_key_env).map_err(|_| {
+            let hint = provider_name.unwrap_or(&self.api_key_env);
             anyhow::anyhow!(
-                "missing API key: set the `{}` environment variable",
+                "missing API key for `{hint}`: run `myriad auth set {hint}` (encrypted vault) or set `{}`",
                 self.api_key_env
             )
         })
+    }
+
+    /// Built-in zero-config provider presets (`opencode-go`, `deepseek`, `anthropic`).
+    pub fn preset(name: &str) -> Option<Self> {
+        match name {
+            "opencode-go" | "opencode" => Some(Self {
+                kind: ProviderKind::OpenAi,
+                base_url: "https://opencode.ai/zen/go/v1/".into(),
+                api_key_env: "OPENCODE_API_KEY".into(),
+                model: "deepseek-v4.1-flash".into(),
+                headers: BTreeMap::new(),
+            }),
+            "deepseek" => Some(Self {
+                kind: ProviderKind::OpenAi,
+                base_url: "https://api.deepseek.com".into(),
+                api_key_env: "DEEPSEEK_API_KEY".into(),
+                model: "deepseek-chat".into(),
+                headers: BTreeMap::new(),
+            }),
+            "anthropic" => Some(Self {
+                kind: ProviderKind::Anthropic,
+                base_url: "https://api.anthropic.com".into(),
+                api_key_env: "ANTHROPIC_API_KEY".into(),
+                model: "claude-sonnet-4-5".into(),
+                headers: BTreeMap::new(),
+            }),
+            _ => None,
+        }
     }
 
     /// Fetch the live model catalog from this provider's `/models` endpoint.
@@ -278,6 +333,26 @@ impl Config {
     /// Load from the default path.
     pub fn load_default() -> anyhow::Result<Self> {
         Self::load(Self::default_path())
+    }
+
+    /// Resolve the provider entry to use: configured default, else the only
+    /// entry, else a built-in preset backed by a key in the encrypted vault.
+    pub fn selected_provider_or_preset(&self) -> anyhow::Result<(String, ProviderConfig)> {
+        if let Ok((name, cfg)) = self.selected_provider() {
+            return Ok((name.to_string(), cfg.clone()));
+        }
+        let vault = crate::vault::CredentialVault::open_default();
+        for preset_name in ["opencode-go", "deepseek", "anthropic"] {
+            if let Ok(Some(_)) = vault.get(preset_name)
+                && let Some(cfg) = ProviderConfig::preset(preset_name)
+            {
+                return Ok((preset_name.to_string(), cfg));
+            }
+        }
+        anyhow::bail!(
+            "no provider configured: run `myriad auth set opencode-go` (or deepseek/anthropic), or configure `{}`",
+            Self::default_path().display()
+        )
     }
 
     /// Resolve the provider entry to use: configured default, else the only

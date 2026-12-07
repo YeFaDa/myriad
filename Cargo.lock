@@ -899,6 +899,7 @@ dependencies = [
  "myriad-swarm",
  "myriad-tools",
  "myriad-tui",
+ "myriad-web",
  "myriad-wire",
  "serde_json",
  "tokio",
@@ -910,9 +911,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "futures-util",
  "myriad-tools",
  "myriad-wire",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -982,6 +985,25 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "myriad-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "myriad-core",
+ "myriad-swarm",
+ "myriad-tools",
+ "myriad-wire",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

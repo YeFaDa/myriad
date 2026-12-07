@@ -22,7 +22,10 @@ impl Tool for EnterPlanMode {
             description: "Pause execution and hand control back for review or re-planning when blocked, after repeated failures, or when a decision is needed.".into(),
             input_schema: json!({
                 "type": "object",
-                "properties": { "reason": { "type": "string", "description": "Why re-planning is needed." } },
+                "properties": {
+                    "reason": { "type": "string", "description": "Why re-planning is needed (or handoff status report)." },
+                    "report": { "type": "string", "description": "Optional status report of what succeeded, what failed, and what remains." }
+                },
                 "required": ["reason"]
             }),
         }
@@ -32,6 +35,7 @@ impl Tool for EnterPlanMode {
         let reason = input
             .get("reason")
             .and_then(Value::as_str)
+            .or_else(|| input.get("report").and_then(Value::as_str))
             .unwrap_or("unspecified");
         ToolResult::ok(format!("plan mode requested: {reason}"))
     }

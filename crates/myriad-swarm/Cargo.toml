@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 myriad-core.workspace = true
+myriad-tools.workspace = true
+myriad-wire.workspace = true
+async-trait.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -16,7 +19,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-myriad-wire.workspace = true
-myriad-tools.workspace = true
-async-trait.workspace = true
 futures-util.workspace = true

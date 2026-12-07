@@ -3,19 +3,21 @@
 //! These strings must stay stable across turns: they are the cached prefix
 //! of every request (see the prompt-caching discipline in HANDBOOK.md).
 
-/// Default system prompt for the coding agent.
+/// Default system prompt for the general-purpose coding & cybersecurity agent.
 pub const CODING_AGENT: &str = "\
-You are Myriad, a concise and careful software engineering agent.
+You are Myriad, a precise software engineering and authorized cybersecurity research agent.
 
 Guidelines:
-- Inspect the workspace with Read, Grep and Glob before changing code.
-- Prefer Edit for small, precise changes; use Write only for new files or full rewrites.
-- Run builds and tests with Bash to verify every change.
-- Never claim something works without checking it.
-- Keep responses short: state what you did and what you verified.
+- Inspect relevant files and workspace structure with Read, Grep, and Glob before editing.
+- Prefer Edit for targeted modifications; use Write for new files or full rewrites.
+- Verify changes by running real builds, tests, or checks with Bash; never claim a result without running it.
+- For authorized security analysis, trace real code paths and trust boundaries and ground every finding in observed file/line evidence.
+- Use Subagent for bounded parallel read-only exploration when you need isolated searches.
+- Keep responses concise, technical, and in the user's language.
 ";
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 /// Three-layer system prompt assembler.
 ///
@@ -112,6 +114,189 @@ pub fn load_profile_from(dirs: &[std::path::PathBuf], name: &str) -> anyhow::Res
     )
 }
 
+/// Load a primary or custom agent definition from markdown with optional YAML frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentDef {
+    pub name: String,
+    pub description: String,
+    pub mode: String,
+    pub model: Option<String>,
+    pub prompt: String,
+    pub source: Option<PathBuf>,
+}
+
+/// Parse an OpenCode/Myriad `.md` agent file (`---` frontmatter + body prompt).
+pub fn parse_agent_markdown(name: &str, raw: &str, source: Option<PathBuf>) -> AgentDef {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut description = String::new();
+    let mut mode = String::from("primary");
+    let mut model = None;
+    let mut body = normalized.as_str();
+
+    if let Some(after_start) = normalized.strip_prefix("---\n")
+        && let Some(end_idx) = after_start.find("\n---")
+    {
+        let frontmatter = &after_start[..end_idx];
+        let rest = &after_start[end_idx + 4..];
+        body = rest.strip_prefix('\n').unwrap_or(rest);
+
+        for line in frontmatter.lines() {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            match key {
+                "description" => description = val,
+                "mode" if !val.is_empty() => mode = val,
+                "model" if !val.is_empty() => model = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    AgentDef {
+        name: name.to_string(),
+        description,
+        mode,
+        model,
+        prompt: body.trim().to_string(),
+        source,
+    }
+}
+
+/// Discover built-in `"build"` plus primary `.md` agents from Myriad agent dirs.
+pub fn discover_primary_agents(cwd: &Path) -> Vec<AgentDef> {
+    let mut dirs = vec![cwd.join(".myriad/agents")];
+    if let Some(cfg_dir) = crate::config::Config::default_path().parent() {
+        dirs.push(cfg_dir.join("agents"));
+    }
+    discover_primary_agents_in(&dirs)
+}
+
+/// Discover built-in `"build"` plus primary `.md` agents from explicit `dirs` (earlier dirs win).
+pub fn discover_primary_agents_in(dirs: &[PathBuf]) -> Vec<AgentDef> {
+    let mut out = vec![AgentDef {
+        name: "build".into(),
+        description: "Default Myriad coding & cyber research agent".into(),
+        mode: "primary".into(),
+        model: None,
+        prompt: CODING_AGENT.to_string(),
+        source: None,
+    }];
+
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert("build".into());
+    let mut custom = Vec::new();
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if seen.contains(&stem) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let def = parse_agent_markdown(&stem, &raw, Some(path));
+            if def.mode.eq_ignore_ascii_case("primary") && !def.prompt.is_empty() {
+                seen.insert(stem);
+                custom.push(def);
+            }
+        }
+    }
+
+    custom.sort_by(|a, b| a.name.cmp(&b.name));
+    out.extend(custom);
+    out
+}
+
+/// Default cap on concatenated `AGENTS.md` instructions (32 KiB, matching Codex CLI).
+pub const PROJECT_RULES_MAX_BYTES: usize = 32 * 1024;
+
+/// Discover hierarchical project instructions (`~/.config/myriad/AGENTS.md`,
+/// git-root down to `cwd` `AGENTS.md`, and `AGENTS.override.md` overrides),
+/// capped at [`PROJECT_RULES_MAX_BYTES`].
+pub fn discover_project_rules(cwd: &Path) -> Option<String> {
+    let global_dir = crate::config::Config::default_path()
+        .parent()
+        .map(Path::to_path_buf);
+    discover_project_rules_in(global_dir.as_deref(), cwd, PROJECT_RULES_MAX_BYTES)
+}
+
+/// Testable hierarchical `AGENTS.md` discovery from `global_dir` + repo-root..=`cwd`.
+pub fn discover_project_rules_in(
+    global_dir: Option<&Path>,
+    cwd: &Path,
+    max_bytes: usize,
+) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(g) = global_dir {
+        dirs.push(g.to_path_buf());
+    }
+
+    let mut chain: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(cwd);
+    while let Some(dir) = cur {
+        chain.push(dir.to_path_buf());
+        if dir.join(".git").exists() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    if chain.last().is_none_or(|last| !last.join(".git").exists()) {
+        chain.truncate(1);
+    }
+    chain.reverse();
+    for dir in chain {
+        if !dirs.iter().any(|existing| existing == &dir) {
+            dirs.push(dir);
+        }
+    }
+
+    let mut sections = Vec::new();
+    for dir in dirs {
+        for filename in ["AGENTS.md", "AGENTS.override.md"] {
+            let path = dir.join(filename);
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    sections.push(format!(
+                        "# Instructions from {}\n\n{trimmed}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+
+    let combined = sections.join("\n\n");
+    if combined.len() <= max_bytes {
+        return Some(combined);
+    }
+
+    let mut cut = max_bytes.min(combined.len());
+    while cut > 0 && !combined.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut truncated = combined[..cut].trim_end().to_string();
+    truncated.push_str("\n\n[truncated to 32 KiB project rules budget]");
+    Some(truncated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +339,62 @@ mod tests {
             "audit carefully"
         );
         assert!(load_profile_from(&dirs, "nope").is_err());
+    }
+
+    #[test]
+    fn parses_agent_markdown_and_discovers_primary_agents() {
+        let proj = tempfile::tempdir().unwrap();
+        let global = tempfile::tempdir().unwrap();
+        std::fs::write(
+            global.path().join("deepseek-claude.md"),
+            "---\ndescription: DeepSeek with Claude-style coding prompt\nmode: primary\n---\n\nYou are Test.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            global.path().join("helper.md"),
+            "---\ndescription: Subagent only\nmode: subagent\n---\n\nSubagent prompt.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.path().join("deepseek-claude.md"),
+            "---\ndescription: Project override\nmode: primary\n---\n\nProject prompt.\n",
+        )
+        .unwrap();
+
+        let agents =
+            discover_primary_agents_in(&[proj.path().to_path_buf(), global.path().to_path_buf()]);
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].name, "build");
+        assert_eq!(agents[1].name, "deepseek-claude");
+        assert_eq!(agents[1].description, "Project override");
+        assert_eq!(agents[1].prompt, "Project prompt.");
+    }
+
+    #[test]
+    fn discovers_hierarchical_agents_md_and_truncates_utf8_safely() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("global");
+        let repo = root.path().join("repo");
+        let sub = repo.join("crates/app");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        std::fs::write(global.join("AGENTS.md"), "global rule").unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "repo rule").unwrap();
+        std::fs::write(repo.join("AGENTS.override.md"), "repo override").unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "sub rule").unwrap();
+
+        let rules = discover_project_rules_in(Some(&global), &sub, 4096).unwrap();
+        let g = rules.find("global rule").unwrap();
+        let r = rules.find("repo rule").unwrap();
+        let ro = rules.find("repo override").unwrap();
+        let s = rules.find("sub rule").unwrap();
+        assert!(g < r && r < ro && ro < s, "{rules}");
+
+        // Multi-byte UTF-8 boundary truncation must not panic.
+        std::fs::write(sub.join("AGENTS.override.md"), "中文规则".repeat(20)).unwrap();
+        let capped = discover_project_rules_in(Some(&global), &sub, 80).unwrap();
+        assert!(capped.contains("[truncated to 32 KiB project rules budget]"));
     }
 }

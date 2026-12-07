@@ -1,9 +1,14 @@
 //! JSON-RPC 2.0 dispatch for the daemon.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use myriad_swarm::{CheckSpec, SwarmRuntime, TaskStatus, Verifier};
+use myriad_core::agent::{Agent, AgentOptions};
+use myriad_core::config::Config;
+use myriad_core::prompt::{SystemPrompt, discover_project_rules, load_profile_from};
+use myriad_swarm::{AgentWorker, CheckSpec, SwarmRuntime, TaskStatus, Verifier};
+use myriad_tools::{ToolContext, ToolRegistry};
+use myriad_wire::Provider;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -159,7 +164,6 @@ impl DaemonState {
             }
             "swarm.spawn" => {
                 let task_id = field(&params, "task_id")?;
-                let command = field(&params, "command")?;
                 let branch = params
                     .get("branch")
                     .and_then(Value::as_str)
@@ -170,26 +174,108 @@ impl DaemonState {
                     .and_then(Value::as_str)
                     .unwrap_or("lead")
                     .to_string();
-                self.runtime
-                    .spawn_worker(&task_id, &branch, Some(&parent), move |ctx| async move {
-                        let output = tokio::process::Command::new("bash")
-                            .arg("-c")
-                            .arg(&command)
-                            .current_dir(&ctx.worktree.path)
-                            .output()
-                            .await?;
-                        if !output.status.success() {
-                            anyhow::bail!(
-                                "worker command failed: {}",
-                                String::from_utf8_lossy(&output.stderr)
-                            );
-                        }
-                        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-                    })
-                    .map_err(|error| RpcError {
+
+                if let Some(command) = params
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                {
+                    self.runtime
+                        .spawn_worker(&task_id, &branch, Some(&parent), move |ctx| async move {
+                            let output = tokio::process::Command::new("bash")
+                                .arg("-c")
+                                .arg(&command)
+                                .current_dir(&ctx.worktree.path)
+                                .output()
+                                .await?;
+                            if !output.status.success() {
+                                anyhow::bail!(
+                                    "worker command failed: {}",
+                                    String::from_utf8_lossy(&output.stderr)
+                                );
+                            }
+                            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+                        })
+                        .map_err(|error| RpcError {
+                            code: -32000,
+                            message: error.to_string(),
+                        })?;
+                } else {
+                    let prompt = field(&params, "prompt")?;
+                    let role = params.get("role").and_then(Value::as_str).map(str::to_string);
+                    let model_override = params.get("model").and_then(Value::as_str).map(str::to_string);
+                    let effort = params
+                        .get("reasoning_effort")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let read_only = params
+                        .get("read_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+
+                    let config = Config::load_default().map_err(|e| RpcError {
                         code: -32000,
-                        message: error.to_string(),
+                        message: e.to_string(),
                     })?;
+                    let (_pname, pcfg) = config.selected_provider_or_preset().map_err(|e| RpcError {
+                        code: -32000,
+                        message: e.to_string(),
+                    })?;
+                    let resilience = config.limits.resilience();
+                    let provider: Arc<dyn Provider> =
+                        Arc::from(pcfg.build_with(resilience).map_err(|e| RpcError {
+                            code: -32000,
+                            message: e.to_string(),
+                        })?);
+                    let default_model = config
+                        .agent
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| pcfg.model.clone());
+                    let profile_dir = Config::default_path()
+                        .parent()
+                        .map(|d| d.join("profiles"))
+                        .unwrap_or_default();
+
+                    self.runtime
+                        .spawn_worker(&task_id, &branch, Some(&parent), move |ctx| async move {
+                            let mut system = SystemPrompt::new();
+                            let dirs = vec![ctx.worktree.path.join("profiles"), profile_dir];
+                            if let Some(role_name) = role.as_deref()
+                                && let Ok(instructions) = load_profile_from(&dirs, role_name)
+                            {
+                                system = system.role(role_name, instructions);
+                            }
+                            if let Some(rules) = discover_project_rules(&ctx.worktree.path) {
+                                system = system.project_rules(rules);
+                            }
+                            system =
+                                system.dynamic(format!("Worktree: {}", ctx.worktree.path.display()));
+                            let mut options =
+                                AgentOptions::new(model_override.as_deref().unwrap_or(&default_model));
+                            options.system = system.render();
+                            options.reasoning_effort = effort;
+                            let mut agent = Agent::new(
+                                provider,
+                                ToolRegistry::core(),
+                                ToolContext::new(&ctx.worktree.path),
+                                options,
+                            );
+                            if read_only {
+                                agent.set_allowlist(Some(vec![
+                                    "Read".into(),
+                                    "Grep".into(),
+                                    "Glob".into(),
+                                ]));
+                            }
+                            AgentWorker::new(agent).run(ctx, prompt).await
+                        })
+                        .map_err(|error| RpcError {
+                            code: -32000,
+                            message: error.to_string(),
+                        })?;
+                }
                 self.persist()?;
                 Ok(json!({ "task_id": task_id, "branch": branch }))
             }

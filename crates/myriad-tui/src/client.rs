@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use myriad_swarm::BoardEvent;
+use myriad_swarm::{BoardEvent, Task};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -169,6 +169,25 @@ impl DaemonClient {
         let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
         self.request("swarm.kill", json!({ "task_id": task_id }))?;
         Ok(())
+    }
+
+    /// Every task of the daemon's graph.
+    pub fn tasks(&mut self) -> anyhow::Result<Vec<Task>> {
+        let value = self.request("task.list", json!({}))?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Run the verifier gate and merge into `main`; returns whether it passed.
+    pub fn verify(&mut self, worker: &str) -> anyhow::Result<bool> {
+        let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
+        let value = self.request(
+            "swarm.verify",
+            json!({ "task_id": task_id, "target": "main" }),
+        )?;
+        Ok(value
+            .get("passed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
     }
 }
 

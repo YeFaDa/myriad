@@ -12,11 +12,17 @@ pub mod optimizer;
 pub mod orchestrator;
 pub mod prompt;
 pub mod session;
+pub mod stream;
+pub mod subagent;
+pub mod vault;
 
 pub use agent::{Agent, AgentEvent, AgentOptions, TurnOutcome};
 pub use artifacts::ArtifactStore;
 pub use config::{AgentConfig, Config, LimitsConfig, ProviderConfig, ProviderKind};
 pub use orchestrator::{Guardrails, Mode, Orchestrator, OrchestratorError};
 pub use session::SessionTree;
+pub use stream::{TurnEvent, result_preview, tool_diff, tool_summary};
+pub use subagent::SubagentTool;
+pub use vault::CredentialVault;
 
 pub const CRATE_NAME: &str = "myriad-core";
