@@ -1,0 +1,139 @@
+//! Blocking JSON-RPC client for `myriadd` over a Unix socket.
+//!
+//! The TUI runs a synchronous crossterm loop, so the client is blocking with
+//! a read timeout; board events are polled by monotonic cursor.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use myriad_swarm::BoardEvent;
+use serde_json::{Value, json};
+
+/// Client for the daemon's newline-delimited JSON-RPC endpoint.
+pub struct DaemonClient {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    next_id: u64,
+}
+
+impl DaemonClient {
+    pub fn connect(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let stream = UnixStream::connect(path.as_ref())
+            .with_context(|| format!("connecting to `{}`", path.as_ref().display()))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let writer = stream.try_clone()?;
+        Ok(Self {
+            reader: BufReader::new(stream),
+            writer,
+            next_id: 1,
+        })
+    }
+
+    /// Connect to `$MYRIAD_SOCKET` or the daemon's default location.
+    pub fn connect_default() -> anyhow::Result<Self> {
+        let path = std::env::var("MYRIAD_SOCKET")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+                PathBuf::from(dir).join("myriad/myriadd.sock")
+            });
+        Self::connect(path)
+    }
+
+    pub fn request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut line = serde_json::to_vec(
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        )?;
+        line.push(b'\n');
+        self.writer.write_all(&line)?;
+        self.writer.flush()?;
+
+        loop {
+            let mut response = String::new();
+            if self.reader.read_line(&mut response)? == 0 {
+                bail!("daemon closed the connection");
+            }
+            if response.trim().is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(&response)?;
+            if value.get("id").and_then(Value::as_u64) != Some(id) {
+                continue; // unrelated response or notification
+            }
+            if let Some(error) = value.get("error") {
+                bail!("daemon error: {error}");
+            }
+            return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    /// Incremental board events after `since`.
+    pub fn board_delta(&mut self, since: u64) -> anyhow::Result<Vec<BoardEvent>> {
+        let value = self.request("board.delta", json!({ "since": since }))?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Steer one worker; returns whether the mailbox delivered it.
+    pub fn steer(&mut self, worker: &str, instruction: &str) -> anyhow::Result<bool> {
+        let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
+        let value = self.request(
+            "swarm.steer",
+            json!({ "task_id": task_id, "instruction": instruction }),
+        )?;
+        Ok(value
+            .get("delivered")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    /// Stop a worker (the daemon's pause primitive today).
+    pub fn kill(&mut self, worker: &str) -> anyhow::Result<()> {
+        let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
+        self.request("swarm.kill", json!({ "task_id": task_id }))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn speaks_json_rpc_over_unix_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            let request: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["method"], "board.delta");
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": [{ "seq": 1, "kind": "task.added", "task_id": "a", "message": "first" }],
+            });
+            stream
+                .write_all(format!("{response}\n").as_bytes())
+                .unwrap();
+        });
+
+        let mut client = DaemonClient::connect(&path).unwrap();
+        let events = client.board_delta(0).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(events[0].kind, "task.added");
+        server.join().unwrap();
+    }
+}

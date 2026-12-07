@@ -49,7 +49,8 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("tui") => {
-            myriad_tui::run(myriad_tui::App::new())?;
+            let client = myriad_tui::DaemonClient::connect_default().ok();
+            myriad_tui::run(myriad_tui::App::new(), client)?;
             return Ok(());
         }
         Some("models") => {

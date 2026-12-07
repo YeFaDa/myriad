@@ -25,9 +25,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 Style::default()
             };
             ListItem::new(Line::from(format!(
-                "{marker} {} [{}] {} tok",
+                "{marker} {} [{}]{} {} tok",
                 worker.id,
                 worker.status.label(),
+                if worker.paused { " PAUSED" } else { "" },
                 worker.tokens
             )))
             .style(style)
@@ -38,32 +39,54 @@ pub fn draw(frame: &mut Frame, app: &App) {
         columns[0],
     );
 
+    let right = Layout::vertical([
+        Constraint::Length(7),
+        Constraint::Min(5),
+        Constraint::Min(5),
+    ])
+    .split(columns[1]);
+
     let detail = match app.selected_worker() {
         Some(worker) => format!(
-            "id: {}\nstatus: {}\nmodel: {}\ntokens: {}\n\nlast: {}\n\n{}",
+            "id: {}\nstatus: {}{}\nmodel: {}\ntokens: {}\nlast: {}",
             worker.id,
             worker.status.label(),
+            if worker.paused { " (paused)" } else { "" },
             worker.model,
             worker.tokens,
-            worker.last_message,
-            app.board
-                .iter()
-                .rev()
-                .take(8)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n")
+            worker.last_message
         ),
         None => "no workers yet".to_string(),
     };
     frame.render_widget(
-        Paragraph::new(detail).block(Block::bordered().title("Detail / Board")),
-        columns[1],
+        Paragraph::new(detail).block(Block::bordered().title("Worker")),
+        right[0],
     );
 
     frame.render_widget(
-        Paragraph::new(format!("\u{276f} {}", app.input))
-            .block(Block::bordered().title("Input (Enter submit, Esc quit)")),
+        Paragraph::new(crate::diff::highlight_diff(&app.diff))
+            .block(Block::bordered().title("Diff")),
+        right[1],
+    );
+
+    let board = app
+        .board
+        .iter()
+        .rev()
+        .take(6)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    frame.render_widget(
+        Paragraph::new(board).block(Block::bordered().title("Swarm Board")),
+        right[2],
+    );
+
+    frame.render_widget(
+        Paragraph::new(format!("\u{276f} {}", app.input)).block(
+            Block::bordered()
+                .title("Input | Enter submit | F2 steer | F3 pause | F4 model | Esc quit"),
+        ),
         areas[1],
     );
 }
@@ -93,11 +116,10 @@ mod tests {
     fn shows_workers_details_and_input() {
         let mut app = App::new();
         app.upsert_worker(WorkerView {
-            id: "worker-a".into(),
             status: WorkerStatus::Running,
-            model: "deepseek-chat".into(),
             tokens: 42,
             last_message: "editing src/lib.rs".into(),
+            ..WorkerView::new("worker-a", "deepseek-chat")
         });
         app.push_board("verify.merged a");
         app.input = "steer a".into();

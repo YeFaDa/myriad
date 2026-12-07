@@ -974,10 +974,13 @@ dependencies = [
 name = "myriad-tui"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "crossterm",
  "myriad-core",
  "myriad-swarm",
  "ratatui",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

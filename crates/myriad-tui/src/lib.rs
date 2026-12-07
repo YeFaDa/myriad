@@ -6,10 +6,13 @@
 //! unit-tested without a terminal.
 
 pub mod app;
+pub mod client;
+pub mod diff;
 pub mod render;
 pub mod run;
 
-pub use app::{App, UiKey, WorkerStatus, WorkerView};
+pub use app::{App, AppAction, UiKey, WorkerStatus, WorkerView};
+pub use client::DaemonClient;
 pub use run::run;
 
 pub const CRATE_NAME: &str = "myriad-tui";

@@ -1,18 +1,44 @@
-//! Crossterm event loop around the app and renderer.
+//! Crossterm event loop: live board polling plus hotkey dispatch.
 
 use std::io;
+use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
-use crate::app::{App, UiKey};
+use crate::app::{App, AppAction, UiKey};
+use crate::client::DaemonClient;
 use crate::render;
 
-/// Run the TUI until the user quits.
-pub fn run(mut app: App) -> io::Result<()> {
+/// Run the TUI until the user quits. `client` enables live board streaming.
+pub fn run(mut app: App, mut client: Option<DaemonClient>) -> io::Result<()> {
     let mut terminal = ratatui::init();
     let result = loop {
         if let Err(error) = terminal.draw(|frame| render::draw(frame, &app)) {
             break Err(error);
+        }
+
+        if let Some(daemon) = client.as_mut() {
+            match daemon.board_delta(app.board_cursor) {
+                Ok(events) => {
+                    for event in events {
+                        app.ingest_board_event(&event);
+                    }
+                }
+                Err(error) => {
+                    app.push_board(format!("daemon disconnected: {error}"));
+                    client = None;
+                }
+            }
+        }
+
+        if app.should_quit {
+            break Ok(());
+        }
+
+        match event::poll(Duration::from_millis(50)) {
+            Ok(false) => continue,
+            Err(error) => break Err(error),
+            Ok(true) => {}
         }
         match event::read() {
             Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
@@ -26,21 +52,57 @@ pub fn run(mut app: App) -> io::Result<()> {
                     KeyCode::Esc => Some(UiKey::Esc),
                     KeyCode::Up => Some(UiKey::Up),
                     KeyCode::Down => Some(UiKey::Down),
+                    KeyCode::F(2) => Some(UiKey::F2),
+                    KeyCode::F(3) => Some(UiKey::F3),
+                    KeyCode::F(4) => Some(UiKey::F4),
                     _ => None,
                 };
                 if let Some(key) = mapped
-                    && let Some(submitted) = app.handle_key(key)
+                    && let Some(action) = app.handle_key(key)
                 {
-                    app.push_board(format!("submitted: {submitted}"));
+                    dispatch(&mut app, client.as_mut(), action);
                 }
             }
             Ok(_) => {}
             Err(error) => break Err(error),
         }
-        if app.should_quit {
-            break Ok(());
-        }
     };
     ratatui::restore();
     result
+}
+
+fn dispatch(app: &mut App, client: Option<&mut DaemonClient>, action: AppAction) {
+    match action {
+        AppAction::Submit(line) => app.push_board(format!("submitted: {line}")),
+        AppAction::Steer {
+            worker,
+            instruction,
+        } => {
+            app.push_board(format!("steer {worker}: {instruction}"));
+            if let Some(client) = client {
+                match client.steer(&worker, &instruction) {
+                    Ok(true) => app.push_board(format!("steer delivered to {worker}")),
+                    Ok(false) => {
+                        app.push_board(format!("steer not delivered (no worker {worker})"))
+                    }
+                    Err(error) => app.push_board(format!("steer error: {error}")),
+                }
+            }
+        }
+        AppAction::Pause { worker } => {
+            app.push_board(format!("pause requested: {worker}"));
+            if let Some(client) = client {
+                match client.kill(&worker) {
+                    Ok(()) => app.push_board(format!("kill sent to {worker}")),
+                    Err(error) => app.push_board(format!("kill error: {error}")),
+                }
+            }
+        }
+        AppAction::Resume { worker } => {
+            app.push_board(format!("resume {worker}: not supported by the daemon yet"))
+        }
+        AppAction::SwitchModel { worker, model } => {
+            app.push_board(format!("model {worker} -> {model} (local view only)"))
+        }
+    }
 }
