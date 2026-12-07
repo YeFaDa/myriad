@@ -16,3 +16,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+myriad-wire.workspace = true
+myriad-tools.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true

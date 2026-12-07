@@ -719,7 +719,11 @@ name = "myriad-swarm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "futures-util",
  "myriad-core",
+ "myriad-tools",
+ "myriad-wire",
  "serde",
  "serde_json",
  "tempfile",
