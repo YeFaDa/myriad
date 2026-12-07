@@ -4,12 +4,17 @@
 //! lifecycle used by agents: `initialize`, `tools/list`, `tools/call`.
 
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::Mutex;
+
+use crate::context::ToolContext;
+use crate::registry::{Tool, ToolResult, ToolSpec};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -207,4 +212,68 @@ for line in sys.stdin:
         assert_eq!(result["content"][0]["text"], "hi");
         client.shutdown().await.unwrap();
     }
+}
+
+/// Adapts one MCP tool into the native [`Tool`] interface.
+pub struct McpToolAdapter {
+    tool: McpTool,
+    client: Arc<Mutex<McpClient>>,
+}
+
+impl McpToolAdapter {
+    pub fn new(tool: McpTool, client: Arc<Mutex<McpClient>>) -> Self {
+        Self { tool, client }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for McpToolAdapter {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.tool.name.clone(),
+            description: self.tool.description.clone(),
+            input_schema: self.tool.input_schema.clone(),
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, input: Value) -> ToolResult {
+        let mut client = self.client.lock().await;
+        match client.call_tool(&self.tool.name, input).await {
+            Ok(result) => {
+                let text = result
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| result.to_string());
+                ToolResult {
+                    content: text,
+                    is_error: result
+                        .get("isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                }
+            }
+            Err(error) => ToolResult::error(error.to_string()),
+        }
+    }
+}
+
+/// Register every tool advertised by an MCP server into `registry`.
+pub async fn register_mcp_tools(
+    registry: &mut crate::registry::ToolRegistry,
+    client: Arc<Mutex<McpClient>>,
+) -> anyhow::Result<Vec<String>> {
+    let tools = client.lock().await.list_tools().await?;
+    let names = tools.iter().map(|tool| tool.name.clone()).collect();
+    for tool in tools {
+        registry.push(Box::new(McpToolAdapter::new(tool, client.clone())));
+    }
+    Ok(names)
 }

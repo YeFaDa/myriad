@@ -16,7 +16,7 @@ pub use checkpoint::CheckpointStore;
 pub use context::ToolContext;
 pub use hooks::{HookDecision, Hooks};
 pub use lsp::{Diagnostic, LspClient};
-pub use mcp::{McpClient, McpTool};
+pub use mcp::{McpClient, McpTool, McpToolAdapter, register_mcp_tools};
 pub use registry::{ToolRegistry, ToolResult, ToolSpec};
 pub use sandbox::{SandboxMode, SandboxPolicy};
 
