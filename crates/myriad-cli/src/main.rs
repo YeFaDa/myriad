@@ -14,7 +14,7 @@ use myriad_core::prompt::{AgentDef, SystemPrompt, discover_primary_agents, disco
 use myriad_core::session::SessionTree;
 use myriad_core::stream::{TurnEvent, stop_reason_label};
 use myriad_core::subagent::SubagentTool;
-use myriad_swarm::{SwarmMode, SwarmTool, build_swarm_directive};
+use myriad_swarm::{SwarmMode, SwarmTool, WorkerModelResolver, build_swarm_directive};
 use myriad_tools::{ToolContext, ToolRegistry};
 use myriad_wire::Provider;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -101,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
 fn build_session(
     config: &Config,
     cwd: &std::path::Path,
+    shared_catalog: Arc<std::sync::Mutex<Vec<myriad_wire::ModelInfo>>>,
 ) -> anyhow::Result<(
     String,
     myriad_core::config::ProviderConfig,
@@ -181,13 +182,23 @@ fn build_session(
         .unwrap_or_else(|| orchestrator.executor_slot().clone());
     orchestrator = orchestrator.with_roles(planner_slot, executor_slot);
 
+    let resolver_cfg = config.clone();
+    let resolver_pcfg = provider_config.clone();
+    let resolver_res = resilience.clone();
+    let resolver_cat = Arc::clone(&shared_catalog);
+    let worker_resolver: WorkerModelResolver = Arc::new(move |raw: &str| {
+        let cat = resolver_cat.lock().unwrap().clone();
+        resolve_model_slot(&resolver_cfg, &resolver_pcfg, &cat, &resolver_res, raw)
+    });
+
     let swarm_tool = SwarmTool::new(
         cwd,
         provider,
         &model,
         profile_dirs,
         orchestrator.plan_mode_flag(),
-    )?;
+    )?
+    .with_model_resolver(worker_resolver);
     orchestrator.agent_mut().tools_mut().push(Box::new(swarm_tool));
 
     Ok((
@@ -282,7 +293,7 @@ struct Driver {
         myriad_wire::resilience::Resilience,
         Orchestrator,
     )>,
-    catalog: Vec<myriad_wire::ModelInfo>,
+    catalog: Arc<std::sync::Mutex<Vec<myriad_wire::ModelInfo>>>,
     metrics: OrchestratorMetrics,
     friction: PromptFrictionLog,
     compaction: CompactionIndex,
@@ -291,7 +302,8 @@ struct Driver {
 impl Driver {
     fn new(config: Config, cwd: std::path::PathBuf) -> Self {
         let agents = discover_primary_agents(&cwd);
-        let session = build_session(&config, &cwd)
+        let catalog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let session = build_session(&config, &cwd, Arc::clone(&catalog))
             .ok()
             .map(|(name, pcfg, resilience, orch, _path)| (name, pcfg, resilience, orch));
         Self {
@@ -300,7 +312,7 @@ impl Driver {
             agents,
             active_agent: 0,
             session,
-            catalog: Vec::new(),
+            catalog,
             metrics: OrchestratorMetrics::default(),
             friction: PromptFrictionLog::new(),
             compaction: CompactionIndex::new(),
@@ -329,9 +341,11 @@ impl Driver {
             let pcfg = pcfg.clone();
             let resilience = resilience.clone();
             let events_bg = events.clone();
+            let catalog_bg = Arc::clone(&self.catalog);
             tokio::spawn(async move {
                 if let Ok(models) = pcfg.fetch_models(&resilience).await {
                     let ids = models.iter().map(|m| m.id.clone()).collect();
+                    *catalog_bg.lock().unwrap() = models;
                     let _ = events_bg.send(myriad_tui::UiEvent::Catalog { models: ids });
                 }
             });
@@ -392,7 +406,7 @@ impl Driver {
             );
             return;
         }
-        match build_session(&self.config, &self.cwd) {
+        match build_session(&self.config, &self.cwd, Arc::clone(&self.catalog)) {
             Ok((name, pcfg, resilience, orch, _path)) => {
                 let model = orch.agent().model().to_string();
                 let mode = orch.mode().to_string();
@@ -596,7 +610,8 @@ impl Driver {
                 }
                 _ if sub.starts_with("planner ") => {
                     let spec = sub.strip_prefix("planner ").unwrap_or("").trim();
-                    match resolve_model_slot(config, pcfg, catalog.as_slice(), resilience, spec) {
+                    let cat_snap = catalog.lock().unwrap().clone();
+                    match resolve_model_slot(config, pcfg, &cat_snap, resilience, spec) {
                         Ok(slot) => {
                             orch.set_planner(slot);
                             saved.planner = Some(spec.to_string());
@@ -610,7 +625,8 @@ impl Driver {
                 }
                 _ if sub.starts_with("executor ") => {
                     let spec = sub.strip_prefix("executor ").unwrap_or("").trim();
-                    match resolve_model_slot(config, pcfg, catalog.as_slice(), resilience, spec) {
+                    let cat_snap = catalog.lock().unwrap().clone();
+                    match resolve_model_slot(config, pcfg, &cat_snap, resilience, spec) {
                         Ok(slot) => {
                             orch.set_executor(slot);
                             saved.executor = Some(spec.to_string());
@@ -628,9 +644,10 @@ impl Driver {
                         notice(events, myriad_tui::NoticeLevel::Warn, "usage: /orch models <planner_spec> <executor_spec>");
                         return;
                     };
+                    let cat_snap = catalog.lock().unwrap().clone();
                     match (
-                        resolve_model_slot(config, pcfg, catalog.as_slice(), resilience, p_spec),
-                        resolve_model_slot(config, pcfg, catalog.as_slice(), resilience, e_spec),
+                        resolve_model_slot(config, pcfg, &cat_snap, resilience, p_spec),
+                        resolve_model_slot(config, pcfg, &cat_snap, resilience, e_spec),
                     ) {
                         (Ok(p_slot), Ok(e_slot)) => {
                             orch.set_planner(p_slot);
@@ -779,14 +796,15 @@ impl Driver {
                             .collect::<Vec<_>>()
                             .join("\n");
                         let ids = models.iter().map(|model| model.id.clone()).collect();
-                        *catalog = models;
+                        let count = models.len();
+                        *catalog.lock().unwrap() = models;
                         let _ = events
                             .send(myriad_tui::UiEvent::Catalog { models: ids });
                         if !silent {
                             notice(
                                 events,
                                 myriad_tui::NoticeLevel::Info,
-                                format!("{} models\n{listing}", catalog.len()),
+                                format!("{count} models\n{listing}"),
                             );
                         }
                     }
@@ -814,12 +832,13 @@ impl Driver {
                 );
                 return;
             }
-            if catalog.is_empty()
+            if catalog.lock().unwrap().is_empty()
                 && let Ok(models) = pcfg.fetch_models(resilience).await
             {
-                *catalog = models;
+                *catalog.lock().unwrap() = models;
             }
-            match pcfg.build_for_model(target_model, catalog.as_slice(), resilience.clone()) {
+            let cat_snap = catalog.lock().unwrap().clone();
+            match pcfg.build_for_model(target_model, &cat_snap, resilience.clone()) {
                 Ok((provider, kind, endpoint)) => {
                     orch.agent_mut().set_provider(Arc::from(provider));
                     orch.agent_mut().set_model(target_model);
@@ -1036,7 +1055,8 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
 
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
     let config = Config::load_default()?;
-    let (orchestrator, provider_config, resilience) = match build_session(&config, &cwd) {
+    let shared_cat = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (orchestrator, provider_config, resilience) = match build_session(&config, &cwd, shared_cat) {
         Ok((_name, pcfg, resilience, orch, _path)) => (Some(orch), Some(pcfg), resilience),
         Err(error) => {
             eprintln!(

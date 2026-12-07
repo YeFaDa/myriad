@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use myriad_core::agent::{Agent, AgentOptions};
+use myriad_core::orchestrator::{ModelSlot, ModelSpec};
 use myriad_core::prompt::{SystemPrompt, discover_project_rules, load_profile_from};
 use myriad_tools::registry::Tool;
 use myriad_tools::{ToolContext, ToolRegistry, ToolResult, ToolSpec};
@@ -109,6 +110,9 @@ struct InPlaceHandle {
     log: WorkerLog,
 }
 
+/// Callback resolving `model` / `model:effort` / `provider/model[:effort]` into a [`ModelSlot`].
+pub type WorkerModelResolver = Arc<dyn Fn(&str) -> anyhow::Result<ModelSlot> + Send + Sync>;
+
 /// Model-callable `Swarm` tool backed by `SwarmRuntime` (git worktree) and
 /// in-place read-only scouts, with hard Plan-mode read-only enforcement.
 pub struct SwarmTool {
@@ -117,6 +121,7 @@ pub struct SwarmTool {
     default_model: String,
     profile_dirs: Vec<PathBuf>,
     plan_mode: Arc<AtomicBool>,
+    resolver: Option<WorkerModelResolver>,
     runtime: Arc<SwarmRuntime>,
     in_place_board: Arc<Board>,
     in_place_workers: Arc<Mutex<HashMap<String, InPlaceHandle>>>,
@@ -140,11 +145,47 @@ impl SwarmTool {
             default_model: default_model.into(),
             profile_dirs,
             plan_mode,
+            resolver: None,
             runtime,
             in_place_board: Arc::new(Board::new()),
             in_place_workers: Arc::new(Mutex::new(HashMap::new())),
             outcomes: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Attach a cross-provider / auto-routed model resolver for spawned workers.
+    pub fn with_model_resolver(mut self, resolver: WorkerModelResolver) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    fn resolve_worker_slot(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> anyhow::Result<ModelSlot> {
+        let explicit_effort = effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let Some(raw) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(
+                ModelSlot::new(Arc::clone(&self.provider), &self.default_model)
+                    .with_effort(explicit_effort),
+            );
+        };
+        let mut slot = match &self.resolver {
+            Some(resolver) => resolver(raw)?,
+            None => {
+                let spec = ModelSpec::parse(raw)?;
+                ModelSlot::new(Arc::clone(&self.provider), spec.model)
+                    .with_effort(spec.reasoning_effort)
+            }
+        };
+        if explicit_effort.is_some() {
+            slot.reasoning_effort = explicit_effort;
+        }
+        Ok(slot)
     }
 
     fn is_git_repo(&self) -> bool {
@@ -155,8 +196,7 @@ impl SwarmTool {
         &self,
         work_dir: &Path,
         role: Option<&str>,
-        model: Option<&str>,
-        reasoning_effort: Option<&str>,
+        slot: &ModelSlot,
         read_only: bool,
     ) -> Agent {
         let mut system = SystemPrompt::new();
@@ -170,12 +210,12 @@ impl SwarmTool {
         }
         system = system.dynamic(format!("Worker directory: {}", work_dir.display()));
 
-        let mut options = AgentOptions::new(model.unwrap_or(&self.default_model));
+        let mut options = AgentOptions::new(&slot.model);
         options.system = system.render();
-        options.reasoning_effort = reasoning_effort.map(str::to_string);
+        options.reasoning_effort = slot.reasoning_effort.clone();
 
         let mut agent = Agent::new(
-            Arc::clone(&self.provider),
+            Arc::clone(&slot.provider),
             ToolRegistry::core(),
             ToolContext::new(work_dir),
             options,
@@ -195,17 +235,11 @@ impl SwarmTool {
         task_id: String,
         prompt: String,
         role: Option<String>,
-        model: Option<String>,
-        reasoning_effort: Option<String>,
+        slot: ModelSlot,
         read_only: bool,
     ) -> ToolResult {
-        let agent = self.build_worker_agent(
-            &self.workspace,
-            role.as_deref(),
-            model.as_deref(),
-            reasoning_effort.as_deref(),
-            read_only,
-        );
+        let model_label = slot.display_label();
+        let agent = self.build_worker_agent(&self.workspace, role.as_deref(), &slot, read_only);
         let mailbox = Mailbox::new();
         let rx = mailbox.register(&task_id);
         let (kill_tx, kill_rx) = watch::channel(false);
@@ -229,7 +263,7 @@ impl SwarmTool {
             "worker.spawned",
             Some(&task_id),
             format!(
-                "in-place ({}) role={}",
+                "in-place ({}) role={} model={model_label}",
                 if read_only { "read-only" } else { "full" },
                 role.as_deref().unwrap_or("default")
             ),
@@ -270,7 +304,8 @@ impl SwarmTool {
         });
 
         ToolResult::ok(format!(
-            "spawned in-place worker (read_only={read_only}); call Swarm(action=\"wait\") to collect output"
+            "spawned in-place worker `{}` (model={}, read_only={read_only}); call Swarm(action=\"wait\") to collect output",
+            "ok", model_label
         ))
     }
 
@@ -279,8 +314,7 @@ impl SwarmTool {
         task_id: String,
         prompt: String,
         role: Option<String>,
-        model: Option<String>,
-        reasoning_effort: Option<String>,
+        slot: ModelSlot,
     ) -> ToolResult {
         {
             let mut graph = self.runtime.graph();
@@ -289,8 +323,7 @@ impl SwarmTool {
             }
         }
         let branch = format!("worker/{task_id}");
-        let provider = Arc::clone(&self.provider);
-        let default_model = self.default_model.clone();
+        let model_label = slot.display_label();
         let profile_dirs = self.profile_dirs.clone();
         let outcomes = Arc::clone(&self.outcomes);
         let id_for_outcome = task_id.clone();
@@ -316,12 +349,12 @@ impl SwarmTool {
                 }
                 system = system.dynamic(format!("Worktree: {}", ctx.worktree.path.display()));
 
-                let mut options = AgentOptions::new(model.as_deref().unwrap_or(&default_model));
+                let mut options = AgentOptions::new(&slot.model);
                 options.system = system.render();
-                options.reasoning_effort = reasoning_effort;
+                options.reasoning_effort = slot.reasoning_effort;
 
                 let agent = Agent::new(
-                    provider,
+                    slot.provider,
                     ToolRegistry::core(),
                     ToolContext::new(&ctx.worktree.path),
                     options,
@@ -347,7 +380,7 @@ impl SwarmTool {
 
         match spawn_res {
             Ok(_) => ToolResult::ok(format!(
-                "spawned worktree worker `{task_id}` on branch `{branch}`; call Swarm(action=\"wait\") to collect output"
+                "spawned worktree worker `{task_id}` on branch `{branch}` (model={model_label}); call Swarm(action=\"wait\") to collect output"
             )),
             Err(err) => {
                 self.outcomes
@@ -379,7 +412,7 @@ impl Tool for SwarmTool {
                     "deps": { "type": "array", "items": { "type": "string" }, "description": "Dependency task IDs (for task_add)." },
                     "prompt": { "type": "string", "description": "Worker assignment prompt (for spawn)." },
                     "role": { "type": "string", "enum": ["architect", "coder", "cyber", "verifier"], "description": "Optional worker profile." },
-                    "model": { "type": "string", "description": "Optional model override for this worker." },
+                    "model": { "type": "string", "description": "Optional model spec: 'model', 'model:effort', or cross-provider 'provider/model[:effort]'." },
                     "reasoning_effort": { "type": "string", "enum": ["off", "low", "medium", "high", "max"] },
                     "worktree": { "type": "boolean", "description": "Use isolated git worktree (forced false in Plan mode)." },
                     "instruction": { "type": "string", "description": "Steering instruction (for steer)." },
@@ -431,17 +464,21 @@ impl Tool for SwarmTool {
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
 
+                let slot = match self.resolve_worker_slot(model.as_deref(), effort.as_deref()) {
+                    Ok(slot) => slot,
+                    Err(err) => return ToolResult::error(err.to_string()),
+                };
+
                 // Hard Plan-mode guardrail: force read-only in-place scouts.
                 let use_worktree = !in_plan_mode && requested_wt && self.is_git_repo();
                 if use_worktree {
-                    self.spawn_worktree(task_id.to_string(), prompt.to_string(), role, model, effort)
+                    self.spawn_worktree(task_id.to_string(), prompt.to_string(), role, slot)
                 } else {
                     self.spawn_in_place(
                         task_id.to_string(),
                         prompt.to_string(),
                         role,
-                        model,
-                        effort,
+                        slot,
                         in_plan_mode,
                     )
                 }
@@ -676,5 +713,93 @@ mod tests {
         let audit_dir = build_swarm_directive(SwarmMode::Audit, "check parsers", true, false);
         assert!(audit_dir.contains("Hunt -> Refute -> Verify"));
         assert!(audit_dir.contains("<verdict>"));
+    }
+
+    #[tokio::test]
+    async fn heterogeneous_workers_resolve_provider_model_and_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let lead = Arc::new(Scripted {
+            scripts: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let worker_a = Arc::new(Scripted {
+            scripts: Mutex::new(vec![vec![
+                StreamEvent::TextDelta { text: "from A".into() },
+                StreamEvent::Done {
+                    stop_reason: myriad_wire::StopReason::EndTurn,
+                    usage: Usage::default(),
+                },
+            ]]
+            .into()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let worker_b = Arc::new(Scripted {
+            scripts: Mutex::new(vec![vec![
+                StreamEvent::TextDelta { text: "from B".into() },
+                StreamEvent::Done {
+                    stop_reason: myriad_wire::StopReason::EndTurn,
+                    usage: Usage::default(),
+                },
+            ]]
+            .into()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let wa = worker_a.clone();
+        let wb = worker_b.clone();
+        let resolver: WorkerModelResolver = Arc::new(move |raw: &str| {
+            let spec = ModelSpec::parse(raw)?;
+            let prov: Arc<dyn Provider> = match spec.provider.as_deref() {
+                Some("deepseek") => wa.clone(),
+                _ => wb.clone(),
+            };
+            Ok(ModelSlot::new(prov, spec.model).with_effort(spec.reasoning_effort))
+        });
+
+        let plan_flag = Arc::new(AtomicBool::new(true));
+        let tool = SwarmTool::new(dir.path(), lead, "lead-m", vec![], plan_flag)
+            .unwrap()
+            .with_model_resolver(resolver);
+        let ctx = ToolContext::new(dir.path());
+
+        let r1 = tool
+            .run(
+                &ctx,
+                json!({
+                    "action": "spawn",
+                    "task_id": "w1",
+                    "prompt": "hunt",
+                    "model": "deepseek/deepseek-reasoner:high"
+                }),
+            )
+            .await;
+        assert!(!r1.is_error, "{}", r1.content);
+
+        let r2 = tool
+            .run(
+                &ctx,
+                json!({
+                    "action": "spawn",
+                    "task_id": "w2",
+                    "prompt": "scout",
+                    "model": "opencode-go/deepseek-v4.1-flash:low"
+                }),
+            )
+            .await;
+        assert!(!r2.is_error, "{}", r2.content);
+
+        let wait = tool
+            .run(&ctx, json!({ "action": "wait", "timeout_secs": 5 }))
+            .await;
+        assert!(!wait.is_error);
+        assert!(wait.content.contains("from A"));
+        assert!(wait.content.contains("from B"));
+
+        let req_a = worker_a.requests.lock().unwrap();
+        assert_eq!(req_a[0].model, "deepseek-reasoner");
+        assert_eq!(req_a[0].reasoning_effort.as_deref(), Some("high"));
+
+        let req_b = worker_b.requests.lock().unwrap();
+        assert_eq!(req_b[0].model, "deepseek-v4.1-flash");
+        assert_eq!(req_b[0].reasoning_effort.as_deref(), Some("low"));
     }
 }

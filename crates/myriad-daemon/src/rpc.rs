@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use myriad_core::agent::{Agent, AgentOptions};
-use myriad_core::config::Config;
+use myriad_core::config::{Config, ProviderConfig};
+use myriad_core::orchestrator::ModelSpec;
 use myriad_core::prompt::{SystemPrompt, discover_project_rules, load_profile_from};
 use myriad_swarm::{AgentWorker, CheckSpec, SwarmRuntime, TaskStatus, Verifier};
 use myriad_tools::{ToolContext, ToolRegistry};
@@ -223,16 +224,46 @@ impl DaemonState {
                         message: e.to_string(),
                     })?;
                     let resilience = config.limits.resilience();
-                    let provider: Arc<dyn Provider> =
-                        Arc::from(pcfg.build_with(resilience).map_err(|e| RpcError {
-                            code: -32000,
-                            message: e.to_string(),
-                        })?);
-                    let default_model = config
-                        .agent
-                        .model
-                        .clone()
-                        .unwrap_or_else(|| pcfg.model.clone());
+                    let (provider, resolved_model, resolved_effort) = match model_override.as_deref() {
+                        Some(raw) => {
+                            let spec = ModelSpec::parse(raw).map_err(|e| RpcError {
+                                code: -32602,
+                                message: e.to_string(),
+                            })?;
+                            let target_pcfg = match spec.provider.as_deref() {
+                                Some(pname) => config
+                                    .providers
+                                    .get(pname)
+                                    .cloned()
+                                    .or_else(|| ProviderConfig::preset(pname))
+                                    .ok_or_else(|| RpcError {
+                                        code: -32602,
+                                        message: format!("unknown provider `{pname}`"),
+                                    })?,
+                                None => pcfg.clone(),
+                            };
+                            let (prov, _, _) = target_pcfg
+                                .build_for_model(&spec.model, &[], resilience)
+                                .map_err(|e| RpcError {
+                                    code: -32000,
+                                    message: e.to_string(),
+                                })?;
+                            (Arc::from(prov), spec.model, effort.or(spec.reasoning_effort))
+                        }
+                        None => {
+                            let prov: Arc<dyn Provider> =
+                                Arc::from(pcfg.build_with(resilience).map_err(|e| RpcError {
+                                    code: -32000,
+                                    message: e.to_string(),
+                                })?);
+                            let fallback_model = config
+                                .agent
+                                .model
+                                .clone()
+                                .unwrap_or_else(|| pcfg.model.clone());
+                            (prov, fallback_model, effort)
+                        }
+                    };
                     let profile_dir = Config::default_path()
                         .parent()
                         .map(|d| d.join("profiles"))
@@ -252,10 +283,9 @@ impl DaemonState {
                             }
                             system =
                                 system.dynamic(format!("Worktree: {}", ctx.worktree.path.display()));
-                            let mut options =
-                                AgentOptions::new(model_override.as_deref().unwrap_or(&default_model));
+                            let mut options = AgentOptions::new(&resolved_model);
                             options.system = system.render();
-                            options.reasoning_effort = effort;
+                            options.reasoning_effort = resolved_effort;
                             let mut agent = Agent::new(
                                 provider,
                                 ToolRegistry::core(),
