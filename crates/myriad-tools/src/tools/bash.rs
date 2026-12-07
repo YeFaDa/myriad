@@ -42,12 +42,18 @@ impl Tool for Bash {
                 .unwrap_or(DEFAULT_TIMEOUT_MS),
         );
 
-        let child = Command::new("bash")
+        let mut builder = Command::new("bash");
+        builder
             .arg("-c")
             .arg(command)
             .current_dir(ctx.root())
-            .kill_on_drop(true)
-            .output();
+            .kill_on_drop(true);
+        if let Some(sandbox) = ctx.sandbox()
+            && let Err(error) = sandbox.apply_to(builder.as_std_mut())
+        {
+            return ToolResult::error(format!("sandbox setup failed: {error}"));
+        }
+        let child = builder.output();
 
         match tokio::time::timeout(timeout, child).await {
             Err(_) => {

@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::checkpoint::CheckpointStore;
 use crate::hooks::Hooks;
+use crate::sandbox::SandboxPolicy;
 
 /// Per-run context: workspace root plus checkpoint storage.
 #[derive(Debug, Clone)]
@@ -11,6 +12,7 @@ pub struct ToolContext {
     root: PathBuf,
     checkpoints: CheckpointStore,
     hooks: Hooks,
+    sandbox: Option<SandboxPolicy>,
 }
 
 impl ToolContext {
@@ -22,6 +24,7 @@ impl ToolContext {
             root,
             checkpoints,
             hooks: Hooks::new(),
+            sandbox: None,
         }
     }
 
@@ -33,6 +36,16 @@ impl ToolContext {
 
     pub fn hooks(&self) -> &Hooks {
         &self.hooks
+    }
+
+    /// Attach an OS sandbox policy (applied to Bash children).
+    pub fn with_sandbox(mut self, sandbox: SandboxPolicy) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
+    pub fn sandbox(&self) -> Option<&SandboxPolicy> {
+        self.sandbox.as_ref()
     }
 
     pub fn root(&self) -> &Path {
