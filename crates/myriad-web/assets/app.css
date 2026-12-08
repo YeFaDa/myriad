@@ -15,17 +15,22 @@
   /* CouiColorScheme.Dark: surface #1E1E1E, container #333333, background #000.
      The sheets are translucent so the material can sample the page, but their
      luminance stays at the dark sheet level (~#18191D over the page). */
-  --rail-bg: rgba(26, 26, 30, 0.62);
-  --surface: rgba(38, 38, 44, 0.72);
-  --surface-glass: rgba(27, 27, 32, 0.62);
-  /* Floating sheets are nearly opaque: menu/dialog are children of surfaces
-     that already carry a backdrop-filter, and a nested backdrop-filter only
-     samples its filtered ancestor — not the page. At 0.86 the composer text
-     behind a menu was legible through it. 0.94 + 34px blur reads as glass
-     without letting anything through. */
-  --surface-glass-strong: rgba(40, 40, 46, 0.94);
-  --glass-blur: calc(28px * var(--u));
-  --glass-sat: 155%;
+  --rail-bg: rgba(24, 24, 29, 0.66);
+  --drawer-bg: rgba(24, 24, 30, 0.86);
+  --surface: rgba(36, 36, 43, 0.72);
+  --surface-glass: rgba(30, 30, 36, 0.66);
+  --surface-nested: rgba(255, 255, 255, 0.055);
+  --surface-glass-strong: rgba(38, 38, 46, 0.90);
+  --blur-control: calc(16px * var(--u) * var(--blur-scale));
+  --sat-control: 155%;
+  --blur-surface: calc(24px * var(--u) * var(--blur-scale));
+  --sat-surface: 160%;
+  --blur-overlay: calc(32px * var(--u) * var(--blur-scale));
+  --sat-overlay: 175%;
+  --glass-blur: var(--blur-surface);
+  --glass-sat: var(--sat-surface);
+  --blur-menu: var(--blur-overlay);
+  --glass-sat-float: var(--sat-overlay);
   /* Top-bar 「凝光」 sheet — GradientBackgroundDrawable, dark stops 0.4 -> 0
      (edge-to-edge), the sheet colour taken from the night page surface. */
   --tb-rgb: 11, 11, 14;
@@ -53,34 +58,36 @@
      25/255 fill that is +10 levels, i.e. alpha ~0.06 white. Every value here
      is that overlay-equivalent, never the nominal Android alpha. */
   --rim-rgb: 255, 255, 255;
-  --rim-panel-a: 0.085;
-  --rim-panel-b: 0.06;
+  --rim-panel-a: 0.14;
+  --rim-panel-b: 0.085;
   --rim-panel-core: calc(1.25px * var(--u));
-  --rim-btn-a: 0.12;
-  --rim-btn-b: 0.16;
+  --rim-float-a: 0.18;
+  --rim-float-b: 0.11;
+  --rim-float-core: calc(1.25px * var(--u));
+  --rim-btn-a: 0.16;
+  --rim-btn-b: 0.23;
   --rim-btn-core: calc(1.25px * var(--u));
-  --rim-chip-a: 0.09;
-  --rim-chip-b: 0.12;
-  --rim-chip-core: calc(1.25px * var(--u));
-  --rim-thumb-a: 0.06;
-  --rim-thumb-b: 0.08;
-  --rim-thumb-core: calc(1.25px * var(--u));
-  /* CouiButtonStyle.Primary contour: alpha .25 dark, .3 light -> near .175/.21 */
-  --rim-primary-a: 0.18;
-  --rim-primary-b: 0.25;
-  /* Primary is a FLOATING surface, not a flat fill: CouiButtonDefaults.material
-     gives it edgeWidth 2.8dp, innerGlow .08 dark, and an OVERLAY of 0x19FFFFFF.
-     The bloom is what stops the saturated capsule reading as a sticker. */
-  --inset-glow-primary: inset 0 calc(2px * var(--u)) calc(9px * var(--u)) rgba(255, 255, 255, 0.085),
-                        inset 0 calc(-2px * var(--u)) calc(7px * var(--u)) rgba(255, 255, 255, 0.05);
-  /* inner glow — CouiContour innerGlowAlpha (.01-.1 dark, .05-.4 light) is a
-     soft white bleed from the lit edge inward, wider than the rim itself. */
-  --glow-panel: 0.05;
-  --glow-btn: 0.045;
-  --inset-glow: inset 0 calc(1px * var(--u)) calc(8px * var(--u)) rgba(255, 255, 255, var(--glow-panel)),
-                inset 0 calc(-1px * var(--u)) calc(6px * var(--u)) rgba(255, 255, 255, calc(var(--glow-panel) * 0.6));
-  --inset-glow-btn: inset 0 calc(2px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, var(--glow-btn)),
-                   inset 0 calc(-2px * var(--u)) calc(8px * var(--u)) rgba(255, 255, 255, calc(var(--glow-btn) * 0.7));
+  --rim-chip-a: 0.13;
+  --rim-chip-b: 0.18;
+  --rim-chip-core: calc(1px * var(--u));
+  --rim-thumb-a: 0.11;
+  --rim-thumb-b: 0.16;
+  --rim-thumb-core: calc(1px * var(--u));
+  /* CouiButtonStyle.Primary contour */
+  --rim-primary-a: 0.22;
+  --rim-primary-b: 0.32;
+  --inset-glow-primary: inset 0 calc(2px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, 0.11),
+                        inset 0 calc(-2px * var(--u)) calc(7px * var(--u)) rgba(255, 255, 255, 0.06);
+  /* inner glow — CouiContour innerGlowAlpha: top-weighted subsurface scatter */
+  --glow-panel: 0.055;
+  --glow-float: 0.075;
+  --glow-btn: 0.05;
+  --inset-glow: inset 0 calc(1.5px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, var(--glow-panel)),
+                inset 0 calc(-1px * var(--u)) calc(6px * var(--u)) rgba(255, 255, 255, calc(var(--glow-panel) * 0.55));
+  --inset-glow-float: inset 0 calc(2px * var(--u)) calc(16px * var(--u)) rgba(255, 255, 255, var(--glow-float)),
+                      inset 0 calc(-1.5px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, calc(var(--glow-float) * 0.55));
+  --inset-glow-btn: inset 0 calc(1.5px * var(--u)) calc(9px * var(--u)) rgba(255, 255, 255, var(--glow-btn)),
+                    inset 0 calc(-1.5px * var(--u)) calc(7px * var(--u)) rgba(255, 255, 255, calc(var(--glow-btn) * 0.7));
 
   /* State feedback — CouiStateFeedback.kt: hover 0x26 / press 0x33 /
      focus 0x33 accent in dark. Feedback is an alpha mask, never a scale. */
@@ -94,7 +101,7 @@
   --btn-h-sm: 32px;
   /* CouiMessageInputBarDefaults.material: mix 0x80666666 OVERLAY,
      blend 0xB3262626 LUMINOSITY, blur 25px. */
-  --input-bg: rgba(31, 31, 36, 0.62);
+  --input-bg: rgba(32, 32, 39, 0.72);
   --input-scrim: rgba(11, 11, 14, 0);
   --input-scrim-end: rgba(11, 11, 14, 0.86);
   --chip-text: rgba(255, 255, 255, 0.9);   /* 0xE6FFFFFF */
@@ -118,19 +125,25 @@
      -1500 / lightRadius 12000, i.e. light from far above => the shadow is a
      wide, weak, downward plume, never a dark outline. Menus are shorter:
      12dp elevation, black .24 dark / .12 light (CouiMenuShadow). */
-  --shadow-contact: 0 calc(1px * var(--u)) calc(2px * var(--u)) rgba(0, 0, 0, 0.30);
+  --shadow-contact: 0 calc(1px * var(--u) * var(--shadow-scale)) calc(2.5px * var(--u) * var(--shadow-scale)) rgba(0, 0, 0, 0.32);
   /* Dark reads the lip from the inset band alone — an outer white line would
      turn every sheet into an "outlined" box. Kept at 0 in dark on purpose. */
   --rim-outer: 0;
-  --shadow-panel: 0 calc(1px * var(--u)) calc(2px * var(--u)) rgba(0, 0, 0, 0.34), 0 calc(16px * var(--u)) calc(34px * var(--u)) calc(-18px * var(--u)) rgba(0, 0, 0, 0.55);
-  --shadow-float: 0 calc(2px * var(--u)) calc(8px * var(--u)) rgba(0, 0, 0, 0.30), 0 calc(18px * var(--u)) calc(44px * var(--u)) calc(-8px * var(--u)) rgba(0, 0, 0, 0.50);
-  --shadow-menu: 0 calc(6px * var(--u)) calc(18px * var(--u)) rgba(0, 0, 0, 0.26), 0 calc(18px * var(--u)) calc(46px * var(--u)) calc(-8px * var(--u)) rgba(0, 0, 0, 0.46);
-  --shadow-modal: 0 calc(10px * var(--u)) calc(26px * var(--u)) rgba(0, 0, 0, 0.34), 0 calc(36px * var(--u)) calc(78px * var(--u)) calc(-12px * var(--u)) rgba(0, 0, 0, 0.56);
-  /* caustic — coui_caustic_color 0x42FFFFFF is a 26% white bloom in a 4.9dp
+  --shadow-panel: 0 calc(1px * var(--u) * var(--shadow-scale)) calc(3px * var(--u) * var(--shadow-scale)) rgba(0, 0, 0, 0.34),
+                  0 calc(14px * var(--u) * var(--shadow-scale)) calc(32px * var(--u) * var(--shadow-scale)) calc(-14px * var(--u) * var(--shadow-scale)) rgba(0, 0, 0, 0.56);
+  --shadow-float: 0 calc(2px * var(--u) * var(--shadow-scale)) calc(8px * var(--u) * var(--shadow-scale)) rgba(0, 0, 0, 0.30),
+                  0 calc(18px * var(--u) * var(--shadow-scale)) calc(42px * var(--u) * var(--shadow-scale)) calc(-8px * var(--u) * var(--shadow-scale)) rgba(0, 0, 0, 0.52);
+  --shadow-menu: 0 calc(6px * var(--u) * var(--shadow-scale)) calc(18px * var(--u) * var(--shadow-scale)) rgba(0, 0, 0, 0.28),
+                 0 calc(20px * var(--u) * var(--shadow-scale)) calc(48px * var(--u) * var(--shadow-scale)) calc(-8px * var(--u) * var(--shadow-scale)) rgba(0, 0, 0, 0.48);
+  --shadow-modal: 0 calc(10px * var(--u) * var(--shadow-scale)) calc(28px * var(--u) * var(--shadow-scale)) rgba(0, 0, 0, 0.36),
+                  0 calc(34px * var(--u) * var(--shadow-scale)) calc(74px * var(--u) * var(--shadow-scale)) calc(-12px * var(--u) * var(--shadow-scale)) rgba(0, 0, 0, 0.58);
+  /* caustic — coui_caustic_color 0x42FFFFFF is a white bloom in a 4.9dp
      band under the shape, not a ring around it. */
-  --caustic: 0 calc(1px * var(--u)) calc(2px * var(--u)) rgba(255, 255, 255, 0.055), 0 calc(4px * var(--u)) calc(12px * var(--u)) rgba(255, 255, 255, 0.035);
+  --caustic: 0 calc(1px * var(--u)) calc(2.5px * var(--u)) rgba(255, 255, 255, 0.085),
+             0 calc(4px * var(--u)) calc(12px * var(--u)) rgba(255, 255, 255, 0.045);
   /* The input bar's own caustic band sits wider than a chip's. */
-  --caustic-bar: 0 calc(1px * var(--u)) calc(2px * var(--u)) rgba(255, 255, 255, 0.055), 0 calc(4px * var(--u)) calc(12px * var(--u)) rgba(255, 255, 255, 0.035);
+  --caustic-bar: 0 calc(1px * var(--u)) calc(2.5px * var(--u)) rgba(255, 255, 255, 0.07),
+                 0 calc(5px * var(--u)) calc(14px * var(--u)) rgba(255, 255, 255, 0.04);
 
   /* Text */
   --text: #f2f2f7;
@@ -175,28 +188,28 @@
   color-scheme: light;
 
   /* Ambient field behind the glass */
-  --bg: #eff0f2;
+  --bg: #eef0f3;
   --ambient-1: rgba(0, 128, 255, 0.07);
   --ambient-2: rgba(150, 110, 220, 0.05);
   --ambient-3: rgba(0, 189, 19, 0.025);
 
-  /* A lit white rim only reads if the sheet under it is NOT already white:
-     COUI's light sheet sits around 245-249 and the rim reaches 254-255. Keep
-     the surfaces a step below the rim instead of pushing them to 0.9. */
-  /* A faintly cool off-white, not #fff: the material composite lands near 247
-     (CouiMenuMaterial light: luminosity 0xCDCDCD then overlay 0xEEEEEE) which
-     leaves the 255 rim eight levels of headroom. Pure white killed the rim. */
-  --rail-bg: rgba(234, 235, 239, 0.82);
-  --surface: rgba(252, 252, 253, 0.70);
-  --surface-glass: rgba(246, 247, 249, 0.74);
-  /* Floating sheets (menu / slash menu / dialog / toast) sit ABOVE the page,
-     so in light they are the brightest sheet, not the darkest. COUI's menu
-     material composites to ~248 with the rim at 255, and the sheet stays
-     nearly opaque — a translucent light menu over light content just turns
-     into grey haze. */
-  --surface-glass-strong: rgba(250, 251, 254, 0.95);
-  --glass-blur: calc(30px * var(--u));
-  --glass-sat: 180%;
+  /* Cool porcelain surface ladder below 255 so white rim & inner glow shine */
+  --rail-bg: rgba(235, 237, 242, 0.76);
+  --drawer-bg: rgba(242, 244, 248, 0.90);
+  --surface: rgba(250, 251, 253, 0.74);
+  --surface-glass: rgba(246, 247, 250, 0.72);
+  --surface-nested: rgba(255, 255, 255, 0.62);
+  --surface-glass-strong: rgba(250, 251, 254, 0.91);
+  --blur-control: calc(18px * var(--u) * var(--blur-scale));
+  --sat-control: 175%;
+  --blur-surface: calc(26px * var(--u) * var(--blur-scale));
+  --sat-surface: 180%;
+  --blur-overlay: calc(34px * var(--u) * var(--blur-scale));
+  --sat-overlay: 190%;
+  --glass-blur: var(--blur-surface);
+  --glass-sat: var(--sat-surface);
+  --blur-menu: var(--blur-overlay);
+  --glass-sat-float: var(--sat-overlay);
   /* Light sheet stops: alpha 1 / 0.7 / 0 (COUI light). Kept a touch under 1
      so the light field still tints the very top of the bar. */
   --tb-rgb: 255, 255, 255;
@@ -223,30 +236,34 @@
      light sheets land at ~248, the rim at 255. --surface-glass therefore stays
      a step below, using a faintly cool grey instead of pure white. */
   --rim-rgb: 255, 255, 255;
-  --rim-panel-a: 1;
-  --rim-panel-b: 0.74;
-  --rim-panel-core: calc(3px * var(--u));
-  --rim-btn-a: 0.92;
-  --rim-btn-b: 1;
-  --rim-btn-core: calc(2px * var(--u));
-  --rim-chip-a: 0.78;
-  --rim-chip-b: 0.92;
-  --rim-chip-core: calc(1.5px * var(--u));
-  --rim-thumb-a: 0.88;
-  --rim-thumb-b: 1;
-  --rim-thumb-core: calc(1.5px * var(--u));
-  --rim-primary-a: 0.21;
-  --rim-primary-b: 0.30;
-  --inset-glow-primary: inset 0 calc(2px * var(--u)) calc(9px * var(--u)) rgba(255, 255, 255, 0.14),
-                        inset 0 calc(-2px * var(--u)) calc(7px * var(--u)) rgba(255, 255, 255, 0.08);
-  /* innerGlowAlpha .4 sheet / .54 menu / .15 toolbar button: the bloom, not
-     the line, is what makes a light rim read as "lit" instead of "drawn". */
-  --glow-panel: 0.16;
-  --glow-btn: 0.13;
-  --inset-glow: inset 0 calc(1px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, var(--glow-panel)),
-                inset 0 calc(-1px * var(--u)) calc(8px * var(--u)) rgba(255, 255, 255, calc(var(--glow-panel) * 0.6));
-  --inset-glow-btn: inset 0 calc(2px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, var(--glow-btn)),
-                   inset 0 calc(-2px * var(--u)) calc(8px * var(--u)) rgba(255, 255, 255, calc(var(--glow-btn) * 0.7));
+  --rim-panel-a: 0.88;
+  --rim-panel-b: 0.62;
+  --rim-panel-core: calc(1.35px * var(--u));
+  --rim-float-a: 0.94;
+  --rim-float-b: 0.68;
+  --rim-float-core: calc(1.35px * var(--u));
+  --rim-btn-a: 0.80;
+  --rim-btn-b: 0.96;
+  --rim-btn-core: calc(1.25px * var(--u));
+  --rim-chip-a: 0.74;
+  --rim-chip-b: 0.90;
+  --rim-chip-core: calc(1.1px * var(--u));
+  --rim-thumb-a: 0.84;
+  --rim-thumb-b: 0.96;
+  --rim-thumb-core: calc(1.1px * var(--u));
+  --rim-primary-a: 0.28;
+  --rim-primary-b: 0.38;
+  --inset-glow-primary: inset 0 calc(2px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, 0.16),
+                        inset 0 calc(-2px * var(--u)) calc(7px * var(--u)) rgba(255, 255, 255, 0.09);
+  --glow-panel: 0.24;
+  --glow-float: 0.38;
+  --glow-btn: 0.22;
+  --inset-glow: inset 0 calc(1.5px * var(--u)) calc(12px * var(--u)) rgba(255, 255, 255, var(--glow-panel)),
+                inset 0 calc(-1px * var(--u)) calc(8px * var(--u)) rgba(255, 255, 255, calc(var(--glow-panel) * 0.55));
+  --inset-glow-float: inset 0 calc(2px * var(--u)) calc(18px * var(--u)) rgba(255, 255, 255, var(--glow-float)),
+                      inset 0 calc(-1.5px * var(--u)) calc(12px * var(--u)) rgba(255, 255, 255, calc(var(--glow-float) * 0.55));
+  --inset-glow-btn: inset 0 calc(1.5px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, var(--glow-btn)),
+                    inset 0 calc(-1.5px * var(--u)) calc(8px * var(--u)) rgba(255, 255, 255, calc(var(--glow-btn) * 0.7));
 
   /* COUI 17 light feedback: hover 0x14 / press 0x1F black, focus 0x1F accent. */
   --state-hover: rgba(0, 0, 0, 0.055);
@@ -257,7 +274,7 @@
   --btn-h-sm: 32px;
   /* CouiMessageInputBarDefaults.material light: mix 0xB3666666 COLOR_DODGE,
      blend 0x99F5F5F5 LUMINOSITY, blur 25px. */
-  --input-bg: rgba(250, 250, 252, 0.84);
+  --input-bg: rgba(248, 249, 252, 0.80);
   --input-scrim: rgba(240, 241, 242, 0);
   --input-scrim-end: rgba(240, 241, 242, 0.94);
   --chip-text: rgba(0, 0, 0, 0.9);         /* 0xE6000000 */
@@ -273,28 +290,26 @@
 
   /* CouiMenuShadow: 12dp elevation, black .12 light. Contact shadow stays a
      whisper so the white rim above it reads as the separator, not the shadow. */
-  --shadow-contact: 0 calc(1px * var(--u)) calc(2px * var(--u)) rgba(16, 22, 38, 0.10), 0 calc(3px * var(--u)) calc(8px * var(--u)) calc(-2px * var(--u)) rgba(16, 22, 38, 0.10);
-  /* A light sheet is ~250 and the rim is 255, so an INSET lip only has four
-     levels to work with and vanishes. The half of COUI's contour that is
-     actually visible in light is the part that overlaps the backdrop, so the
-     top edge also gets one hairline OUTSIDE the shape, painted on the page
-     (~240) instead of on the sheet. Dark keeps it at 0 — there the inset
-     band already reads, and an outer line would box the shape in. */
-  --rim-outer: 0.55;
-  --shadow-panel: 0 calc(-1px * var(--u)) 0 rgba(255, 255, 255, var(--rim-outer)),
-                  0 calc(1px * var(--u)) calc(2px * var(--u)) rgba(16, 22, 38, 0.10), 0 calc(14px * var(--u)) calc(30px * var(--u)) calc(-16px * var(--u)) rgba(16, 22, 38, 0.20);
-  --shadow-float: 0 calc(-1px * var(--u)) 0 rgba(255, 255, 255, var(--rim-outer)),
-                  0 calc(2px * var(--u)) calc(6px * var(--u)) rgba(16, 22, 38, 0.07), 0 calc(14px * var(--u)) calc(34px * var(--u)) calc(-10px * var(--u)) rgba(16, 22, 38, 0.17);
-  --shadow-menu: 0 calc(-1px * var(--u)) 0 rgba(255, 255, 255, var(--rim-outer)),
-                 0 calc(4px * var(--u)) calc(12px * var(--u)) rgba(16, 22, 38, 0.08), 0 calc(20px * var(--u)) calc(48px * var(--u)) calc(-12px * var(--u)) rgba(16, 22, 38, 0.20);
-  --shadow-modal: 0 calc(-1px * var(--u)) 0 rgba(255, 255, 255, var(--rim-outer)),
-                  0 calc(10px * var(--u)) calc(30px * var(--u)) rgba(16, 22, 38, 0.12), 0 calc(40px * var(--u)) calc(90px * var(--u)) calc(-14px * var(--u)) rgba(16, 22, 38, 0.26);
-  /* caustic 0x42FFFFFF lands as a white bloom under the shape; on a pale page
-     it can only lift, so it stays weak and offset downward. */
-  --caustic: 0 calc(1px * var(--u)) calc(2px * var(--u)) rgba(255, 255, 255, 0.60), 0 calc(6px * var(--u)) calc(16px * var(--u)) rgba(255, 255, 255, 0.34);
-  /* A bar is 780px wide: the same strength that works on a 28px chip turns the
-     page under it milky, so the spill is halved. */
-  --caustic-bar: 0 calc(1px * var(--u)) calc(2px * var(--u)) rgba(255, 255, 255, 0.40), 0 calc(5px * var(--u)) calc(14px * var(--u)) rgba(255, 255, 255, 0.20);
+  --shadow-contact: 0 0 0 var(--ao-stroke) rgba(15, 23, 42, 0.055),
+                    0 calc(1px * var(--u) * var(--shadow-scale)) calc(2.5px * var(--u) * var(--shadow-scale)) rgba(15, 23, 42, 0.08),
+                    0 calc(3px * var(--u) * var(--shadow-scale)) calc(8px * var(--u) * var(--shadow-scale)) calc(-2px * var(--u) * var(--shadow-scale)) rgba(15, 23, 42, 0.07);
+  --rim-outer: 0;
+  --shadow-panel: 0 0 0 var(--ao-stroke) rgba(15, 23, 42, 0.055),
+                  0 calc(1px * var(--u) * var(--shadow-scale)) calc(3px * var(--u) * var(--shadow-scale)) rgba(15, 23, 42, 0.07),
+                  0 calc(14px * var(--u) * var(--shadow-scale)) calc(30px * var(--u) * var(--shadow-scale)) calc(-14px * var(--u) * var(--shadow-scale)) rgba(15, 23, 42, 0.16);
+  --shadow-float: 0 0 0 var(--ao-stroke) rgba(15, 23, 42, 0.06),
+                  0 calc(2px * var(--u) * var(--shadow-scale)) calc(7px * var(--u) * var(--shadow-scale)) rgba(15, 23, 42, 0.07),
+                  0 calc(16px * var(--u) * var(--shadow-scale)) calc(36px * var(--u) * var(--shadow-scale)) calc(-10px * var(--u) * var(--shadow-scale)) rgba(15, 23, 42, 0.15);
+  --shadow-menu: 0 0 0 var(--ao-stroke) rgba(15, 23, 42, 0.065),
+                 0 calc(4px * var(--u) * var(--shadow-scale)) calc(12px * var(--u) * var(--shadow-scale)) rgba(15, 23, 42, 0.08),
+                 0 calc(20px * var(--u) * var(--shadow-scale)) calc(46px * var(--u) * var(--shadow-scale)) calc(-12px * var(--u) * var(--shadow-scale)) rgba(15, 23, 42, 0.17);
+  --shadow-modal: 0 0 0 var(--ao-stroke) rgba(15, 23, 42, 0.07),
+                  0 calc(10px * var(--u) * var(--shadow-scale)) calc(28px * var(--u) * var(--shadow-scale)) rgba(15, 23, 42, 0.11),
+                  0 calc(36px * var(--u) * var(--shadow-scale)) calc(80px * var(--u) * var(--shadow-scale)) calc(-14px * var(--u) * var(--shadow-scale)) rgba(15, 23, 42, 0.22);
+  --caustic: 0 calc(1px * var(--u)) calc(2.5px * var(--u)) rgba(255, 255, 255, 0.42),
+             0 calc(5px * var(--u)) calc(14px * var(--u)) rgba(255, 255, 255, 0.22);
+  --caustic-bar: 0 calc(1px * var(--u)) calc(2.5px * var(--u)) rgba(255, 255, 255, 0.28),
+                 0 calc(5px * var(--u)) calc(14px * var(--u)) rgba(255, 255, 255, 0.14);
 
   --text: #111214;
   --muted: #5c606a;
@@ -346,6 +361,9 @@
      resolves to `none`. That is what silently deleted the whole rim-light
      pass: 27 inset shadows turned into `box-shadow: none`.) */
   --u: 1;
+  --blur-scale: 1;
+  --shadow-scale: 1;
+  --ao-stroke: 1px;
 
   /* Single corner-radius scale. Every component binds to these tokens so
      geometry stays consistent — no parallel theme-specific radius sets. */
@@ -420,11 +438,8 @@
   --z-popover-top: 45;
   --z-modal: 60;
   --z-toast: 80;
-  /* Floating sheets blur a little less than a full panel: they sit above the
-     page, so the material behind them is already soft. */
-  --blur-menu: calc(24px * var(--u));
-
   --titlebar-h: 52px;
+  --titlebar-total: calc(var(--titlebar-h) + env(safe-area-inset-top, 0px));
   --rail-w: 256px;
   --inspector-w: 360px;
 }
@@ -501,12 +516,12 @@ a:hover { text-decoration: underline; }
   top: 0;
   left: 0;
   right: 0;
-  height: var(--titlebar-h);
+  height: var(--titlebar-total);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 14px;
+  padding: env(safe-area-inset-top, 0px) 14px 0;
   z-index: var(--z-sticky);
   min-width: 0;
 }
@@ -542,19 +557,19 @@ a:hover { text-decoration: underline; }
   backdrop-filter: blur(var(--tb-blur));
 }
 /* weakest first (bottom of the stack) -> strongest last (on top) */
-.tb-frost i:nth-child(1) { --tb-blur: 2.5px;
+.tb-frost i:nth-child(1) { --tb-blur: calc(2.5px * var(--blur-scale));
   -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 94%, transparent 100%);
   mask-image: linear-gradient(to bottom, #000 0, #000 94%, transparent 100%); }
-.tb-frost i:nth-child(2) { --tb-blur: 5px;
+.tb-frost i:nth-child(2) { --tb-blur: calc(5px * var(--blur-scale));
   -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 80%, transparent 94%);
   mask-image: linear-gradient(to bottom, #000 0, #000 80%, transparent 94%); }
-.tb-frost i:nth-child(3) { --tb-blur: 7.5px;
+.tb-frost i:nth-child(3) { --tb-blur: calc(7.5px * var(--blur-scale));
   -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 62%, transparent 80%);
   mask-image: linear-gradient(to bottom, #000 0, #000 62%, transparent 80%); }
-.tb-frost i:nth-child(4) { --tb-blur: 9.5px;
+.tb-frost i:nth-child(4) { --tb-blur: calc(9.5px * var(--blur-scale));
   -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 42%, transparent 62%);
   mask-image: linear-gradient(to bottom, #000 0, #000 42%, transparent 62%); }
-.tb-frost i:nth-child(5) { --tb-blur: 11px;
+.tb-frost i:nth-child(5) { --tb-blur: calc(11px * var(--blur-scale));
   -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 22%, transparent 42%);
   mask-image: linear-gradient(to bottom, #000 0, #000 22%, transparent 42%); }
 
@@ -635,10 +650,10 @@ a:hover { text-decoration: underline; }
   border: 0;
   border-radius: var(--r-full);
   background: var(--surface-glass);
-  backdrop-filter: blur(16px) saturate(150%);
-  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(var(--blur-control)) saturate(var(--sat-control));
+  -webkit-backdrop-filter: blur(var(--blur-control)) saturate(var(--sat-control));
   color: var(--muted);
-  box-shadow: var(--shadow-contact), var(--caustic);
+  box-shadow: var(--inset-glow-btn), var(--shadow-contact), var(--caustic);
   transition: background-color var(--d-1) var(--ease), color var(--d-1) var(--ease);
 }
 .icon-btn:hover { color: var(--text); }
@@ -682,7 +697,7 @@ a:hover { text-decoration: underline; }
   /* No caustic: COUIMaterialEffect documents that a content button's caustic
      shadow is rendered by the native RenderNode and is not part of the
      library's own draw — the rim below is the whole edge treatment. */
-  box-shadow: var(--shadow-contact);
+  box-shadow: var(--inset-glow-btn), var(--shadow-contact);
   transition: background-color var(--d-1) var(--ease), opacity var(--d-1) var(--ease);
 }
 /* COUI Button: every capsule carries a white contour light (API 33+),
@@ -699,7 +714,7 @@ a:hover { text-decoration: underline; }
   /* CouiButtonDefaults.material(Primary): edgeWidth 2.8dp + innerGlow, i.e.
      the accent capsule is a lit floating surface too, just with a dimmer rim
      than the neutral glass. */
-  --rim-core: 2.8px;
+  --rim-core: var(--rim-btn-core);
   box-shadow: var(--inset-glow-primary), var(--shadow-contact);
 }
 /* Primary keeps its solid fill; hover/feedback comes from the shared ::after
@@ -787,8 +802,6 @@ a:hover { text-decoration: underline; }
   padding: 2px;
   border-radius: var(--r-full);
   background: var(--container8);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.10);
   gap: 2px;
 }
@@ -811,8 +824,6 @@ a:hover { text-decoration: underline; }
   isolation: isolate;
   color: var(--text);
   background: var(--thumb-bg);
-  backdrop-filter: blur(20px) saturate(150%);
-  -webkit-backdrop-filter: blur(20px) saturate(150%);
   box-shadow: var(--inset-glow-btn), var(--shadow-contact);
 }
 /* COUI segmented indicator: light is a lit white capsule (.8), dark is nearly
@@ -828,7 +839,7 @@ a:hover { text-decoration: underline; }
   flex-direction: column;
   background: var(--rail-bg);
   border-radius: var(--r-card);
-  margin: var(--titlebar-h) 0 12px 12px;
+  margin: var(--titlebar-total) 0 12px 12px;
   box-shadow: var(--inset-glow), var(--shadow-panel);
   min-height: 0;
   overflow-y: auto;
@@ -967,51 +978,59 @@ input::placeholder { color: var(--faint); }
    the pipeline; each component declares --surface-fill. (Previously this rule
    hard-coded --surface-glass, which silently overrode --rail-bg and flattened
    the whole hierarchy.) */
-.rail, .inspector, .new-session-btn, .chip,
-.tool, .menu, .slash-menu, .card {
+.rail, .inspector, .tool, .chip,
+.menu, .slash-menu, .card, .new-session-btn {
   position: relative;
   isolation: isolate;
   background: var(--surface-fill, var(--surface-glass));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+}
+.rail, .inspector, .tool {
+  backdrop-filter: blur(var(--blur-surface)) saturate(var(--sat-surface));
+  -webkit-backdrop-filter: blur(var(--blur-surface)) saturate(var(--sat-surface));
+}
+.chip {
+  backdrop-filter: blur(var(--blur-control)) saturate(var(--sat-control));
+  -webkit-backdrop-filter: blur(var(--blur-control)) saturate(var(--sat-control));
+}
+.menu, .slash-menu {
+  --surface-fill: var(--surface-glass-strong);
+  backdrop-filter: blur(var(--blur-overlay)) saturate(var(--sat-overlay));
+  -webkit-backdrop-filter: blur(var(--blur-overlay)) saturate(var(--sat-overlay));
 }
 .rail, .inspector { --surface-fill: var(--rail-bg); }
-.menu, .slash-menu { --surface-fill: var(--surface-glass-strong); }
+.inspector .card { --surface-fill: var(--surface-nested); }
+.rail .new-session-btn { --surface-fill: var(--surface-glass); }
 
 /* ------------------------------------------------------------ rim light
    One ring, many presets. COUI draws the contour as a distance field along
-   the shape: a solid core at the edge (2-4dp), a short falloff inward, and a
-   different weight at the top ("near", 0.7x line) and the bottom ("far": 0.6x
-   for panels, 1.0x for capsules and circles — capsules are lit from below).
+   the shape: a solid core at the edge, a short falloff inward, and a
+   different weight at the top ("near") and the bottom ("far"). */
 
-   A component picks its preset by appearing in one of the lists below; the
-   geometry and gradient stops live in exactly one place. The mask
-   pair (content-box XOR border-box) keeps the ring inside the border radius,
-   which is what makes it follow the squircle instead of drawing a rectangle. */
-
-/* Preset assignment. Five lists instead of seventeen copies of the same three
-   declarations — a component joins one list and inherits the whole triple. */
 .rail,
 .inspector,
 .card,
-.tool,
+.tool {
+  --rim-a: var(--rim-panel-a);
+  --rim-b: var(--rim-panel-b);
+  --rim-core: var(--rim-panel-core);
+}
 .menu,
 .slash-menu,
 .modal-dialog,
 .composer,
 .ctx-pop,
 .toast {
-  --rim-a: var(--rim-panel-a);
-  --rim-b: var(--rim-panel-b);
-  --rim-core: var(--rim-panel-core);
+  --rim-a: var(--rim-float-a);
+  --rim-b: var(--rim-float-b);
+  --rim-core: var(--rim-float-core);
 }
-/* CouiButtonStyle.Secondary contour: SrcOver white .8 light / .1 dark, 3dp, so
-   near .56 / far .80 — the capsule is lit from below. */
+/* CouiButtonStyle.Secondary contour: capsules are lit from below. */
 .icon-btn,
 .btn,
 .new-session-btn,
 .model-btn,
-.provider-btn {
+.provider-btn,
+.orch-toggle {
   --rim-a: var(--rim-btn-a);
   --rim-b: var(--rim-btn-b);
   --rim-core: var(--rim-btn-core);
@@ -1052,6 +1071,7 @@ input::placeholder { color: var(--faint); }
 .icon-btn::before,
 .model-btn::before,
 .provider-btn::before,
+.orch-toggle::before,
 .chip::before,
 .tabs button.active::before,
 .seg button.active::before {
@@ -1061,11 +1081,6 @@ input::placeholder { color: var(--faint); }
   z-index: 2;
   border-radius: inherit;
   pointer-events: none;
-  /* Two inset hairlines follow the border radius natively: the top one is the
-     lit edge ("near"), the bottom one is the reflected edge ("far"). This is
-     the mask-free equivalent of COUI's distance-field contour and works in
-     every engine, including WebKitGTK/older Safari where mask-composite does
-     not exist (where the previous masked ring vanished entirely). */
   box-shadow:
     inset 0 var(--rim-core, var(--rim-panel-core)) 0 -0.5px
       rgba(var(--rim-rgb), var(--rim-a, var(--rim-panel-a))),
@@ -1073,10 +1088,48 @@ input::placeholder { color: var(--faint); }
       rgba(var(--rim-rgb), var(--rim-b, var(--rim-panel-b)));
 }
 
+@supports (mask-composite: exclude) or (-webkit-mask-composite: xor) {
+  .rail::before,
+  .inspector::before,
+  .card::before,
+  .tool::before,
+  .menu::before,
+  .slash-menu::before,
+  .modal-dialog::before,
+  .composer::before,
+  .ctx-pop::before,
+  .toast::before,
+  .new-session-btn::before,
+  .btn::before,
+  .icon-btn::before,
+  .model-btn::before,
+  .provider-btn::before,
+  .orch-toggle::before,
+  .chip::before,
+  .tabs button.active::before,
+  .seg button.active::before {
+    box-shadow: none;
+    padding: var(--rim-core, var(--rim-panel-core));
+    background: linear-gradient(
+      180deg,
+      rgba(var(--rim-rgb), var(--rim-a, var(--rim-panel-a))) 0%,
+      rgba(var(--rim-rgb), calc(var(--rim-a, var(--rim-panel-a)) * 0.35)) 14%,
+      rgba(var(--rim-rgb), 0) 36%,
+      rgba(var(--rim-rgb), 0) 64%,
+      rgba(var(--rim-rgb), calc(var(--rim-b, var(--rim-panel-b)) * 0.35)) 86%,
+      rgba(var(--rim-rgb), var(--rim-b, var(--rim-panel-b))) 100%
+    );
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+  }
+}
+
 .canvas {
   flex: 1;
   overflow-y: auto;
-  padding: calc(28px + var(--titlebar-h)) 28px 14px;
+  padding: calc(28px + var(--titlebar-total)) 28px 14px;
 }
 .canvas-inner {
   width: 100%;
@@ -1126,8 +1179,6 @@ input::placeholder { color: var(--faint); }
 .chip {
   padding: 7px 14px;
   background: var(--surface-glass);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   border: 0;
   border-radius: var(--r-full);
   font-size: var(--fs-label);
@@ -1436,8 +1487,8 @@ input::placeholder { color: var(--faint); }
   /* CouiMessageInputBar: translucent material + directional contour.
      Geometry follows the bar, not a form: one sheet, the caret lives in it. */
   background: var(--input-bg);
-  backdrop-filter: blur(28px) saturate(160%);
-  -webkit-backdrop-filter: blur(28px) saturate(160%);
+  backdrop-filter: blur(var(--blur-surface)) saturate(var(--sat-surface));
+  -webkit-backdrop-filter: blur(var(--blur-surface)) saturate(var(--sat-surface));
   border-radius: var(--r-input);
   min-height: 50px;
   padding: 9px 9px 9px 15px;
@@ -1446,8 +1497,7 @@ input::placeholder { color: var(--faint); }
   gap: 5px;
   /* CouiMessageInputBarDefaults lays a caustic band 4.9dp UNDER the bar before
      the drop shadow: light spilling off the sheet onto the page. */
-  box-shadow: inset 0 2px 18px rgba(255, 255, 255, var(--glow-panel)),
-              inset 0 -2px 12px rgba(255, 255, 255, calc(var(--glow-panel) * 0.6)),
+  box-shadow: var(--inset-glow-float),
               var(--caustic-bar),
               var(--shadow-float);
   transition: box-shadow var(--d-2) var(--ease);
@@ -1456,8 +1506,7 @@ input::placeholder { color: var(--faint); }
    contour instead of drawing a 3px ring outside the shape. */
 .composer:focus-within {
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 34%, transparent),
-              inset 0 2px 18px rgba(255, 255, 255, var(--glow-panel)),
-              inset 0 -2px 12px rgba(255, 255, 255, calc(var(--glow-panel) * 0.6)),
+              var(--inset-glow-float),
               var(--caustic-bar),
               var(--shadow-float);
 }
@@ -1538,8 +1587,6 @@ input::placeholder { color: var(--faint); }
   border: 0;
   border-radius: var(--r-full);
   background: var(--pill-bg);
-  backdrop-filter: blur(18px) saturate(150%);
-  -webkit-backdrop-filter: blur(18px) saturate(150%);
   color: var(--text);
   max-width: 240px;
   min-width: 0;
@@ -1587,9 +1634,7 @@ input::placeholder { color: var(--faint); }
   padding: 8px;
   border-radius: var(--r-menu);
   background: var(--surface-glass-strong);
-  backdrop-filter: blur(var(--blur-menu)) saturate(var(--glass-sat-float));
-  -webkit-backdrop-filter: blur(var(--blur-menu)) saturate(var(--glass-sat-float));
-  box-shadow: var(--inset-glow), var(--shadow-menu);
+  box-shadow: var(--inset-glow-float), var(--shadow-menu);
   z-index: var(--z-popover);
   transform-origin: bottom left;
   animation: menu-in var(--d-spring-menu) var(--spring-menu);
@@ -1853,10 +1898,8 @@ input::placeholder { color: var(--faint); }
   right: 0;
   bottom: calc(100% + 10px);
   background: var(--surface-glass-strong);
-  backdrop-filter: blur(var(--blur-menu)) saturate(var(--glass-sat-float));
-  -webkit-backdrop-filter: blur(var(--blur-menu)) saturate(var(--glass-sat-float));
   border-radius: var(--r-menu);
-  box-shadow: var(--inset-glow), var(--shadow-menu);
+  box-shadow: var(--inset-glow-float), var(--shadow-menu);
   padding: 8px;
   max-height: 260px;
   overflow-y: auto;
@@ -1887,7 +1930,7 @@ input::placeholder { color: var(--faint); }
   min-height: 0;
   background: var(--rail-bg);
   border-radius: var(--r-card);
-  margin: var(--titlebar-h) 12px 12px 0;
+  margin: var(--titlebar-total) 12px 12px 0;
   box-shadow: var(--inset-glow), var(--shadow-panel);
 }
 
@@ -2086,10 +2129,10 @@ input::placeholder { color: var(--faint); }
   display: flex;
   flex-direction: column;
   background: var(--surface-glass-strong);
-  backdrop-filter: blur(34px) saturate(var(--glass-sat-float));
-  -webkit-backdrop-filter: blur(34px) saturate(var(--glass-sat-float));
+  backdrop-filter: blur(var(--blur-overlay)) saturate(var(--sat-overlay));
+  -webkit-backdrop-filter: blur(var(--blur-overlay)) saturate(var(--sat-overlay));
   border-radius: var(--r-dialog);
-  box-shadow: var(--inset-glow), var(--shadow-modal);
+  box-shadow: var(--inset-glow-float), var(--shadow-modal);
   overflow: hidden;
   animation: modal-in var(--d-spring-modal) var(--spring-modal);
 }
@@ -2151,10 +2194,10 @@ input::placeholder { color: var(--faint); }
   gap: 8px;
   padding: 10px 14px;
   background: var(--surface-glass-strong);
-  backdrop-filter: blur(var(--blur-menu)) saturate(var(--glass-sat-float));
-  -webkit-backdrop-filter: blur(var(--blur-menu)) saturate(var(--glass-sat-float));
+  backdrop-filter: blur(var(--blur-overlay)) saturate(var(--sat-overlay));
+  -webkit-backdrop-filter: blur(var(--blur-overlay)) saturate(var(--sat-overlay));
   border-radius: var(--r-l);
-  box-shadow: var(--inset-glow), var(--shadow-menu);
+  box-shadow: var(--inset-glow-float), var(--shadow-menu);
   font-size: var(--fs-dense);
   line-height: 1.45;
   animation: toast-in var(--d-spring-snappy) var(--spring-snappy);
@@ -2172,7 +2215,7 @@ input::placeholder { color: var(--faint); }
 
 .scrim {
   position: fixed;
-  inset: var(--titlebar-h) 0 0 0;
+  inset: var(--titlebar-total) 0 0 0;
   background: var(--scrim-bg);
   backdrop-filter: blur(4px);
   z-index: var(--z-scrim);
@@ -2205,14 +2248,16 @@ input::placeholder { color: var(--faint); }
   }
   .inspector {
     position: fixed;
-    top: var(--titlebar-h);
+    top: var(--titlebar-total);
     right: 0;
-    bottom: 0;
-    width: min(380px, 92vw);
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    margin: 8px;
+    width: min(380px, calc(100vw - 16px));
+    --surface-fill: var(--drawer-bg);
     z-index: var(--z-drawer);
-    transform: translateX(102%);
+    transform: translateX(calc(100% + 16px));
     transition: transform var(--d-spring-modal) var(--spring-modal);
-    box-shadow: var(--shadow-modal);
+    box-shadow: var(--inset-glow-float), var(--shadow-modal);
   }
   .app.inspector-open .inspector { transform: none; }
   .app.hide-inspector .inspector { display: flex; }
@@ -2226,24 +2271,49 @@ input::placeholder { color: var(--faint); }
   }
   .rail {
     position: fixed;
-    top: var(--titlebar-h);
+    top: var(--titlebar-total);
     left: 0;
-    bottom: 0;
-    width: min(280px, 88vw);
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    margin: 8px;
+    width: min(280px, calc(100vw - 16px));
+    --surface-fill: var(--drawer-bg);
     z-index: var(--z-drawer);
-    transform: translateX(-102%);
+    transform: translateX(calc(-100% - 16px));
     transition: transform var(--d-spring-modal) var(--spring-modal);
-    box-shadow: var(--shadow-modal);
+    box-shadow: var(--inset-glow-float), var(--shadow-modal);
   }
   .app.rail-open .rail { transform: none; }
   .app.hide-rail .rail { display: flex; }
   .ws-path { display: none; }
-  .canvas { padding: calc(18px + var(--titlebar-h)) 14px 8px; }
-  .composer-wrap { padding: 6px 14px 14px; }
+  .canvas { padding: calc(18px + var(--titlebar-total)) 14px 8px; }
+  .composer-wrap { padding: 6px 14px calc(14px + env(safe-area-inset-bottom, 0px)); }
 }
 
 @media (max-width: 640px) {
+  :root {
+    --u: 1;
+    --blur-scale: 0.78;
+    --shadow-scale: 0.82;
+  }
   .model-btn { max-width: 150px; }
+  .composer-wrap { padding: 6px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .composer-controls { overflow-x: auto; scrollbar-width: none; }
+  .composer-controls::-webkit-scrollbar { display: none; }
+  .menu { width: min(280px, calc(100vw - 28px)); }
+  .toasts {
+    right: 12px;
+    left: 12px;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+    max-width: none;
+  }
+  .modal-backdrop {
+    align-items: flex-end;
+    padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+  .modal-dialog {
+    width: 100%;
+    max-height: 84dvh;
+  }
 }
 
 /* ------------------------------------------------ composer attachments
@@ -2282,7 +2352,7 @@ input::placeholder { color: var(--faint); }
   background: var(--pill-bg);
   color: var(--muted);
   cursor: pointer;
-  box-shadow: inset 0 0 0 1px var(--hairline), var(--shadow-contact);
+  box-shadow: var(--inset-glow-btn), var(--shadow-contact);
   transition: color var(--d-1) var(--ease), background-color var(--d-1) var(--ease),
               box-shadow var(--d-1) var(--ease);
 }
@@ -2441,9 +2511,9 @@ input::placeholder { color: var(--faint); }
   z-index: var(--z-popover-top);
   border-radius: var(--r-menu);
   background: var(--surface-glass-strong);
-  backdrop-filter: blur(var(--blur-menu)) saturate(var(--glass-sat-float));
-  -webkit-backdrop-filter: blur(var(--blur-menu)) saturate(var(--glass-sat-float));
-  box-shadow: var(--inset-glow), var(--shadow-menu);
+  backdrop-filter: blur(var(--blur-overlay)) saturate(var(--sat-overlay));
+  -webkit-backdrop-filter: blur(var(--blur-overlay)) saturate(var(--sat-overlay));
+  box-shadow: var(--inset-glow-float), var(--shadow-menu);
   opacity: 0;
   visibility: hidden;
   transform: translateY(5px) scale(0.97);
@@ -2452,12 +2522,19 @@ input::placeholder { color: var(--faint); }
               visibility var(--d-1) var(--ease);
 }
 .ctx.open .ctx-pop,
-.ctx:not(.dismissed):hover .ctx-pop,
 .ctx:not(.dismissed):focus-within .ctx-pop {
   opacity: 1;
   visibility: visible;
   transform: none;
   pointer-events: auto;
+}
+@media (hover: hover) {
+  .ctx:not(.dismissed):hover .ctx-pop {
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+    pointer-events: auto;
+  }
 }
 .ctx-pop-head {
   display: flex;
@@ -2745,9 +2822,10 @@ input::placeholder { color: var(--faint); }
    banded ratio keeps every product valid in every engine. 1150px is the width
    where the composer reaches its designed measure; 1.4 is the ceiling, past
    which the 2dp contour starts reading as a drawn outline instead of light. */
-@media (min-width: 1150px) { :root { --u: 1.15; } }
-@media (min-width: 1350px) { :root { --u: 1.28; } }
-@media (min-width: 1550px) { :root { --u: 1.4; } }
+@media (min-width: 1150px) { :root { --u: 1.12; } }
+@media (min-width: 1400px) { :root { --u: 1.22; } }
+@media (min-width: 1680px) { :root { --u: 1.30; } }
+@media (min-resolution: 2dppx) { :root { --ao-stroke: 0.5px; } }
 
 /* ------------------------------------------------------------- touch targets
    COUI is drawn for a 400dp phone where every control is at least 44dp, so a
@@ -2802,6 +2880,67 @@ input::placeholder { color: var(--faint); }
   .menu-row { padding-inline: 14px; }
   .session-actions { gap: 0; }
   .session-row { padding-block: 2px; }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .session-actions,
+  .msg-actions,
+  .turn-actions {
+    opacity: 0.85;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  [data-theme="dark"] {
+    --rail-bg: #18181d;
+    --drawer-bg: #18181d;
+    --surface-glass: #1e1e24;
+    --input-bg: #1f1f26;
+    --surface-glass-strong: #26262e;
+  }
+  [data-theme="light"] {
+    --rail-bg: #eaecf0;
+    --drawer-bg: #f0f2f6;
+    --surface-glass: #f5f6f9;
+    --input-bg: #f7f8fb;
+    --surface-glass-strong: #fafbfd;
+  }
+  .tb-frost,
+  .icon-btn,
+  .rail,
+  .inspector,
+  .tool,
+  .chip,
+  .composer,
+  .menu,
+  .slash-menu,
+  .modal-dialog,
+  .toast,
+  .ctx-pop,
+  .modal-backdrop,
+  .scrim {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root,
+  [data-theme="dark"] {
+    --rail-bg: #18181d;
+    --drawer-bg: #18181d;
+    --surface-glass: #1e1e24;
+    --input-bg: #1f1f26;
+    --surface-glass-strong: #26262e;
+  }
+  [data-theme="light"] {
+    --rail-bg: #eaecf0;
+    --drawer-bg: #f0f2f6;
+    --surface-glass: #f5f6f9;
+    --input-bg: #f7f8fb;
+    --surface-glass-strong: #fafbfd;
+  }
 }
 
 /* Accessibility-only text: present for assistive tech, never painted. */
