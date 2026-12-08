@@ -55,26 +55,26 @@
      25/255 fill that is +10 levels, i.e. alpha ~0.06 white. Every value here
      is that overlay-equivalent, never the nominal Android alpha. */
   --rim-rgb: 255, 255, 255;
-  --rim-panel-a: 0.10;
-  --rim-panel-b: 0.06;
-  --rim-panel-core: calc(1.2px * var(--u));
-  --rim-float-a: 0.13;
-  --rim-float-b: 0.08;
-  --rim-float-core: calc(1.2px * var(--u));
+  --rim-panel-a: 0.13;
+  --rim-panel-b: 0.09;
+  --rim-panel-core: calc(1.15px * var(--u));
+  --rim-float-a: 0.16;
+  --rim-float-b: 0.12;
+  --rim-float-core: calc(1.3px * var(--u));
   --rim-btn-a: 0.12;
-  --rim-btn-b: 0.16;
-  --rim-btn-core: calc(1.1px * var(--u));
-  --rim-chip-a: 0.09;
-  --rim-chip-b: 0.12;
-  --rim-chip-core: calc(1px * var(--u));
-  --rim-thumb-a: 0.08;
-  --rim-thumb-b: 0.11;
-  --rim-thumb-core: calc(1px * var(--u));
-  --rim-primary-a: 0.20;
-  --rim-primary-b: 0.28;
+  --rim-btn-b: 0.18;
+  --rim-btn-core: calc(1.15px * var(--u));
+  --rim-chip-a: 0.11;
+  --rim-chip-b: 0.15;
+  --rim-chip-core: calc(1.05px * var(--u));
+  --rim-thumb-a: 0.10;
+  --rim-thumb-b: 0.14;
+  --rim-thumb-core: calc(1.05px * var(--u));
+  --rim-primary-a: 0.22;
+  --rim-primary-b: 0.30;
   --inset-glow-primary: inset 0 calc(2px * var(--u)) calc(9px * var(--u)) rgba(255, 255, 255, 0.10);
-  --inset-glow: inset 0 calc(2px * var(--u)) calc(12px * var(--u)) rgba(255, 255, 255, 0.045);
-  --inset-glow-btn: inset 0 calc(1.5px * var(--u)) calc(8px * var(--u)) rgba(255, 255, 255, 0.04);
+  --inset-glow: inset 0 calc(1.5px * var(--u)) calc(12px * var(--u)) rgba(255, 255, 255, 0.035);
+  --inset-glow-btn: inset 0 calc(1.5px * var(--u)) calc(9px * var(--u)) rgba(255, 255, 255, 0.045);
 
   /* State feedback — CouiStateFeedback.kt: hover 0x26 / press 0x33 /
      focus 0x33 accent in dark. Feedback is an alpha mask, never a scale. */
@@ -88,7 +88,7 @@
   --btn-h-sm: 32px;
   /* CouiMessageInputBarDefaults.material: mix 0x80666666 OVERLAY,
      blend 0xB3262626 LUMINOSITY, blur 25px. */
-  --input-bg: rgba(30, 30, 36, 0.70);
+  --input-bg: rgba(30, 30, 35, 0.68);
   --input-scrim: rgba(11, 11, 14, 0);
   --input-scrim-end: rgba(11, 11, 14, 0.86);
   --chip-text: rgba(255, 255, 255, 0.9);   /* 0xE6FFFFFF */
@@ -104,7 +104,7 @@
   /* Toolbar attachment inside the composer (model picker). --surface-glass
      composites to the same value as the composer itself, so the pill only had
      its rim to exist by; this is one step up, level with the mode track. */
-  --pill-bg: rgba(255, 255, 255, 0.085);
+  --pill-bg: rgba(255, 255, 255, 0.08);
   --btn-bg: rgba(255, 255, 255, 0.11);
   --dialog-scrim: 0.6;                     /* CouiDialogDefaults.dimAmount */
 
@@ -166,7 +166,7 @@
   color-scheme: light;
 
   /* Sunlit sand canvas + frosted sea-glass pebble luminance ladder */
-  --bg: #eceef2;
+  --bg: #eef0f3;
   --ambient-1: rgba(26, 140, 255, 0.08);
   --ambient-2: rgba(150, 115, 225, 0.055);
   --ambient-3: rgba(255, 255, 255, 0.42);
@@ -212,25 +212,26 @@
      a step below, using a faintly cool grey instead of pure white. */
   --rim-rgb: 255, 255, 255;
   --rim-panel-a: 0.96;
-  --rim-panel-b: 0.72;
-  --rim-panel-core: calc(2.2px * var(--u));
+  --rim-panel-b: 0.76;
+  --rim-panel-core: calc(1.4px * var(--u));
   --rim-float-a: 1;
-  --rim-float-b: 0.80;
-  --rim-float-core: calc(2.4px * var(--u));
-  --rim-btn-a: 0.92;
+  --rim-float-b: 0.84;
+  --rim-float-core: calc(1.6px * var(--u));
+  --rim-btn-a: 0.90;
   --rim-btn-b: 1;
-  --rim-btn-core: calc(1.8px * var(--u));
-  --rim-chip-a: 0.84;
-  --rim-chip-b: 0.94;
-  --rim-chip-core: calc(1.4px * var(--u));
+  --rim-btn-core: calc(1.3px * var(--u));
+  --rim-chip-a: 0.85;
+  --rim-chip-b: 0.95;
+  --rim-chip-core: calc(1.2px * var(--u));
   --rim-thumb-a: 0.90;
   --rim-thumb-b: 1;
-  --rim-thumb-core: calc(1.4px * var(--u));
-  --rim-primary-a: 0.24;
-  --rim-primary-b: 0.34;
-  --inset-glow-primary: inset 0 calc(2px * var(--u)) calc(9px * var(--u)) rgba(255, 255, 255, 0.16);
-  --inset-glow: inset 0 calc(2px * var(--u)) calc(14px * var(--u)) rgba(255, 255, 255, 0.34);
-  --inset-glow-btn: inset 0 calc(1.5px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, 0.28);
+  --rim-thumb-core: calc(1.2px * var(--u));
+  --rim-primary-a: 0.26;
+  --rim-primary-b: 0.36;
+  --inset-glow-primary: inset 0 calc(2px * var(--u)) calc(9px * var(--u)) rgba(255, 255, 255, 0.18);
+  --inset-glow: inset 0 calc(2px * var(--u)) calc(14px * var(--u)) rgba(255, 255, 255, 0.44),
+                inset 0 calc(-1.5px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, 0.22);
+  --inset-glow-btn: inset 0 calc(1.5px * var(--u)) calc(10px * var(--u)) rgba(255, 255, 255, 0.34);
 
   /* COUI 17 light feedback: hover 0x14 / press 0x1F black, focus 0x1F accent. */
   --state-hover: rgba(0, 0, 0, 0.055);
@@ -241,9 +242,9 @@
   --btn-h-sm: 32px;
   /* CouiMessageInputBarDefaults.material light: mix 0xB3666666 COLOR_DODGE,
      blend 0x99F5F5F5 LUMINOSITY, blur 25px. */
-  --input-bg: rgba(246, 248, 252, 0.80);
-  --input-scrim: rgba(236, 238, 242, 0);
-  --input-scrim-end: rgba(236, 238, 242, 0.92);
+  --input-bg: rgba(246, 248, 251, 0.76);
+  --input-scrim: rgba(238, 240, 243, 0);
+  --input-scrim-end: rgba(238, 240, 243, 0.94);
   --chip-text: rgba(0, 0, 0, 0.9);         /* 0xE6000000 */
   --chip-bg: rgba(248, 250, 254, 0.76);
   --thumb-bg: rgba(255, 255, 255, 0.90);
@@ -490,10 +491,8 @@ a:hover { text-decoration: underline; }
        which is why the blur finally has something to blur.
      · Oplus createGradientBlurEffect(30px, 0, speed 3) ramps the radius as
        ratio = 1 - (y/H)^3: strongest at the top, zero at the bottom edge.
-       CSS cannot ramp a single backdrop-filter, so the band is composited
-       from five fixed-radius layers, each masked to one slice of the ramp.
-       The stronger layer paints on top, so adjacent slices cross-fade into a
-       continuous ramp instead of five visible steps.
+       A single masked backdrop-filter layer fades cleanly to 0 at the bottom
+       edge without stacking multiple composited blur passes.
      · GradientBackgroundDrawable then draws the sheet over the blur: light
        alpha 1 / 0.7 / 0 at 0 / 60% / 100%, dark 0.4 -> 0. Because both the
        blur and the sheet reach exactly 0 at the bottom edge, the bar leaves
@@ -676,6 +675,7 @@ a:hover { text-decoration: underline; }
 .item,
 .model-btn,
 .provider-btn,
+.orch-toggle,
 .menu-row,
 .slash-item,
 .seg button,
@@ -692,6 +692,7 @@ a:hover { text-decoration: underline; }
 .item::after,
 .model-btn::after,
 .provider-btn::after,
+.orch-toggle::after,
 .menu-row::after,
 .slash-item::after,
 .seg button::after,
@@ -715,6 +716,7 @@ a:hover { text-decoration: underline; }
 .item:active::after,
 .model-btn:active::after,
 .provider-btn:active::after,
+.orch-toggle:active::after,
 .menu-row:active::after,
 .slash-item:active::after,
 .seg button:active::after,
@@ -729,7 +731,8 @@ a:hover { text-decoration: underline; }
 .icon-btn:hover::after,
 .new-session-btn:hover::after,
 .model-btn:hover::after,
-.provider-btn:hover::after { opacity: 0.5; }
+.provider-btn:hover::after,
+.orch-toggle:hover::after { opacity: 0.5; }
 
 .btn:disabled::after { opacity: 0; }
 
@@ -1018,10 +1021,51 @@ input::placeholder { color: var(--faint); }
   border-radius: inherit;
   pointer-events: none;
   box-shadow:
-    inset 0 var(--rim-core, var(--rim-panel-core)) 0 -0.5px
+    inset 0 var(--rim-core, var(--rim-panel-core)) 0.5px 0
       rgba(var(--rim-rgb), var(--rim-a, var(--rim-panel-a))),
-    inset 0 calc(var(--rim-core, var(--rim-panel-core)) * -0.85) 0 -0.5px
+    inset 0 calc(var(--rim-core, var(--rim-panel-core)) * -0.85) 0.5px 0
       rgba(var(--rim-rgb), var(--rim-b, var(--rim-panel-b)));
+}
+
+@supports (mask-image: linear-gradient(#000, #000)) or (-webkit-mask-image: linear-gradient(#000, #000)) {
+  .rail::before,
+  .inspector::before,
+  .card::before,
+  .tool::before,
+  .menu::before,
+  .slash-menu::before,
+  .modal-dialog::before,
+  .composer::before,
+  .ctx-pop::before,
+  .toast::before,
+  .new-session-btn::before,
+  .btn::before,
+  .icon-btn::before,
+  .model-btn::before,
+  .provider-btn::before,
+  .orch-toggle::before,
+  .chip::before,
+  .tabs button.active::before,
+  .seg button.active::before {
+    box-shadow: none;
+    border: var(--rim-core, var(--rim-panel-core)) solid rgb(var(--rim-rgb));
+    -webkit-mask-image: linear-gradient(
+      180deg,
+      rgba(0, 0, 0, var(--rim-a, var(--rim-panel-a))) 0%,
+      rgba(0, 0, 0, calc(var(--rim-a, var(--rim-panel-a)) * 0.35)) 22%,
+      rgba(0, 0, 0, calc((var(--rim-a, var(--rim-panel-a)) + var(--rim-b, var(--rim-panel-b))) * 0.10)) 50%,
+      rgba(0, 0, 0, calc(var(--rim-b, var(--rim-panel-b)) * 0.35)) 78%,
+      rgba(0, 0, 0, var(--rim-b, var(--rim-panel-b))) 100%
+    );
+    mask-image: linear-gradient(
+      180deg,
+      rgba(0, 0, 0, var(--rim-a, var(--rim-panel-a))) 0%,
+      rgba(0, 0, 0, calc(var(--rim-a, var(--rim-panel-a)) * 0.35)) 22%,
+      rgba(0, 0, 0, calc((var(--rim-a, var(--rim-panel-a)) + var(--rim-b, var(--rim-panel-b))) * 0.10)) 50%,
+      rgba(0, 0, 0, calc(var(--rim-b, var(--rim-panel-b)) * 0.35)) 78%,
+      rgba(0, 0, 0, var(--rim-b, var(--rim-panel-b))) 100%
+    );
+  }
 }
 
 .canvas {
@@ -1379,6 +1423,7 @@ input::placeholder { color: var(--faint); }
 
 .composer {
   position: relative;
+  isolation: isolate;
   width: 100%;
   max-width: 780px;
   margin: 0 auto;
@@ -1393,8 +1438,7 @@ input::placeholder { color: var(--faint); }
   display: flex;
   flex-direction: column;
   gap: 5px;
-  /* CouiMessageInputBarDefaults lays a caustic band 4.9dp UNDER the bar before
-     the drop shadow: light spilling off the sheet onto the page. */
+  /* Subsurface inner glow + floating directional drop shadow. */
   box-shadow: var(--inset-glow), var(--shadow-float);
   transition: box-shadow var(--d-2) var(--ease);
 }
@@ -2236,6 +2280,8 @@ input::placeholder { color: var(--faint); }
 /* Orchestrator toggle — the kit's AI glyph in a circular attachment. Unlit at
    rest, accent glass while the dual-model loop is running. */
 .orch-toggle {
+  position: relative;
+  isolation: isolate;
   flex: 0 0 auto;
   display: grid;
   place-items: center;
@@ -2399,6 +2445,7 @@ input::placeholder { color: var(--faint); }
 /* Hover sheet — same material as the model menu, opened upward. */
 .ctx-pop {
   position: absolute;
+  isolation: isolate;
   right: -4px;
   bottom: calc(100% + 10px);
   width: 236px;
