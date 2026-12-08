@@ -98,10 +98,10 @@ pub fn draw_with_hits(frame: &mut Frame, app: &App, hits: &mut HitMap) {
     if show_rail {
         let columns =
             Layout::horizontal([Constraint::Min(24), Constraint::Length(RAIL_WIDTH)]).split(rows[0]);
-        draw_transcript(frame, app, columns[0]);
+        draw_transcript(frame, app, columns[0], hits);
         draw_rail(frame, app, columns[1], hits);
     } else {
-        draw_transcript(frame, app, rows[0]);
+        draw_transcript(frame, app, rows[0], hits);
     }
 
     if app.busy {
@@ -141,6 +141,22 @@ pub fn draw_with_hits(frame: &mut Frame, app: &App, hits: &mut HitMap) {
                 key,
             } => {
                 draw_login_modal(frame, area, *provider_index, key, hits);
+            }
+            Modal::SessionPicker { query, selected } => {
+                draw_session_picker(frame, app, area, query, *selected, hits);
+            }
+            Modal::TurnPicker {
+                mode,
+                query,
+                selected,
+            } => {
+                draw_turn_picker(frame, app, area, *mode, query, *selected, hits);
+            }
+            Modal::MessageActions {
+                turn_index,
+                selected,
+            } => {
+                draw_message_actions(frame, app, area, *turn_index, *selected, hits);
             }
         }
     }
@@ -183,7 +199,7 @@ fn draw_activity(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_transcript(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     let inner = Rect {
         x: area.x.saturating_add(2),
         y: area.y,
@@ -191,10 +207,46 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect) {
         height: area.height,
     };
     let width = (inner.width as usize).min(108).max(10);
-    let lines = wrap_lines(&transcript_lines(app, width), width);
+    let (lines, user_ranges) = if app.items.is_empty() {
+        (wrap_lines(&welcome_lines(app, width), width), Vec::new())
+    } else {
+        let mut all_lines = Vec::new();
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+        let mut user_idx = 0usize;
+        for (item_idx, item) in app.items.iter().enumerate() {
+            let item_lines = wrap_lines(&single_item_lines(app, item), width);
+            let start = all_lines.len();
+            all_lines.extend(item_lines);
+            let end = all_lines.len();
+            if matches!(item, Item::User { .. }) {
+                ranges.push((start, end, user_idx));
+                user_idx += 1;
+            }
+            if item_idx + 1 < app.items.len() {
+                all_lines.push(Line::from(""));
+            }
+        }
+        (all_lines, ranges)
+    };
     let height = inner.height as usize;
     let max_scroll = lines.len().saturating_sub(height);
     let offset = max_scroll.saturating_sub(app.scroll.min(max_scroll));
+
+    for (start, end, uidx) in user_ranges {
+        let vis_start = start.max(offset);
+        let vis_end = end.min(offset + height);
+        if vis_start < vis_end {
+            hits.push(
+                Rect {
+                    x: inner.x,
+                    y: inner.y + (vis_start - offset) as u16,
+                    width: inner.width,
+                    height: (vis_end - vis_start) as u16,
+                },
+                HitAction::OpenMessageActions(uidx),
+            );
+        }
+    }
 
     frame.render_widget(
         Paragraph::new(Text::from(lines))
@@ -213,7 +265,16 @@ pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     }
 
     for item in &app.items {
-        match item {
+        lines.extend(single_item_lines(app, item));
+        lines.push(Line::from(""));
+    }
+    lines.pop();
+    lines
+}
+
+fn single_item_lines(app: &App, item: &Item) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    match item {
             Item::User { text } => {
                 for (index, raw) in text.lines().enumerate() {
                     let mut spans = vec![Span::styled(
@@ -280,9 +341,6 @@ pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 }
             }
         }
-        lines.push(Line::from(""));
-    }
-    lines.pop();
     lines
 }
 
@@ -1372,6 +1430,451 @@ fn draw_model_picker(
     ));
 }
 
+fn format_relative_age(updated_at_ms: u64) -> String {
+    if updated_at_ms == 0 {
+        return "-".into();
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let diff_s = now_ms.saturating_sub(updated_at_ms) / 1000;
+    if diff_s < 60 {
+        "now".into()
+    } else if diff_s < 3600 {
+        format!("{}m", diff_s / 60)
+    } else if diff_s < 86_400 {
+        format!("{}h", diff_s / 3600)
+    } else {
+        format!("{}d", diff_s / 86_400)
+    }
+}
+
+fn draw_session_picker(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    query: &str,
+    selected: usize,
+    hits: &mut HitMap,
+) {
+    let matches = app.filtered_sessions();
+    let width = area.width.min(82).max(46);
+    let height = area.height.min(20).max(11);
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    hits.push(area, HitAction::CloseOverlay);
+    hits.push(rect, HitAction::Noop);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::ACCENT))
+        .style(Style::default().bg(theme::MODAL_BG))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            " Sessions \u{2014} resume or start new ",
+            theme::bold(theme::accent()),
+        ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1), // filter
+        Constraint::Length(1), // separator
+        Constraint::Min(3),    // list
+        Constraint::Length(1), // hints
+    ])
+    .split(inner);
+
+    let filter_line = Line::from(vec![
+        Span::styled("Filter: ", theme::accent()),
+        Span::styled(query.to_string(), theme::bold(theme::text())),
+    ]);
+    frame.render_widget(Paragraph::new(filter_line), rows[0]);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "\u{2500}".repeat(rows[1].width as usize),
+            Style::default().fg(theme::BORDER),
+        )),
+        rows[1],
+    );
+
+    let list_height = rows[2].height as usize;
+    if matches.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled(
+                "  (no saved sessions in .myriad/sessions — press ^N to start one)",
+                theme::dim(),
+            )])),
+            rows[2],
+        );
+    } else {
+        let selected = selected.min(matches.len().saturating_sub(1));
+        let start = selected.saturating_sub(list_height.saturating_sub(1));
+        let end = (start + list_height).min(matches.len());
+        let items: Vec<ListItem<'_>> = matches[start..end]
+            .iter()
+            .enumerate()
+            .map(|(row_idx, s)| {
+                let idx = start + row_idx;
+                hits.push(
+                    Rect {
+                        x: rows[2].x,
+                        y: rows[2].y + row_idx as u16,
+                        width: rows[2].width,
+                        height: 1,
+                    },
+                    HitAction::SelectSessionItem(idx),
+                );
+                let active = idx == selected;
+                let is_current = !app.session_id.is_empty() && s.id == app.session_id;
+                let mut spans = vec![
+                    Span::styled(if active { "\u{25b8} " } else { "  " }, theme::accent()),
+                    Span::styled(
+                        if is_current { "\u{25cf} " } else { "  " },
+                        Style::default().fg(theme::DONE),
+                    ),
+                    Span::styled(
+                        s.title.clone(),
+                        if active {
+                            theme::bold(theme::text())
+                        } else {
+                            theme::muted()
+                        },
+                    ),
+                ];
+                if s.orch_enabled {
+                    spans.push(Span::styled(" [ORCH]", Style::default().fg(theme::PLAN)));
+                }
+                if s.swarm_active {
+                    spans.push(Span::styled(" [SWARM]", Style::default().fg(theme::RUNNING)));
+                }
+                spans.push(Span::styled(
+                    format!("  {}m \u{00b7} {}", s.message_count, format_relative_age(s.updated_at_ms)),
+                    theme::dim(),
+                ));
+                ListItem::new(Line::from(spans)).style(if active {
+                    Style::default().bg(theme::RAISED)
+                } else {
+                    Style::default()
+                })
+            })
+            .collect();
+        frame.render_widget(List::new(items), rows[2]);
+    }
+
+    render_hint_row(
+        frame,
+        rows[3],
+        &[
+            ("\u{21b5} resume", theme::accent(), Some(HitAction::ConfirmModal)),
+            (" \u{00b7} ", theme::dim(), None),
+            ("^N new", theme::dim(), Some(HitAction::NewSessionAction)),
+            (" \u{00b7} ", theme::dim(), None),
+            ("^D delete", theme::dim(), Some(HitAction::DeleteSelectedSession)),
+            (" \u{00b7} ", theme::dim(), None),
+            ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
+        ],
+        hits,
+    );
+
+    let cursor_x = rows[0].x + width_of("Filter: ") as u16 + width_of(query) as u16;
+    frame.set_cursor_position(Position::new(
+        cursor_x.min(rows[0].x + rows[0].width.saturating_sub(1)),
+        rows[0].y,
+    ));
+}
+
+fn draw_turn_picker(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    mode: crate::TurnPickerMode,
+    query: &str,
+    selected: usize,
+    hits: &mut HitMap,
+) {
+    let matches = app.filtered_turns();
+    let width = area.width.min(82).max(46);
+    let height = area.height.min(20).max(11);
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    hits.push(area, HitAction::CloseOverlay);
+    hits.push(rect, HitAction::Noop);
+    frame.render_widget(Clear, rect);
+    let title = match mode {
+        crate::TurnPickerMode::Fork => " Fork \u{2014} clone up to turn into new session ",
+        crate::TurnPickerMode::Revert => " Revert \u{2014} rewind conversation & workspace files ",
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::ACCENT))
+        .style(Style::default().bg(theme::MODAL_BG))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(title, theme::bold(theme::accent())));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("Filter: ", theme::accent()),
+            Span::styled(query.to_string(), theme::bold(theme::text())),
+        ])),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "\u{2500}".repeat(rows[1].width as usize),
+            Style::default().fg(theme::BORDER),
+        )),
+        rows[1],
+    );
+
+    let list_height = rows[2].height as usize;
+    if matches.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled(
+                "  (no user turns in active session)",
+                theme::dim(),
+            )])),
+            rows[2],
+        );
+    } else {
+        let selected = selected.min(matches.len().saturating_sub(1));
+        let start = selected.saturating_sub(list_height.saturating_sub(1));
+        let end = (start + list_height).min(matches.len());
+        let items: Vec<ListItem<'_>> = matches[start..end]
+            .iter()
+            .enumerate()
+            .map(|(row_idx, t)| {
+                let idx = start + row_idx;
+                hits.push(
+                    Rect {
+                        x: rows[2].x,
+                        y: rows[2].y + row_idx as u16,
+                        width: rows[2].width,
+                        height: 1,
+                    },
+                    HitAction::SelectTurnItem(idx),
+                );
+                let active = idx == selected;
+                let mut spans = vec![
+                    Span::styled(if active { "\u{25b8} " } else { "  " }, theme::accent()),
+                    Span::styled(format!("#{} ", t.index), theme::dim()),
+                    Span::styled(
+                        t.prompt.clone(),
+                        if active {
+                            theme::bold(theme::text())
+                        } else {
+                            theme::muted()
+                        },
+                    ),
+                ];
+                if t.files_changed > 0 {
+                    spans.push(Span::styled(
+                        format!("  [{} files]", t.files_changed),
+                        Style::default().fg(theme::PLAN),
+                    ));
+                } else if t.has_git_tree {
+                    spans.push(Span::styled("  [git]", Style::default().fg(theme::DONE)));
+                }
+                spans.push(Span::styled(
+                    format!("  {}", format_relative_age(t.timestamp_ms)),
+                    theme::dim(),
+                ));
+                ListItem::new(Line::from(spans)).style(if active {
+                    Style::default().bg(theme::RAISED)
+                } else {
+                    Style::default()
+                })
+            })
+            .collect();
+        frame.render_widget(List::new(items), rows[2]);
+    }
+
+    match mode {
+        crate::TurnPickerMode::Fork => render_hint_row(
+            frame,
+            rows[3],
+            &[
+                ("\u{21b5} fork turn", theme::accent(), Some(HitAction::ConfirmModal)),
+                (" \u{00b7} ", theme::dim(), None),
+                ("^F fork current", theme::dim(), Some(HitAction::ForkCurrentLeaf)),
+                (" \u{00b7} ", theme::dim(), None),
+                ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
+            ],
+            hits,
+        ),
+        crate::TurnPickerMode::Revert => render_hint_row(
+            frame,
+            rows[3],
+            &[
+                ("\u{21b5} revert before turn", theme::accent(), Some(HitAction::ConfirmModal)),
+                (" \u{00b7} ", theme::dim(), None),
+                ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
+            ],
+            hits,
+        ),
+    }
+
+    let cursor_x = rows[0].x + width_of("Filter: ") as u16 + width_of(query) as u16;
+    frame.set_cursor_position(Position::new(
+        cursor_x.min(rows[0].x + rows[0].width.saturating_sub(1)),
+        rows[0].y,
+    ));
+}
+
+fn draw_message_actions(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    turn_index: usize,
+    selected: usize,
+    hits: &mut HitMap,
+) {
+    let width = area.width.min(62).max(40);
+    let height = area.height.min(9).max(8);
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    hits.push(area, HitAction::CloseOverlay);
+    hits.push(rect, HitAction::Noop);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::ACCENT))
+        .style(Style::default().bg(theme::MODAL_BG))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            format!(" Turn #{} Actions ", turn_index + 1),
+            theme::bold(theme::accent()),
+        ));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1), // prompt preview
+        Constraint::Length(1), // separator
+        Constraint::Min(2),    // 2 actions
+        Constraint::Length(1), // hints
+    ])
+    .split(inner);
+
+    let fallback_prompt = app
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .nth(turn_index)
+        .unwrap_or("");
+    let turn = app.turns.get(turn_index);
+    let preview = turn.map(|t| t.prompt.as_str()).unwrap_or(fallback_prompt);
+    let mut preview_spans = vec![
+        Span::styled("\u{276f} ", theme::accent()),
+        Span::styled(
+            truncate_str(preview, (rows[0].width as usize).saturating_sub(14)),
+            theme::muted(),
+        ),
+    ];
+    if let Some(t) = turn {
+        if t.files_changed > 0 {
+            preview_spans.push(Span::styled(
+                format!(" [{}f]", t.files_changed),
+                Style::default().fg(theme::PLAN),
+            ));
+        } else if t.has_git_tree {
+            preview_spans.push(Span::styled(" [git]", Style::default().fg(theme::DONE)));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(preview_spans)), rows[0]);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "\u{2500}".repeat(rows[1].width as usize),
+            Style::default().fg(theme::BORDER),
+        )),
+        rows[1],
+    );
+
+    let options = [
+        ("Fork from this turn", "clone into a new independent session"),
+        ("Revert before this turn", "rewind chat & restore workspace files"),
+    ];
+    let items: Vec<ListItem<'_>> = options
+        .iter()
+        .enumerate()
+        .map(|(idx, (label, desc))| {
+            hits.push(
+                Rect {
+                    x: rows[2].x,
+                    y: rows[2].y + idx as u16,
+                    width: rows[2].width,
+                    height: 1,
+                },
+                HitAction::SelectMessageAction(idx),
+            );
+            let active = idx == selected;
+            ListItem::new(Line::from(vec![
+                Span::styled(if active { "\u{25b8} " } else { "  " }, theme::accent()),
+                Span::styled(
+                    (*label).to_string(),
+                    if active {
+                        theme::bold(theme::text())
+                    } else {
+                        theme::muted()
+                    },
+                ),
+                Span::styled(format!("  \u{2014} {desc}"), theme::dim()),
+            ]))
+            .style(if active {
+                Style::default().bg(theme::RAISED)
+            } else {
+                Style::default()
+            })
+        })
+        .collect();
+    frame.render_widget(List::new(items), rows[2]);
+
+    render_hint_row(
+        frame,
+        rows[3],
+        &[
+            ("\u{21b5} select", theme::accent(), Some(HitAction::ConfirmModal)),
+            (" \u{00b7} ", theme::dim(), None),
+            ("\u{2191}\u{2193} move", theme::dim(), None),
+            (" \u{00b7} ", theme::dim(), None),
+            ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
+        ],
+        hits,
+    );
+}
+
 fn render_hint_row(
     frame: &mut Frame,
     row: Rect,
@@ -1716,6 +2219,12 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
         if app.verbose {
             right_segments.push(("verbose \u{00b7} ".to_string(), theme::dim(), None));
         }
+        right_segments.push((
+            "^R sessions".to_string(),
+            theme::dim(),
+            Some(HitAction::OpenSessionPicker),
+        ));
+        right_segments.push((" \u{00b7} ".to_string(), theme::dim(), None));
         right_segments.push((
             "^B swarm".to_string(),
             theme::dim(),
@@ -2182,5 +2691,138 @@ mod tests {
         assert!(orch_text.contains("ORCH"), "{orch_text}");
         assert!(!orch_text.contains("PLAN\u{00b7}RO"), "{orch_text}");
         assert!(!orch_text.contains("EXEC\u{00b7}RW"), "{orch_text}");
+    }
+
+    #[test]
+    fn session_picker_renders_rows_cursor_and_hits() {
+        use myriad_core::session::SessionSummary;
+
+        let mut app = App::new("/ws", "deepseek-chat");
+        app.session_id = "s-1".into();
+        app.ingest(crate::UiEvent::Sessions(vec![
+            SessionSummary {
+                id: "s-1".into(),
+                path: "/ws/.myriad/sessions/s-1.jsonl".into(),
+                title: "Refactor session store".into(),
+                preview: "Done".into(),
+                created_at_ms: 1000,
+                updated_at_ms: 2000,
+                message_count: 6,
+                node_count: 6,
+                agent: Some("build".into()),
+                model: Some("deepseek-chat".into()),
+                orch_enabled: true,
+                planner: None,
+                executor: None,
+                mode: Some("plan".into()),
+                swarm_active: true,
+            },
+        ]));
+        app.open_session_picker();
+
+        let mut hits = HitMap::default();
+        let backend = TestBackend::new(100, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+
+        let text = buffer_text(&app, 100, 26);
+        assert!(text.contains("Refactor session store"), "{text}");
+        assert!(text.contains("[ORCH]"), "{text}");
+        assert!(text.contains("[SWARM]"), "{text}");
+
+        assert!((0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectSessionItem(0)))));
+        assert!((0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::NewSessionAction))));
+        assert!((0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::DeleteSelectedSession))));
+        assert!((0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::CloseOverlay))));
+    }
+
+    #[test]
+    fn turn_picker_renders_turns_and_hits() {
+        use myriad_core::session::TurnView;
+
+        let mut app = App::new("/ws", "deepseek-chat");
+        app.ingest(crate::UiEvent::Turns {
+            mode: None,
+            turns: vec![TurnView {
+                node_id: "n1".into(),
+                parent_id: None,
+                reply_node_id: None,
+                index: 1,
+                prompt: "Refactor auth".into(),
+                timestamp_ms: 1000,
+                files_changed: 2,
+                has_git_tree: true,
+            }],
+        });
+        app.open_turn_picker(crate::TurnPickerMode::Revert);
+
+        let mut hits = HitMap::default();
+        let backend = TestBackend::new(100, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+
+        let text = buffer_text(&app, 100, 26);
+        assert!(text.contains("Refactor auth"), "{text}");
+        assert!(text.contains("[2 files]"), "{text}");
+        assert!((0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectTurnItem(0)))));
+    }
+
+    #[test]
+    fn clicking_user_message_opens_fork_revert_menu() {
+        use myriad_core::session::TurnView;
+
+        let mut app = App::new("/ws", "deepseek-chat");
+        app.push_item(Item::User {
+            text: "inspect main.rs".into(),
+        });
+        app.push_item(Item::Assistant {
+            text: "Looks clean.".into(),
+        });
+        app.ingest(crate::UiEvent::Turns {
+            mode: None,
+            turns: vec![TurnView {
+                node_id: "u1".into(),
+                parent_id: None,
+                reply_node_id: Some("a1".into()),
+                index: 1,
+                prompt: "inspect main.rs".into(),
+                timestamp_ms: 1000,
+                files_changed: 0,
+                has_git_tree: true,
+            }],
+        });
+
+        let mut hits = HitMap::default();
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+
+        let msg_pos = (0..24)
+            .find_map(|y| {
+                (0..100).find_map(|x| {
+                    matches!(hits.hit(x, y), Some(HitAction::OpenMessageActions(0))).then_some((x, y))
+                })
+            })
+            .expect("user message click target");
+        app.handle_hit(hits.hit(msg_pos.0, msg_pos.1).unwrap());
+        assert!(matches!(
+            app.modal,
+            Some(Modal::MessageActions { turn_index: 0, selected: 0 })
+        ));
+
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+        let text = buffer_text(&app, 100, 24);
+        assert!(text.contains("Fork from this turn"), "{text}");
+        assert!(text.contains("Revert before this turn"), "{text}");
+        assert!((0..24).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectMessageAction(0)))));
+        assert!((0..24).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectMessageAction(1)))));
     }
 }

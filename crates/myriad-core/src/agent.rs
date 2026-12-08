@@ -18,14 +18,14 @@ fn new_session_id() -> String {
 
 use futures_util::StreamExt;
 use myriad_tools::registry::ToolResult as LocalToolResult;
-use myriad_tools::{ToolContext, ToolRegistry};
+use myriad_tools::{CheckpointStore, FileBackup, ToolContext, ToolRegistry};
 use myriad_wire::{
     ChatRequest, ContentBlock, Message, Provider, Role, StopReason, StreamEvent, ToolCall,
     ToolResult as WireToolResult, ToolSpec, Usage,
 };
 
 use crate::artifacts::ArtifactStore;
-use crate::session::SessionTree;
+use crate::session::{SessionTree, TurnCheckpoint};
 
 /// Static options for an [`Agent`].
 #[derive(Debug, Clone)]
@@ -77,6 +77,23 @@ pub struct TurnOutcome {
     pub stop_reason: StopReason,
 }
 
+/// Result of a `/revert` or `/unrevert` operation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RevertOutcome {
+    pub target_node_id: String,
+    pub restored_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub used_git_tree: bool,
+    pub prefill_prompt: String,
+}
+
+#[derive(Debug, Clone)]
+struct UndoSnapshot {
+    previous_cursor: Option<String>,
+    git_tree: Option<String>,
+    files: Vec<FileBackup>,
+}
+
 /// A conversational agent bound to one provider, tool set and workspace.
 pub struct Agent {
     provider: Arc<dyn Provider>,
@@ -89,6 +106,7 @@ pub struct Agent {
     allowlist: Option<Vec<String>>,
     denylist: Option<Vec<String>>,
     turn_suffix: Option<String>,
+    last_revert: Option<UndoSnapshot>,
 }
 
 impl Agent {
@@ -110,6 +128,7 @@ impl Agent {
             allowlist: None,
             denylist: None,
             turn_suffix: None,
+            last_revert: None,
         }
     }
 
@@ -171,8 +190,22 @@ impl Agent {
 
     /// Use a persistent (or pre-populated) session tree.
     pub fn with_session(mut self, session: SessionTree) -> Self {
+        if !session.id().is_empty() {
+            self.session_id = session.id().to_string();
+        }
         self.session = session;
         self
+    }
+
+    /// Replace the active session tree (e.g. on `/resume` or `/new`).
+    pub fn replace_session(&mut self, session: SessionTree) {
+        self.session_id = if session.id().is_empty() {
+            new_session_id()
+        } else {
+            session.id().to_string()
+        };
+        self.session = session;
+        self.last_revert = None;
     }
 
     pub fn session(&self) -> &SessionTree {
@@ -191,7 +224,117 @@ impl Agent {
 
     pub fn clear_history(&mut self) -> anyhow::Result<()> {
         self.session_id = new_session_id();
+        self.last_revert = None;
         self.session.clear()
+    }
+
+    pub fn can_unrevert(&self) -> bool {
+        self.last_revert.is_some()
+    }
+
+    /// Rewind the session to just before `user_node_id` and restore workspace files.
+    pub fn revert_to_user_node(&mut self, user_node_id: &str) -> anyhow::Result<RevertOutcome> {
+        let active_ids = self.session.active_node_ids();
+        let Some(pos) = active_ids.iter().position(|id| id == user_node_id) else {
+            anyhow::bail!("node `{user_node_id}` is not on the active branch");
+        };
+        let node = self
+            .session
+            .node(user_node_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown node `{user_node_id}`"))?
+            .clone();
+        anyhow::ensure!(
+            node.message.role == Role::User,
+            "can only revert to a user turn"
+        );
+        let prefill_prompt = node
+            .message
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut turns_newest_first: Vec<Vec<FileBackup>> = Vec::new();
+        let mut touched_paths: Vec<String> = Vec::new();
+        for id in active_ids[pos..].iter().rev() {
+            if let Some(ckpt) = self.session.checkpoint_for(id)
+                && !ckpt.files.is_empty()
+            {
+                for f in &ckpt.files {
+                    if !touched_paths.contains(&f.rel_path) {
+                        touched_paths.push(f.rel_path.clone());
+                    }
+                }
+                turns_newest_first.push(ckpt.files.clone());
+            }
+        }
+
+        let target_git_tree = self
+            .session
+            .checkpoint_for(user_node_id)
+            .and_then(|c| c.git_tree.clone());
+
+        let undo = UndoSnapshot {
+            previous_cursor: self.session.cursor().map(str::to_string),
+            git_tree: CheckpointStore::capture_git_tree(
+                self.ctx.root(),
+                self.ctx.checkpoints().root(),
+            ),
+            files: self
+                .ctx
+                .checkpoints()
+                .capture_files_state(self.ctx.root(), &touched_paths)?,
+        };
+
+        let report = if let Some(tree) = &target_git_tree {
+            CheckpointStore::restore_git_tree(
+                self.ctx.root(),
+                self.ctx.checkpoints().root(),
+                tree,
+            )?
+        } else {
+            CheckpointStore::restore_files(self.ctx.root(), &turns_newest_first)?
+        };
+
+        self.session.rewind_to(node.parent.as_deref())?;
+        self.last_revert = Some(undo);
+
+        Ok(RevertOutcome {
+            target_node_id: user_node_id.to_string(),
+            restored_files: report.restored_files,
+            deleted_files: report.deleted_files,
+            used_git_tree: report.used_git_tree,
+            prefill_prompt,
+        })
+    }
+
+    /// Restore the conversation and workspace state from the most recent `/revert`.
+    pub fn unrevert(&mut self) -> anyhow::Result<RevertOutcome> {
+        let undo = self
+            .last_revert
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("nothing to unrevert"))?;
+        let report = if let Some(tree) = &undo.git_tree {
+            CheckpointStore::restore_git_tree(
+                self.ctx.root(),
+                self.ctx.checkpoints().root(),
+                tree,
+            )?
+        } else {
+            CheckpointStore::restore_files(self.ctx.root(), &[undo.files])?
+        };
+        self.session.rewind_to(undo.previous_cursor.as_deref())?;
+        Ok(RevertOutcome {
+            target_node_id: undo.previous_cursor.unwrap_or_default(),
+            restored_files: report.restored_files,
+            deleted_files: report.deleted_files,
+            used_git_tree: report.used_git_tree,
+            prefill_prompt: String::new(),
+        })
     }
 
     /// Run one user turn, following tool calls until the model stops.
@@ -200,7 +343,44 @@ impl Agent {
         input: impl Into<String>,
         mut on_event: impl FnMut(AgentEvent),
     ) -> anyhow::Result<TurnOutcome> {
-        self.session.append(Message::user(input.into()))?;
+        self.last_revert = None;
+        let pre_git_tree = CheckpointStore::capture_git_tree(
+            self.ctx.root(),
+            self.ctx.checkpoints().root(),
+        );
+        self.ctx.checkpoints().begin_turn(self.ctx.root());
+        let user_node_id = self.session.append(Message::user(input.into()))?;
+        let timestamp_ms = self
+            .session
+            .node(&user_node_id)
+            .map(|n| n.timestamp_ms)
+            .unwrap_or(0);
+        if pre_git_tree.is_some() {
+            let _ = self.session.record_checkpoint(TurnCheckpoint {
+                user_node_id: user_node_id.clone(),
+                timestamp_ms,
+                git_tree: pre_git_tree.clone(),
+                files: Vec::new(),
+            });
+        }
+
+        let res = self.run_turn_loop(&mut on_event).await;
+        let files = self.ctx.checkpoints().finish_turn();
+        if !files.is_empty() {
+            let _ = self.session.record_checkpoint(TurnCheckpoint {
+                user_node_id,
+                timestamp_ms,
+                git_tree: pre_git_tree,
+                files,
+            });
+        }
+        res
+    }
+
+    async fn run_turn_loop(
+        &mut self,
+        on_event: &mut impl FnMut(AgentEvent),
+    ) -> anyhow::Result<TurnOutcome> {
 
         let mut rounds = 0;
         loop {
@@ -533,5 +713,63 @@ mod tests {
             ContentBlock::ToolResult(result) => assert!(result.is_error),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn revert_and_unrevert_restore_files_and_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "before").unwrap();
+
+        let mut agent = agent_with(
+            vec![
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: "c1".into(),
+                        name: "Write".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id: "c1".into(),
+                        arguments_delta: serde_json::json!({
+                            "path": "note.txt",
+                            "content": "after"
+                        })
+                        .to_string(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ],
+                vec![
+                    StreamEvent::TextDelta {
+                        text: "updated".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: Usage::default(),
+                    },
+                ],
+            ],
+            dir.path(),
+        );
+
+        agent.run_turn("update note", |_| {}).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
+        assert_eq!(agent.history().len(), 4);
+
+        let turn_id = agent.session().user_turns()[0].node_id.clone();
+        let reverted = agent.revert_to_user_node(&turn_id).unwrap();
+        assert_eq!(reverted.prefill_prompt, "update note");
+        assert_eq!(reverted.restored_files, vec!["note.txt"]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "before");
+        assert!(agent.history().is_empty());
+        assert!(agent.can_unrevert());
+
+        let unrev = agent.unrevert().unwrap();
+        assert_eq!(unrev.restored_files, vec!["note.txt"]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
+        assert_eq!(agent.history().len(), 4);
+        assert!(!agent.can_unrevert());
     }
 }

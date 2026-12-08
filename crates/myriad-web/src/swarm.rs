@@ -220,6 +220,108 @@ impl DaemonClient {
         let result = self.call(method, params).await?;
         Ok(json!({ "task_id": task_id, "action": action, "result": result }))
     }
+
+    pub async fn turn_start(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        message: &str,
+    ) -> Result<Value, DaemonError> {
+        self.call(
+            "session.turn.start",
+            json!({
+                "workspace": workspace.display().to_string(),
+                "session_id": session_id,
+                "message": message,
+            }),
+        )
+        .await
+    }
+
+    pub async fn turn_cancel(&self, session_id: &str) -> Result<Value, DaemonError> {
+        self.call("session.turn.cancel", json!({ "session_id": session_id }))
+            .await
+    }
+
+    pub async fn session_orch(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        params: Value,
+    ) -> Result<Value, DaemonError> {
+        let mut body = params.as_object().cloned().unwrap_or_default();
+        body.insert("workspace".into(), json!(workspace.display().to_string()));
+        body.insert("session_id".into(), json!(session_id));
+        self.call("session.orch", Value::Object(body)).await
+    }
+
+    pub async fn session_swarm(&self, session_id: &str) -> Result<Value, DaemonError> {
+        self.call("session.swarm", json!({ "session_id": session_id }))
+            .await
+    }
+
+    /// Subscribe to live `TurnEvent` JSON frames from `myriadd` (`session.subscribe`).
+    pub async fn subscribe_session(
+        &self,
+        session_id: &str,
+        since: usize,
+        sender: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<(), DaemonError> {
+        let stream = UnixStream::connect(&self.socket)
+            .await
+            .map_err(|error| DaemonError::Offline(format!("{}: {error}", self.socket.display())))?;
+        let (read_half, mut write_half) = stream.into_split();
+
+        let mut line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session.subscribe",
+            "params": { "session_id": session_id, "since": since },
+        }))
+        .map_err(|error| DaemonError::Transport(error.to_string()))?;
+        line.push('\n');
+        write_half
+            .write_all(line.as_bytes())
+            .await
+            .map_err(transport)?;
+        write_half.flush().await.map_err(transport)?;
+
+        let mut lines = BufReader::new(read_half).lines();
+        while let Some(raw) = lines.next_line().await.map_err(transport)? {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if value.get("id").is_some() {
+                if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+                    return Err(DaemonError::Rpc {
+                        code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                        message: error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("subscribe failed")
+                            .to_string(),
+                    });
+                }
+                continue;
+            }
+            if value.get("method").and_then(Value::as_str) == Some("session.event")
+                && let Some(event) = value.pointer("/params/event")
+            {
+                let frame = format!("data: {event}\n\n");
+                if sender.send(frame).is_err() {
+                    break;
+                }
+                let ty = event.get("type").and_then(Value::as_str);
+                if matches!(ty, Some("done" | "error")) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn transport(error: std::io::Error) -> DaemonError {

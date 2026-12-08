@@ -13,7 +13,7 @@ pub mod registry;
 pub mod sandbox;
 pub mod tools;
 
-pub use checkpoint::CheckpointStore;
+pub use checkpoint::{CheckpointStore, FileBackup, RestoreReport};
 pub use context::ToolContext;
 pub use hooks::{HookDecision, Hooks};
 pub use lsp::{Diagnostic, LspClient};

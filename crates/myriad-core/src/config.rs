@@ -320,6 +320,52 @@ impl Config {
         base.join("myriad").join("config.toml")
     }
 
+    /// `$MYRIAD_SOCKET`, else `$XDG_RUNTIME_DIR/myriad/myriadd.sock`,
+    /// else `/tmp/myriad/myriadd.sock`.
+    pub fn default_socket_path() -> PathBuf {
+        if let Ok(path) = std::env::var("MYRIAD_SOCKET")
+            && !path.trim().is_empty()
+        {
+            return PathBuf::from(path);
+        }
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !dir.trim().is_empty()
+        {
+            return PathBuf::from(dir).join("myriad/myriadd.sock");
+        }
+        PathBuf::from("/tmp/myriad/myriadd.sock")
+    }
+
+    /// `$XDG_STATE_HOME/myriad`, else `$HOME/.local/state/myriad`, else `/tmp/myriad`.
+    pub fn default_state_dir() -> PathBuf {
+        if let Ok(dir) = std::env::var("XDG_STATE_HOME")
+            && !dir.trim().is_empty()
+        {
+            return PathBuf::from(dir).join("myriad");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join(".local/state/myriad");
+        }
+        PathBuf::from("/tmp/myriad")
+    }
+
+    /// `$MYRIAD_DB`, else `<default_state_dir>/myriadd.db`.
+    pub fn default_db_path() -> PathBuf {
+        if let Ok(path) = std::env::var("MYRIAD_DB")
+            && !path.trim().is_empty()
+        {
+            return PathBuf::from(path);
+        }
+        Self::default_state_dir().join("myriadd.db")
+    }
+
+    /// `<default_state_dir>/myriadd.log`.
+    pub fn default_log_path() -> PathBuf {
+        Self::default_state_dir().join("myriadd.log")
+    }
+
     /// Load configuration from `path`, using an empty config when absent.
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();

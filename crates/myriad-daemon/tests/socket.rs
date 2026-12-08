@@ -43,5 +43,31 @@ async fn json_rpc_over_unix_socket() {
     let line = lines.next_line().await.unwrap().unwrap();
     assert!(line.contains("task.added"), "{line}");
 
-    child.kill().await.unwrap();
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"daemon.health\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    let line = lines.next_line().await.unwrap().unwrap();
+    let health: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(health["result"]["mode"], "agent-daemon");
+
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.list\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    let line = lines.next_line().await.unwrap().unwrap();
+    let list: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert!(list["result"]["sessions"].is_array());
+
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"daemon.shutdown\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    let line = lines.next_line().await.unwrap().unwrap();
+    let stop: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(stop["result"]["stopping"], true);
+
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+    assert!(!socket.exists());
 }

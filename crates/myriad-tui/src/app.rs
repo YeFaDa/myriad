@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 
-use myriad_core::stream::TurnEvent;
+use myriad_core::session::{SessionSummary, TurnView};
+use myriad_core::stream::{TranscriptItem, TurnEvent};
 use myriad_swarm::{BoardEvent, SwarmSnapshot, Task, TaskStatus};
 
 /// Transcript entries kept before the oldest are dropped.
@@ -18,6 +19,12 @@ pub const MAX_LOG: usize = 1000;
 
 /// Slash commands offered by the composer palette.
 pub const COMMANDS: &[(&str, &str)] = &[
+    ("/resume", "browse and switch saved sessions (Ctrl+R)"),
+    ("/new", "start a fresh session"),
+    ("/fork", "clone conversation up to any turn into a new session"),
+    ("/revert", "undo turns and restore workspace files"),
+    ("/unrevert", "restore the most recent /revert"),
+    ("/rename", "rename current session: /rename <title>"),
     ("/agent", "switch primary agent (A/B prompts): /agent [name]"),
     ("/orch", "dual-model orchestrator: /orch on|off|planner|executor|status|<goal>"),
     ("/swarm", "launch swarm: /swarm <goal> or /swarm audit <goal>"),
@@ -182,8 +189,12 @@ pub enum UiKey {
     ScrollDown,
     CtrlB,
     CtrlC,
+    CtrlD,
+    CtrlF,
     CtrlM,
+    CtrlN,
     CtrlO,
+    CtrlR,
     CtrlU,
     CtrlW,
     F1,
@@ -215,6 +226,22 @@ pub enum Effect {
     },
     /// Fetch the live model catalog silently for the picker.
     RequestModels,
+    /// Fetch saved workspace sessions for the session picker.
+    RequestSessions,
+    /// Resume a saved session by id.
+    ResumeSession(String),
+    /// Start a fresh session.
+    NewSession,
+    /// Delete a saved session by id.
+    DeleteSession(String),
+    /// Fetch user turns along the active branch for `/fork` or `/revert`.
+    RequestTurns(TurnPickerMode),
+    /// Clone conversation up to `node_id` (or current cursor when `None`) into a new session.
+    ForkClone(Option<String>),
+    /// Rewind conversation & restore workspace files to before `node_id`.
+    RevertTo(String),
+    /// Undo the most recent `/revert`.
+    Unrevert,
     /// Add a task to the swarm graph.
     SwarmTask(String),
     Steer {
@@ -275,6 +302,17 @@ pub enum UiEvent {
         name: String,
         agents: Vec<String>,
     },
+    Sessions(Vec<SessionSummary>),
+    SessionLoaded {
+        id: String,
+        title: String,
+        items: Vec<TranscriptItem>,
+    },
+    Turns {
+        mode: Option<TurnPickerMode>,
+        turns: Vec<TurnView>,
+    },
+    PrefillInput(String),
 }
 
 /// Multi-line text editor with a char-indexed cursor.
@@ -451,11 +489,19 @@ pub enum HitAction {
     ToggleMode,
     CycleAgent,
     OpenModelPicker(PickerTarget),
+    OpenSessionPicker,
     ToggleHelp,
     ToggleRail,
     SelectPaletteItem(usize),
     SelectFileItem(usize),
     SelectModelItem(usize),
+    SelectSessionItem(usize),
+    NewSessionAction,
+    DeleteSelectedSession,
+    SelectTurnItem(usize),
+    ForkCurrentLeaf,
+    OpenMessageActions(usize),
+    SelectMessageAction(usize),
     SetPickerTarget(PickerTarget),
     CyclePickerTarget,
     CycleEffort,
@@ -474,6 +520,12 @@ pub enum HitAction {
     Noop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnPickerMode {
+    Fork,
+    Revert,
+}
+
 /// Centered interactive modal overlays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modal {
@@ -486,6 +538,19 @@ pub enum Modal {
     Login {
         provider_index: usize,
         key: String,
+    },
+    SessionPicker {
+        query: String,
+        selected: usize,
+    },
+    TurnPicker {
+        mode: TurnPickerMode,
+        query: String,
+        selected: usize,
+    },
+    MessageActions {
+        turn_index: usize,
+        selected: usize,
     },
 }
 
@@ -713,6 +778,10 @@ impl Rail {
 #[derive(Debug, Default)]
 pub struct App {
     pub workspace: String,
+    pub session_id: String,
+    pub session_title: String,
+    pub sessions: Vec<SessionSummary>,
+    pub turns: Vec<TurnView>,
     pub provider: String,
     pub model: String,
     pub mode: String,
@@ -865,6 +934,98 @@ impl App {
                 }
                 self.agent_name = name;
                 self.agents = agents;
+            }
+            UiEvent::Sessions(list) => {
+                self.sessions = list;
+                if let Some(Modal::SessionPicker { query, selected }) = &mut self.modal {
+                    let q = query.to_lowercase();
+                    let count = self
+                        .sessions
+                        .iter()
+                        .filter(|s| {
+                            q.is_empty()
+                                || s.title.to_lowercase().contains(&q)
+                                || s.id.to_lowercase().contains(&q)
+                                || s.preview.to_lowercase().contains(&q)
+                        })
+                        .count();
+                    if count == 0 {
+                        *selected = 0;
+                    } else {
+                        *selected = (*selected).min(count - 1);
+                    }
+                }
+            }
+            UiEvent::SessionLoaded { id, title, items } => {
+                self.session_id = id;
+                self.session_title = title.clone();
+                self.items.clear();
+                self.scroll = 0;
+                self.context_used = 0;
+                self.rail.workers.clear();
+                self.rail.board.clear();
+                self.rail.board_cursor = 0;
+                self.rail.board_scroll = 0;
+                self.rail.worker_logs.clear();
+                self.rail.worker_diffs.clear();
+                self.rail.inspector = false;
+                for item in items {
+                    let mapped = match item {
+                        TranscriptItem::User { text } => Item::User { text },
+                        TranscriptItem::Thinking { text } => Item::Thinking { text },
+                        TranscriptItem::Assistant { text } => Item::Assistant { text },
+                        TranscriptItem::Tool {
+                            id,
+                            name,
+                            summary,
+                            is_error,
+                            preview,
+                            diff,
+                            ..
+                        } => Item::Tool {
+                            id,
+                            name,
+                            summary,
+                            state: if is_error { ToolState::Err } else { ToolState::Ok },
+                            preview,
+                            diff,
+                        },
+                    };
+                    self.push_item(mapped);
+                }
+                let label = if title.is_empty() {
+                    self.session_id.as_str()
+                } else {
+                    title.as_str()
+                };
+                self.set_toast(NoticeLevel::Info, format!("Session: {label}"));
+            }
+            UiEvent::Turns { mode: _, turns } => {
+                self.turns = turns;
+                if let Some(Modal::TurnPicker { query, selected, .. }) = &mut self.modal {
+                    let q = query.to_lowercase();
+                    let count = self
+                        .turns
+                        .iter()
+                        .filter(|t| {
+                            q.is_empty()
+                                || t.prompt.to_lowercase().contains(&q)
+                                || t.node_id.to_lowercase().contains(&q)
+                        })
+                        .count();
+                    if count == 0 {
+                        *selected = 0;
+                    } else {
+                        *selected = (*selected).min(count - 1);
+                    }
+                }
+            }
+            UiEvent::PrefillInput(text) => {
+                self.input.text = text;
+                self.input.cursor = self.input.text.chars().count();
+                self.focus = Focus::Composer;
+                self.palette = None;
+                self.file_picker = None;
             }
         }
     }
@@ -1019,6 +1180,63 @@ impl App {
         });
     }
 
+    /// Open the interactive session picker modal and request the latest session list.
+    pub fn open_session_picker(&mut self) -> Option<Effect> {
+        self.palette = None;
+        self.file_picker = None;
+        self.modal = Some(Modal::SessionPicker {
+            query: String::new(),
+            selected: 0,
+        });
+        Some(Effect::RequestSessions)
+    }
+
+    /// Saved sessions matching the active `Modal::SessionPicker` query.
+    pub fn filtered_sessions(&self) -> Vec<&SessionSummary> {
+        let query = match &self.modal {
+            Some(Modal::SessionPicker { query, .. }) => query.to_lowercase(),
+            _ => return Vec::new(),
+        };
+        self.sessions
+            .iter()
+            .filter(|s| {
+                query.is_empty()
+                    || s.title.to_lowercase().contains(&query)
+                    || s.id.to_lowercase().contains(&query)
+                    || s.preview.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    /// Open the interactive `/fork` or `/revert` turn picker modal.
+    pub fn open_turn_picker(&mut self, mode: TurnPickerMode) -> Option<Effect> {
+        self.palette = None;
+        self.file_picker = None;
+        self.modal = Some(Modal::TurnPicker {
+            mode,
+            query: String::new(),
+            selected: 0,
+        });
+        Some(Effect::RequestTurns(mode))
+    }
+
+    /// User turns matching the active `Modal::TurnPicker` query (newest first).
+    pub fn filtered_turns(&self) -> Vec<&TurnView> {
+        let query = match &self.modal {
+            Some(Modal::TurnPicker { query, .. }) => query.to_lowercase(),
+            _ => return Vec::new(),
+        };
+        self.turns
+            .iter()
+            .rev()
+            .filter(|t| {
+                query.is_empty()
+                    || t.prompt.to_lowercase().contains(&query)
+                    || t.node_id.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
     /// Models matching the active `Modal::ModelPicker` query.
     pub fn model_picker_matches(&self) -> Vec<String> {
         let query = match &self.modal {
@@ -1164,7 +1382,7 @@ impl App {
                 .map(|(name, desc)| {
                     let needs_arg = matches!(
                         *name,
-                        "/orch" | "/agent" | "/swarm" | "/swarm-audit" | "/plan" | "/model" | "/login"
+                        "/orch" | "/agent" | "/swarm" | "/swarm-audit" | "/plan" | "/model" | "/login" | "/rename"
                     );
                     PaletteItem {
                         label: (*name).to_string(),
@@ -1385,6 +1603,21 @@ impl App {
             self.should_quit = true;
             return Some(Effect::Quit);
         }
+        if trimmed == "/resume" {
+            return self.open_session_picker();
+        }
+        if trimmed == "/new" {
+            return Some(Effect::NewSession);
+        }
+        if trimmed == "/fork" {
+            return self.open_turn_picker(TurnPickerMode::Fork);
+        }
+        if trimmed == "/revert" {
+            return self.open_turn_picker(TurnPickerMode::Revert);
+        }
+        if trimmed == "/unrevert" || trimmed == "/redo" {
+            return Some(Effect::Unrevert);
+        }
         if trimmed == "/model" || trimmed == "/models" {
             return self.open_model_picker();
         }
@@ -1457,6 +1690,44 @@ impl App {
                 Some(Effect::CycleAgent)
             }
             HitAction::OpenModelPicker(target) => self.open_model_picker_for(target),
+            HitAction::OpenSessionPicker => self.open_session_picker(),
+            HitAction::SelectSessionItem(idx) => {
+                if let Some(Modal::SessionPicker { selected, .. }) = &mut self.modal {
+                    *selected = idx;
+                }
+                self.handle_modal_key(UiKey::Enter)
+            }
+            HitAction::NewSessionAction => {
+                self.modal = None;
+                Some(Effect::NewSession)
+            }
+            HitAction::DeleteSelectedSession => self.handle_modal_key(UiKey::CtrlD),
+            HitAction::SelectTurnItem(idx) => {
+                if let Some(Modal::TurnPicker { selected, .. }) = &mut self.modal {
+                    *selected = idx;
+                }
+                self.handle_modal_key(UiKey::Enter)
+            }
+            HitAction::ForkCurrentLeaf => {
+                self.modal = None;
+                Some(Effect::ForkClone(None))
+            }
+            HitAction::OpenMessageActions(turn_index) => {
+                if self.busy || self.modal.is_some() {
+                    return None;
+                }
+                self.modal = Some(Modal::MessageActions {
+                    turn_index,
+                    selected: 0,
+                });
+                Some(Effect::RequestTurns(TurnPickerMode::Fork))
+            }
+            HitAction::SelectMessageAction(idx) => {
+                if let Some(Modal::MessageActions { selected, .. }) = &mut self.modal {
+                    *selected = idx.min(1);
+                }
+                self.handle_modal_key(UiKey::Enter)
+            }
             HitAction::ToggleHelp => {
                 self.help = !self.help;
                 None
@@ -1601,6 +1872,9 @@ impl App {
         }
         if key == UiKey::CtrlM {
             return self.open_model_picker();
+        }
+        if key == UiKey::CtrlR {
+            return self.open_session_picker();
         }
         if key == UiKey::ScrollUp {
             if self.palette.is_some() {
@@ -1860,6 +2134,216 @@ impl App {
                     self.modal = Some(Modal::Login {
                         provider_index,
                         key: api_key,
+                    });
+                    None
+                }
+            },
+            Modal::SessionPicker {
+                mut query,
+                mut selected,
+            } => match key {
+                UiKey::Esc => None,
+                UiKey::CtrlN => Some(Effect::NewSession),
+                UiKey::Enter => {
+                    self.modal = Some(Modal::SessionPicker {
+                        query: query.clone(),
+                        selected,
+                    });
+                    let picked = self
+                        .filtered_sessions()
+                        .get(selected)
+                        .map(|s| s.id.clone());
+                    self.modal = None;
+                    picked.map(Effect::ResumeSession)
+                }
+                UiKey::Delete | UiKey::CtrlD => {
+                    self.modal = Some(Modal::SessionPicker {
+                        query: query.clone(),
+                        selected,
+                    });
+                    self.filtered_sessions()
+                        .get(selected)
+                        .map(|s| Effect::DeleteSession(s.id.clone()))
+                }
+                UiKey::Up | UiKey::ScrollUp => {
+                    self.modal = Some(Modal::SessionPicker {
+                        query: query.clone(),
+                        selected,
+                    });
+                    let len = self.filtered_sessions().len();
+                    if len > 0 {
+                        selected = (selected as isize - 1).rem_euclid(len as isize) as usize;
+                    }
+                    self.modal = Some(Modal::SessionPicker { query, selected });
+                    None
+                }
+                UiKey::Down | UiKey::ScrollDown => {
+                    self.modal = Some(Modal::SessionPicker {
+                        query: query.clone(),
+                        selected,
+                    });
+                    let len = self.filtered_sessions().len();
+                    if len > 0 {
+                        selected = (selected + 1) % len;
+                    }
+                    self.modal = Some(Modal::SessionPicker { query, selected });
+                    None
+                }
+                UiKey::Backspace => {
+                    query.pop();
+                    self.modal = Some(Modal::SessionPicker { query, selected: 0 });
+                    None
+                }
+                UiKey::CtrlU => {
+                    self.modal = Some(Modal::SessionPicker {
+                        query: String::new(),
+                        selected: 0,
+                    });
+                    None
+                }
+                UiKey::Char(ch) => {
+                    query.push(ch);
+                    self.modal = Some(Modal::SessionPicker { query, selected: 0 });
+                    None
+                }
+                _ => {
+                    self.modal = Some(Modal::SessionPicker { query, selected });
+                    None
+                }
+            },
+            Modal::TurnPicker {
+                mode,
+                mut query,
+                mut selected,
+            } => match key {
+                UiKey::Esc => None,
+                UiKey::CtrlF if mode == TurnPickerMode::Fork => Some(Effect::ForkClone(None)),
+                UiKey::Enter => {
+                    self.modal = Some(Modal::TurnPicker {
+                        mode,
+                        query: query.clone(),
+                        selected,
+                    });
+                    let picked = self
+                        .filtered_turns()
+                        .get(selected)
+                        .map(|t| t.node_id.clone());
+                    self.modal = None;
+                    picked.map(|node_id| match mode {
+                        TurnPickerMode::Fork => Effect::ForkClone(Some(node_id)),
+                        TurnPickerMode::Revert => Effect::RevertTo(node_id),
+                    })
+                }
+                UiKey::Up | UiKey::ScrollUp => {
+                    self.modal = Some(Modal::TurnPicker {
+                        mode,
+                        query: query.clone(),
+                        selected,
+                    });
+                    let len = self.filtered_turns().len();
+                    if len > 0 {
+                        selected = (selected as isize - 1).rem_euclid(len as isize) as usize;
+                    }
+                    self.modal = Some(Modal::TurnPicker {
+                        mode,
+                        query,
+                        selected,
+                    });
+                    None
+                }
+                UiKey::Down | UiKey::ScrollDown => {
+                    self.modal = Some(Modal::TurnPicker {
+                        mode,
+                        query: query.clone(),
+                        selected,
+                    });
+                    let len = self.filtered_turns().len();
+                    if len > 0 {
+                        selected = (selected + 1) % len;
+                    }
+                    self.modal = Some(Modal::TurnPicker {
+                        mode,
+                        query,
+                        selected,
+                    });
+                    None
+                }
+                UiKey::Backspace => {
+                    query.pop();
+                    self.modal = Some(Modal::TurnPicker {
+                        mode,
+                        query,
+                        selected: 0,
+                    });
+                    None
+                }
+                UiKey::CtrlU => {
+                    self.modal = Some(Modal::TurnPicker {
+                        mode,
+                        query: String::new(),
+                        selected: 0,
+                    });
+                    None
+                }
+                UiKey::Char(ch) => {
+                    query.push(ch);
+                    self.modal = Some(Modal::TurnPicker {
+                        mode,
+                        query,
+                        selected: 0,
+                    });
+                    None
+                }
+                _ => {
+                    self.modal = Some(Modal::TurnPicker {
+                        mode,
+                        query,
+                        selected,
+                    });
+                    None
+                }
+            },
+            Modal::MessageActions {
+                turn_index,
+                mut selected,
+            } => match key {
+                UiKey::Esc => None,
+                UiKey::Up
+                | UiKey::ScrollUp
+                | UiKey::Down
+                | UiKey::ScrollDown
+                | UiKey::Tab
+                | UiKey::BackTab => {
+                    selected = 1 - (selected % 2);
+                    self.modal = Some(Modal::MessageActions {
+                        turn_index,
+                        selected,
+                    });
+                    None
+                }
+                UiKey::Enter => {
+                    let turn = self.turns.get(turn_index).cloned();
+                    if selected == 0 {
+                        match turn {
+                            Some(t) => Some(Effect::ForkClone(Some(
+                                t.reply_node_id.unwrap_or(t.node_id),
+                            ))),
+                            None => Some(Effect::Submit(format!("/fork {}", turn_index + 1))),
+                        }
+                    } else {
+                        match turn {
+                            Some(t) => Some(Effect::RevertTo(t.node_id)),
+                            None => Some(Effect::Submit(format!(
+                                "/revert --index {}",
+                                turn_index + 1
+                            ))),
+                        }
+                    }
+                }
+                _ => {
+                    self.modal = Some(Modal::MessageActions {
+                        turn_index,
+                        selected,
                     });
                     None
                 }
@@ -2640,5 +3124,176 @@ mod tests {
         // Wheel down decreases scroll (moves toward latest) and clamps at 0
         app.rail.scroll_board(-10);
         assert_eq!(app.rail.board_scroll, 0);
+    }
+
+    #[test]
+    fn session_picker_opens_filters_resumes_deletes_and_hydrates() {
+        let mut app = app();
+        app.ingest(UiEvent::Sessions(vec![
+            SessionSummary {
+                id: "s-auth".into(),
+                path: "/tmp/ws/.myriad/sessions/s-auth.jsonl".into(),
+                title: "Auth refactor".into(),
+                preview: "Updated JWT verifier".into(),
+                created_at_ms: 1000,
+                updated_at_ms: 2000,
+                message_count: 4,
+                node_count: 4,
+                agent: Some("build".into()),
+                model: Some("claude-sonnet-4-5".into()),
+                orch_enabled: true,
+                planner: None,
+                executor: None,
+                mode: Some("plan".into()),
+                swarm_active: false,
+            },
+            SessionSummary {
+                id: "s-bug".into(),
+                path: "/tmp/ws/.myriad/sessions/s-bug.jsonl".into(),
+                title: "Fix parser".into(),
+                preview: "Parsed edge case".into(),
+                created_at_ms: 500,
+                updated_at_ms: 1500,
+                message_count: 2,
+                node_count: 2,
+                agent: None,
+                model: None,
+                orch_enabled: false,
+                planner: None,
+                executor: None,
+                mode: None,
+                swarm_active: true,
+            },
+        ]));
+
+        assert_eq!(app.handle_key(UiKey::CtrlR), Some(Effect::RequestSessions));
+        assert!(matches!(app.modal, Some(Modal::SessionPicker { .. })));
+
+        app.handle_key(UiKey::Char('p'));
+        app.handle_key(UiKey::Char('a'));
+        assert_eq!(app.filtered_sessions().len(), 1);
+        assert_eq!(app.filtered_sessions()[0].id, "s-bug");
+        assert_eq!(
+            app.handle_key(UiKey::CtrlD),
+            Some(Effect::DeleteSession("s-bug".into()))
+        );
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::ResumeSession("s-bug".into()))
+        );
+        assert!(app.modal.is_none());
+
+        app.ingest(UiEvent::SessionLoaded {
+            id: "s-auth".into(),
+            title: "Auth refactor".into(),
+            items: vec![
+                TranscriptItem::User {
+                    text: "refactor auth".into(),
+                },
+                TranscriptItem::Assistant {
+                    text: "done".into(),
+                },
+            ],
+        });
+        assert_eq!(app.session_id, "s-auth");
+        assert_eq!(app.session_title, "Auth refactor");
+        assert_eq!(app.items.len(), 2);
+    }
+
+    #[test]
+    fn turn_picker_supports_fork_revert_and_prefill_input() {
+        let mut app = app();
+        app.ingest(UiEvent::Turns {
+            mode: None,
+            turns: vec![
+                TurnView {
+                    node_id: "n1".into(),
+                    parent_id: None,
+                    reply_node_id: Some("a1".into()),
+                    index: 1,
+                    prompt: "first prompt".into(),
+                    timestamp_ms: 1000,
+                    files_changed: 1,
+                    has_git_tree: true,
+                },
+                TurnView {
+                    node_id: "n2".into(),
+                    parent_id: Some("a1".into()),
+                    reply_node_id: Some("a2".into()),
+                    index: 2,
+                    prompt: "second prompt".into(),
+                    timestamp_ms: 2000,
+                    files_changed: 2,
+                    has_git_tree: true,
+                },
+            ],
+        });
+
+        for ch in "/fork".chars() {
+            app.handle_key(UiKey::Char(ch));
+        }
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::RequestTurns(TurnPickerMode::Fork))
+        );
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::ForkClone(Some("n2".into())))
+        );
+
+        for ch in "/revert".chars() {
+            app.handle_key(UiKey::Char(ch));
+        }
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::RequestTurns(TurnPickerMode::Revert))
+        );
+        app.handle_key(UiKey::Down);
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::RevertTo("n1".into()))
+        );
+
+        app.ingest(UiEvent::PrefillInput("edited prompt".into()));
+        assert_eq!(app.input.text, "edited prompt");
+        assert_eq!(app.input.cursor, "edited prompt".chars().count());
+    }
+
+    #[test]
+    fn clicking_user_message_opens_action_menu_for_fork_and_revert() {
+        let mut app = app();
+        app.ingest(UiEvent::Turns {
+            mode: None,
+            turns: vec![TurnView {
+                node_id: "u1".into(),
+                parent_id: None,
+                reply_node_id: Some("a1".into()),
+                index: 1,
+                prompt: "fix bug".into(),
+                timestamp_ms: 1000,
+                files_changed: 1,
+                has_git_tree: true,
+            }],
+        });
+
+        assert_eq!(
+            app.handle_hit(HitAction::OpenMessageActions(0)),
+            Some(Effect::RequestTurns(TurnPickerMode::Fork))
+        );
+        assert!(matches!(
+            app.modal,
+            Some(Modal::MessageActions { turn_index: 0, selected: 0 })
+        ));
+        assert_eq!(
+            app.handle_hit(HitAction::SelectMessageAction(0)),
+            Some(Effect::ForkClone(Some("a1".into())))
+        );
+
+        app.handle_hit(HitAction::OpenMessageActions(0));
+        app.handle_key(UiKey::Down);
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::RevertTo("u1".into()))
+        );
     }
 }

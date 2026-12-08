@@ -4,6 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Myriad Hub</title>
+<!-- Paint the saved theme before the first frame: without this the page
+     starts on the :root (dark) tokens and transitions to light after
+     app.js boots, which flashes a dark page. -->
+<script>
+  try {
+    const t = localStorage.getItem('myriad-theme');
+    if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  } catch {}
+</script>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/assets/app.css">
 </head>
@@ -11,6 +20,8 @@
 <div class="app hide-inspector" id="app">
 
   <header class="titlebar">
+    <div class="tb-frost" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="tb-sheet" aria-hidden="true"></div>
     <div class="tb-group">
       <button type="button" class="icon-btn" id="btn-rail" title="Toggle rail (Ctrl+B)" aria-label="Toggle rail"></button>
       <span class="brand"><span class="mark">◆</span>Myriad</span>
@@ -74,7 +85,7 @@
           <p>Plan ↔ Execute orchestrator with hard guardrails, swarm workers in isolated worktrees, and a self-optimizing prompt loop.</p>
           <div class="chips">
             <button type="button" class="chip" data-prompt="/plan Map this workspace and propose the three highest-leverage changes">/plan architecture review</button>
-            <button type="button" class="chip" data-prompt="Use the Subagent to audit error handling and summarise the findings">Subagent audit</button>
+            <button type="button" class="chip" data-prompt="/swarm Audit error handling across crates in parallel">/swarm parallel audit</button>
             <button type="button" class="chip" data-prompt="Read Cargo.toml and explain the crate layering">Explain crate layering</button>
           </div>
           <div class="hero-offline" id="hero-offline" hidden>
@@ -91,6 +102,8 @@
         <textarea id="input" rows="1" placeholder="Ask Myriad — type / for commands" spellcheck="false"></textarea>
         <div class="composer-foot">
           <div class="composer-controls">
+            <select id="agent-select" class="compact-select" title="Primary agent prompt" aria-label="Primary agent"></select>
+            <button type="button" class="orch-toggle" id="btn-orch" title="Toggle dual-model Orchestrator (Plan ↔ Execute)">Orch</button>
             <div class="seg" id="mode-seg" role="group" aria-label="Orchestrator mode">
               <button type="button" data-mode="plan" title="Read-only investigation">Plan</button>
               <button type="button" data-mode="execute" title="Full tool access, step-capped">Execute</button>
@@ -100,10 +113,33 @@
                 <span class="model-id" id="model-current">Select model</span>
                 <i class="caret"></i>
               </button>
+              <div class="orch-slots" id="orch-slots" hidden>
+                <span class="orch-phase" id="orch-phase">Plan</span>
+                <button type="button" class="model-btn slot-btn" id="btn-model-planner" title="Set Planner model">
+                  <span class="slot-tag p">P</span>
+                  <span class="model-id" id="planner-current">-</span>
+                </button>
+                <button type="button" class="model-btn slot-btn" id="btn-model-executor" title="Set Executor model">
+                  <span class="slot-tag e">E</span>
+                  <span class="model-id" id="executor-current">-</span>
+                </button>
+              </div>
               <div class="model-pop" id="model-pop" hidden>
                 <div class="model-pop-head">
                   <input type="text" id="model-filter" placeholder="Filter models" spellcheck="false" autocomplete="off">
                   <button type="button" class="icon-btn small" id="btn-models-refresh" title="Fetch live /models" aria-label="Refresh models"></button>
+                </div>
+                <div class="model-pop-meta" id="model-pop-meta">
+                  <div class="seg compact" id="picker-target-seg" hidden>
+                    <button type="button" data-target="planner">Planner</button>
+                    <button type="button" data-target="executor">Executor</button>
+                  </div>
+                  <div class="effort-row" id="effort-row" role="group" aria-label="Reasoning effort">
+                    <button type="button" data-effort="default" class="active">default</button>
+                    <button type="button" data-effort="low">low</button>
+                    <button type="button" data-effort="medium">med</button>
+                    <button type="button" data-effort="high">high</button>
+                  </div>
                 </div>
                 <div class="model-list" id="model-list" role="listbox"></div>
                 <div class="model-pop-foot" id="model-foot"></div>
@@ -112,6 +148,7 @@
           </div>
           <div class="composer-actions">
             <span class="hint" id="composer-hint">Enter sends · Shift+Enter newline</span>
+            <button type="button" class="btn danger stop-btn" id="btn-stop" hidden>Stop</button>
             <button type="submit" class="btn primary send-btn" id="btn-send">Send</button>
           </div>
         </div>
@@ -122,19 +159,15 @@
   <aside class="inspector" id="inspector" aria-label="Inspector">
     <div class="inspector-head">
       <div class="tabs" role="tablist">
-        <button type="button" role="tab" data-tab="diff" class="active">Diff</button>
-        <button type="button" role="tab" data-tab="log">Log</button>
+        <button type="button" role="tab" data-tab="swarm" class="active">Swarm</button>
         <button type="button" role="tab" data-tab="board">Board</button>
-        <button type="button" role="tab" data-tab="optimize">Optimize</button>
-        <button type="button" role="tab" data-tab="compaction">Compact</button>
+        <button type="button" role="tab" data-tab="context">Plan &amp; Context</button>
       </div>
       <button type="button" class="icon-btn small" id="btn-inspector-close" title="Close inspector (Ctrl+I)" aria-label="Close inspector"></button>
     </div>
-    <div class="pane" data-pane="diff" id="pane-diff"></div>
-    <div class="pane" data-pane="log" id="pane-log" hidden></div>
+    <div class="pane" data-pane="swarm" id="pane-swarm"></div>
     <div class="pane" data-pane="board" id="pane-board" hidden></div>
-    <div class="pane" data-pane="optimize" id="pane-optimize" hidden></div>
-    <div class="pane" data-pane="compaction" id="pane-compaction" hidden></div>
+    <div class="pane" data-pane="context" id="pane-context" hidden></div>
   </aside>
 </div>
 
@@ -155,6 +188,8 @@
             <option value="opencode-go">opencode-go</option>
             <option value="deepseek">deepseek</option>
             <option value="anthropic">anthropic</option>
+            <option value="openai">openai</option>
+            <option value="openrouter">openrouter</option>
           </select>
           <input type="password" id="vault-key" placeholder="Paste API key" autocomplete="off" spellcheck="false">
           <button type="submit" class="btn primary" id="btn-vault-save">Save &amp; connect</button>
@@ -170,6 +205,19 @@
         </div>
       </section>
     </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="optimize-modal" hidden role="dialog" aria-modal="true" aria-labelledby="optimize-modal-title">
+  <div class="modal-dialog modal-wide">
+    <div class="modal-head">
+      <div class="modal-title-group">
+        <h2 id="optimize-modal-title">Prompt Optimize &amp; Telemetry</h2>
+        <span class="badge">Self-Optimize</span>
+      </div>
+      <button type="button" class="icon-btn small" id="btn-optimize-close" aria-label="Close"></button>
+    </div>
+    <div class="modal-body" id="optimize-modal-body"></div>
   </div>
 </div>
 

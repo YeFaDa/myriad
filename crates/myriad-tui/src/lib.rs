@@ -18,7 +18,7 @@ pub mod wrap;
 pub use app::{
     App, COMMANDS, EFFORT_LEVELS, Effect, FilePicker, Focus, HitAction, Input, Item,
     LOGIN_PROVIDERS, Modal, NoticeLevel, ORCH_SUBCOMMANDS, Palette, PaletteItem, PickerTarget,
-    Rail, ScrollZone, ToolState, UiEvent, UiKey, WorkerStatus, WorkerView,
+    Rail, ScrollZone, ToolState, TurnPickerMode, UiEvent, UiKey, WorkerStatus, WorkerView,
 };
 pub use client::{DaemonClient, WorkerLogUpdate};
 pub use render::HitMap;

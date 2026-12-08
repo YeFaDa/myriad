@@ -700,3 +700,188 @@ async fn compaction_fold_and_unfold_roundtrip() {
     .await;
     assert_eq!(status, "400 Bad Request");
 }
+
+#[tokio::test]
+async fn session_new_resume_rename_delete_and_transcript_hydration() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = myriad_core::session::SessionStore::for_workspace(dir.path());
+    let s1 = store.new_session().unwrap();
+    let mut orch = orchestrator(vec![text_round("first reply"), text_round("second reply")], dir.path());
+    orch.replace_session(s1);
+    let state = state(dir.path(), Some(orch));
+
+    let (status, _, _) = call("POST", "/api/chat", json!({ "message": "first question" }), &state).await;
+    assert_eq!(status, "200 OK");
+    let (_, _, sess1) = call("GET", "/api/sessions", json!({}), &state).await;
+    let id1 = sess1["session_id"].as_str().unwrap().to_string();
+    assert_eq!(sess1["transcript"].as_array().unwrap().len(), 2);
+
+    let (status, _, renamed) = call(
+        "POST",
+        "/api/session/rename",
+        json!({ "session_id": id1, "title": "Renamed Session" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(renamed["summary"]["title"], "Renamed Session");
+
+    let (status, _, created) = call("POST", "/api/session/new", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    let id2 = created["session_id"].as_str().unwrap().to_string();
+    assert_ne!(id1, id2);
+    assert!(created["transcript"].as_array().unwrap().is_empty());
+
+    let (status, _, resumed) = call(
+        "POST",
+        "/api/session/resume",
+        json!({ "session_id": id1 }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(resumed["session_id"], id1);
+    assert_eq!(resumed["title"], "Renamed Session");
+    assert_eq!(resumed["transcript"].as_array().unwrap().len(), 2);
+
+    let (status, _, deleted) = call(
+        "POST",
+        "/api/session/delete",
+        json!({ "session_id": id1 }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(deleted["deleted"], true);
+}
+
+#[tokio::test]
+async fn orch_toggle_planner_executor_and_agent_switch_persist_in_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let agents_dir = dir.path().join(".myriad/agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("reviewer.md"),
+        "---\ndescription: Code reviewer\n---\nReview carefully.",
+    )
+    .unwrap();
+
+    let store = myriad_core::session::SessionStore::for_workspace(dir.path());
+    let s1 = store.new_session().unwrap();
+    let mut orch = orchestrator(vec![text_round("ok")], dir.path());
+    orch.replace_session(s1);
+    let state = state(dir.path(), Some(orch));
+
+    let (status, _, toggled) = call("POST", "/api/orch", json!({ "enabled": true }), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(toggled["orch_enabled"], true);
+    assert_eq!(toggled["mode"], "plan");
+
+    let (status, _, switched) = call("POST", "/api/orch", json!({ "agent": "reviewer" }), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(switched["agent"], "reviewer");
+
+    let (_, _, st) = call("GET", "/api/status", json!({}), &state).await;
+    assert_eq!(st["orch_enabled"], true);
+    assert_eq!(st["agent"], "reviewer");
+    assert!(st["agents"].as_array().unwrap().len() >= 2);
+}
+
+#[tokio::test]
+async fn in_process_swarm_monitor_populates_snapshot_when_daemon_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider {
+        scripts: StdMutex::new(VecDeque::new()),
+    });
+    let swarm_tool = myriad_swarm::SwarmTool::new(
+        dir.path(),
+        provider,
+        "test-model",
+        vec![],
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .unwrap();
+    let monitor = swarm_tool.monitor();
+    let state = state(dir.path(), None);
+    state
+        .lock()
+        .await
+        .swarm_monitor
+        .lock()
+        .unwrap()
+        .replace(monitor);
+
+    // Trigger task_add via SwarmTool so the monitor has a non-empty snapshot.
+    use myriad_tools::registry::Tool;
+    let ctx = ToolContext::new(dir.path());
+    let _ = swarm_tool
+        .run(&ctx, json!({ "action": "task_add", "task_id": "t1", "title": "Inspect API" }))
+        .await;
+
+    let (status, _, snap) = call("GET", "/api/swarm/snapshot?since=0", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(snap["connected"], true);
+    assert_eq!(snap["source"], "session");
+    assert_eq!(snap["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["tasks"][0]["id"], "t1");
+}
+
+#[tokio::test]
+async fn fork_clone_and_revert_unrevert_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("demo.txt");
+    std::fs::write(&target, "v1").unwrap();
+
+    let store = myriad_core::session::SessionStore::for_workspace(dir.path());
+    let s1 = store.new_session().unwrap();
+    let mut orch = orchestrator(
+        vec![
+            tool_round(
+                "c1",
+                "Write",
+                &json!({ "path": "demo.txt", "content": "v2" }).to_string(),
+            ),
+            text_round("wrote v2"),
+        ],
+        dir.path(),
+    );
+    orch.replace_session(s1);
+    let state = state(dir.path(), Some(orch));
+
+    let (status, _, _) = call("POST", "/api/chat", json!({ "message": "write v2" }), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+
+    let (_, _, sess) = call("GET", "/api/sessions", json!({}), &state).await;
+    let orig_id = sess["session_id"].as_str().unwrap().to_string();
+    assert_eq!(sess["turns"].as_array().unwrap().len(), 1);
+    let reply_id = sess["turns"][0]["reply_node_id"]
+        .as_str()
+        .expect("reply_node_id")
+        .to_string();
+
+    let (status, _, forked) = call(
+        "POST",
+        "/api/session/fork-clone",
+        json!({ "node_id": reply_id }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    let fork_id = forked["session_id"].as_str().unwrap().to_string();
+    assert_ne!(orig_id, fork_id);
+    assert_eq!(forked["transcript"].as_array().unwrap().len(), 3);
+
+    // Resume original session and test /revert + /unrevert
+    call("POST", "/api/session/resume", json!({ "session_id": orig_id }), &state).await;
+    let (status, _, rev) = call("POST", "/api/session/revert", json!({ "steps": 1 }), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(rev["prefill_prompt"], "write v2");
+    assert_eq!(rev["can_unrevert"], true);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v1");
+
+    let (status, _, unrev) = call("POST", "/api/session/unrevert", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(unrev["can_unrevert"], false);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+}

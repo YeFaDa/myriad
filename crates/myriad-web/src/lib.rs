@@ -21,16 +21,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use myriad_core::compaction::CompactionIndex;
-use myriad_core::config::ProviderConfig;
+use myriad_core::config::{Config, ProviderConfig};
 use myriad_core::optimizer::{OrchestratorMetrics, PromptFrictionLog};
 use myriad_core::orchestrator::Orchestrator;
+use myriad_core::prompt::{AgentDef, discover_primary_agents};
+use myriad_core::session::SessionStore;
 use myriad_core::vault::CredentialVault;
-use myriad_swarm::PlaybookStore;
+use myriad_swarm::{PlaybookStore, SwarmMonitor};
 use myriad_wire::ModelInfo;
 use myriad_wire::resilience::Resilience;
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 pub use api::{TurnReport, dispatch, route, run_turn};
 pub use http::{Request, Response};
@@ -40,9 +42,13 @@ pub use swarm::{DaemonClient, DaemonError};
 pub struct WebState {
     pub workspace: PathBuf,
     pub socket_path: PathBuf,
+    pub config: Config,
     pub provider_config: Option<ProviderConfig>,
     pub resilience: Resilience,
     pub catalog: Vec<ModelInfo>,
+    pub store: SessionStore,
+    pub agents: Vec<AgentDef>,
+    pub active_agent: usize,
     pub compaction: CompactionIndex,
     pub metrics: OrchestratorMetrics,
     pub friction: PromptFrictionLog,
@@ -52,6 +58,12 @@ pub struct WebState {
     pub orchestrator: Arc<Mutex<Option<Orchestrator>>>,
     /// Last known orchestrator snapshot, served while a turn holds the lock.
     pub orch_snapshot: Arc<std::sync::Mutex<OrchSnapshot>>,
+    /// In-process swarm monitor for the active session.
+    pub swarm_monitor: Arc<std::sync::Mutex<Option<SwarmMonitor>>>,
+    /// Cancellation watch channel for interrupting in-flight turns.
+    pub cancel_tx: watch::Sender<u64>,
+    /// Whether `myriad web` attached to a running `myriadd` agent daemon.
+    pub daemon_attached: bool,
     /// Credential vault directory override (`None` = `~/.config/myriad`).
     pub vault_dir: Option<PathBuf>,
 }
@@ -64,26 +76,60 @@ impl WebState {
         resilience: Resilience,
     ) -> Self {
         let workspace = workspace.into();
-        let socket_path = std::env::var("MYRIAD_SOCKET")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/tmp/myriad/myriadd.sock"));
+        let socket_path = Config::default_socket_path();
         let playbook = PlaybookStore::open(workspace.join(".myriad/playbook.jsonl"))
             .unwrap_or_else(|_| PlaybookStore::in_memory());
+        let store = SessionStore::for_workspace(&workspace);
+        let agents = discover_primary_agents(&workspace);
+        let config = Config::load_default().unwrap_or_default();
+        let (cancel_tx, _) = watch::channel(0u64);
         let snapshot = OrchSnapshot::of(orchestrator.as_ref());
         Self {
             workspace,
             socket_path,
+            config,
             provider_config,
             resilience,
             catalog: Vec::new(),
+            store,
+            agents,
+            active_agent: 0,
             orchestrator: Arc::new(Mutex::new(orchestrator)),
             orch_snapshot: Arc::new(std::sync::Mutex::new(snapshot)),
+            swarm_monitor: Arc::new(std::sync::Mutex::new(None)),
+            cancel_tx,
+            daemon_attached: false,
             compaction: CompactionIndex::new(),
             metrics: OrchestratorMetrics::default(),
             friction: PromptFrictionLog::new(),
             playbook,
             vault_dir: None,
         }
+    }
+
+    pub fn with_config(mut self, config: Config) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn with_swarm_monitor(self, monitor: Option<SwarmMonitor>) -> Self {
+        *self
+            .swarm_monitor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = monitor;
+        self
+    }
+
+    pub fn with_daemon_attached(mut self, attached: bool) -> Self {
+        self.daemon_attached = attached;
+        self
+    }
+
+    pub fn active_agent_name(&self) -> String {
+        self.agents
+            .get(self.active_agent)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "build".into())
     }
 
     /// Encrypted credential vault used by the auth routes.
@@ -129,9 +175,11 @@ pub struct OrchSnapshot {
     pub max_consecutive_failures: usize,
     pub model: String,
     pub session_id: String,
+    pub session_title: String,
     pub messages: usize,
     pub nodes: usize,
     pub has_plan: bool,
+    pub last_plan: Option<String>,
 }
 
 impl Default for OrchSnapshot {
@@ -147,9 +195,11 @@ impl Default for OrchSnapshot {
             max_consecutive_failures: 0,
             model: "-".into(),
             session_id: String::new(),
+            session_title: String::new(),
             messages: 0,
             nodes: 0,
             has_plan: false,
+            last_plan: None,
         }
     }
 }
@@ -160,6 +210,7 @@ impl OrchSnapshot {
             return Self::default();
         };
         let agent = orchestrator.agent();
+        let summary = agent.session().summary();
         Self {
             configured: true,
             orch_enabled: orchestrator.is_enabled(),
@@ -171,9 +222,11 @@ impl OrchSnapshot {
             max_consecutive_failures: orchestrator.guardrails().max_consecutive_failures,
             model: agent.model().to_string(),
             session_id: agent.session_id().to_string(),
+            session_title: summary.title,
             messages: agent.history().len(),
             nodes: agent.session().len(),
             has_plan: orchestrator.last_plan().is_some(),
+            last_plan: orchestrator.last_plan().map(str::to_string),
         }
     }
 }

@@ -372,6 +372,122 @@ fn truncate(text: &str, max_chars: usize) -> String {
     format!("{head}\u{2026}")
 }
 
+/// Replayable UI transcript item reconstructed from persisted session messages.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TranscriptItem {
+    User {
+        text: String,
+    },
+    Thinking {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        summary: String,
+        arguments: Value,
+        is_error: bool,
+        preview: String,
+        diff: Option<String>,
+        bytes: usize,
+    },
+}
+
+/// Convert persisted `Message` history into UI-ready [`TranscriptItem`]s.
+pub fn history_to_transcript(messages: &[myriad_wire::Message]) -> Vec<TranscriptItem> {
+    use std::collections::HashMap;
+    use myriad_wire::{ContentBlock, Role};
+
+    let mut items: Vec<TranscriptItem> = Vec::new();
+    let mut tool_index: HashMap<String, usize> = HashMap::new();
+
+    for message in messages {
+        match message.role {
+            Role::User => {
+                let mut user_text = String::new();
+                for block in &message.content {
+                    match block {
+                        ContentBlock::Text(chunk) if !chunk.trim().is_empty() => {
+                            if !user_text.is_empty() {
+                                user_text.push('\n');
+                            }
+                            user_text.push_str(chunk);
+                        }
+                        ContentBlock::ToolResult(res) => {
+                            if let Some(&idx) = tool_index.get(&res.tool_call_id)
+                                && let Some(TranscriptItem::Tool {
+                                    is_error,
+                                    preview,
+                                    bytes,
+                                    ..
+                                }) = items.get_mut(idx)
+                            {
+                                *is_error = res.is_error;
+                                *preview = result_preview(&res.content);
+                                *bytes = res.content.len();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !user_text.trim().is_empty() {
+                    items.push(TranscriptItem::User { text: user_text });
+                }
+            }
+            Role::Assistant => {
+                for block in &message.content {
+                    match block {
+                        ContentBlock::Thinking(text) if !text.trim().is_empty() => {
+                            items.push(TranscriptItem::Thinking { text: text.clone() });
+                        }
+                        ContentBlock::Text(text) if !text.trim().is_empty() => {
+                            items.push(TranscriptItem::Assistant { text: text.clone() });
+                        }
+                        ContentBlock::ToolCall(call) => {
+                            let idx = items.len();
+                            tool_index.insert(call.id.clone(), idx);
+                            items.push(TranscriptItem::Tool {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                summary: tool_summary(&call.name, &call.arguments),
+                                arguments: call.arguments.clone(),
+                                is_error: false,
+                                preview: String::new(),
+                                diff: tool_diff(&call.name, &call.arguments),
+                                bytes: 0,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Role::Tool => {
+                for block in &message.content {
+                    if let ContentBlock::ToolResult(res) = block
+                        && let Some(&idx) = tool_index.get(&res.tool_call_id)
+                        && let Some(TranscriptItem::Tool {
+                            is_error,
+                            preview,
+                            bytes,
+                            ..
+                        }) = items.get_mut(idx)
+                    {
+                        *is_error = res.is_error;
+                        *preview = result_preview(&res.content);
+                        *bytes = res.content.len();
+                    }
+                }
+            }
+            Role::System => {}
+        }
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +613,42 @@ mod tests {
             tool_summary("apply_patch", &json!({ "patch": multi })),
             "apply_patch(2 files: a.rs, \u{2026}) +1 \u{2212}0"
         );
+    }
+
+    #[test]
+    fn history_to_transcript_pairs_tool_calls_and_results() {
+        use myriad_wire::{ContentBlock, Message, ToolCall, ToolResult as WireToolResult};
+
+        let messages = vec![
+            Message::user("check lib.rs"),
+            Message::assistant(vec![
+                ContentBlock::Thinking("let me read".into()),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "Read".into(),
+                    arguments: json!({ "path": "src/lib.rs" }),
+                }),
+            ]),
+            Message::new(
+                myriad_wire::Role::User,
+                vec![ContentBlock::ToolResult(WireToolResult {
+                    tool_call_id: "call_1".into(),
+                    content: "fn main() {}".into(),
+                    is_error: false,
+                })],
+            ),
+            Message::assistant(vec![ContentBlock::Text("Looks good.".into())]),
+        ];
+
+        let items = history_to_transcript(&messages);
+        assert_eq!(items.len(), 4);
+        assert!(matches!(&items[0], TranscriptItem::User { text } if text == "check lib.rs"));
+        assert!(matches!(&items[1], TranscriptItem::Thinking { text } if text == "let me read"));
+        assert!(matches!(
+            &items[2],
+            TranscriptItem::Tool { id, summary, preview, bytes, is_error, .. }
+            if id == "call_1" && summary == "Read(src/lib.rs)" && preview == "fn main() {}" && *bytes == 12 && !*is_error
+        ));
+        assert!(matches!(&items[3], TranscriptItem::Assistant { text } if text == "Looks good."));
     }
 }

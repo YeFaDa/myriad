@@ -35,9 +35,71 @@ impl Store {
                 worker TEXT,
                 worktree TEXT,
                 updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                workspace TEXT NOT NULL,
+                title TEXT NOT NULL,
+                agent TEXT,
+                model TEXT,
+                orch_enabled INTEGER NOT NULL DEFAULT 0,
+                planner TEXT,
+                executor TEXT,
+                mode TEXT,
+                swarm_active INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
             );",
         )?;
         Ok(())
+    }
+
+    pub fn upsert_session(
+        &self,
+        workspace: &str,
+        summary: &myriad_core::session::SessionSummary,
+    ) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO sessions (
+                id, workspace, title, agent, model, orch_enabled, planner, executor, mode, swarm_active, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+               workspace = excluded.workspace,
+               title = excluded.title,
+               agent = excluded.agent,
+               model = excluded.model,
+               orch_enabled = excluded.orch_enabled,
+               planner = excluded.planner,
+               executor = excluded.executor,
+               mode = excluded.mode,
+               swarm_active = excluded.swarm_active,
+               updated_at = excluded.updated_at",
+            (
+                &summary.id,
+                workspace,
+                &summary.title,
+                &summary.agent,
+                &summary.model,
+                summary.orch_enabled as i64,
+                &summary.planner,
+                &summary.executor,
+                &summary.mode,
+                summary.swarm_active as i64,
+                summary.updated_at_ms as i64,
+            ),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
+        self.conn.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn session_count(&self) -> anyhow::Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
     }
 
     /// Persist the full graph (idempotent upsert).

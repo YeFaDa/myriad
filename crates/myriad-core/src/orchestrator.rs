@@ -370,6 +370,59 @@ impl Orchestrator {
         &mut self.agent
     }
 
+    /// Replace the underlying session tree and restore per-session `/orch` state.
+    pub fn replace_session(&mut self, session: crate::session::SessionTree) {
+        let meta = session.meta().clone();
+        self.agent.replace_session(session);
+        self.enabled = meta.orch_enabled;
+        self.mode = if self.enabled {
+            Mode::Plan
+        } else if meta.mode.as_deref() == Some("plan") {
+            Mode::Plan
+        } else {
+            Mode::Execute
+        };
+        self.last_plan = None;
+        self.pending_review_reason = None;
+        self.pending_review_note = None;
+        self.steps = 0;
+        self.consecutive_failures = 0;
+        self.last_handoff = None;
+        self.apply_mode();
+        if !self.enabled {
+            let slot = ModelSlot::new(self.agent.provider().clone(), self.agent.model())
+                .with_effort(self.agent.reasoning_effort().map(str::to_string));
+            *self.active_slot.write().unwrap() = slot;
+        }
+    }
+
+    /// Persist current per-session orchestrator, model, agent, and swarm flags.
+    pub fn sync_session_meta(
+        &mut self,
+        agent_name: Option<&str>,
+        swarm_active: Option<bool>,
+    ) -> anyhow::Result<()> {
+        let orch_enabled = self.enabled;
+        let planner = Some(self.planner.display_label());
+        let executor = Some(self.executor.display_label());
+        let model = Some(self.agent.model().to_string());
+        let mode = Some(self.mode.to_string());
+        let agent_owned = agent_name.map(str::to_string);
+        self.agent.session_mut().update_meta(|meta| {
+            meta.orch_enabled = orch_enabled;
+            meta.planner = planner;
+            meta.executor = executor;
+            meta.model = model;
+            meta.mode = mode;
+            if let Some(name) = agent_owned {
+                meta.agent = Some(name);
+            }
+            if let Some(swarm) = swarm_active {
+                meta.swarm_active = swarm;
+            }
+        })
+    }
+
     pub fn status_report(&self) -> String {
         let phase = if self.enabled {
             self.mode.to_string()

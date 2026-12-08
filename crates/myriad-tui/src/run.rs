@@ -154,10 +154,13 @@ pub fn run(mut app: App, mut client: Option<DaemonClient>, mut session: Session)
                 let cleaned = text.replace(['\r', '\n'], "");
                 match &mut app.modal {
                     Some(Modal::Login { key, .. }) => key.push_str(&cleaned),
-                    Some(Modal::ModelPicker { query, selected, .. }) => {
+                    Some(Modal::ModelPicker { query, selected, .. })
+                    | Some(Modal::SessionPicker { query, selected })
+                    | Some(Modal::TurnPicker { query, selected, .. }) => {
                         query.push_str(&cleaned);
                         *selected = 0;
                     }
+                    Some(Modal::MessageActions { .. }) => {}
                     None => {
                         app.input.insert(&text);
                         app.refresh_palette();
@@ -185,8 +188,12 @@ fn map_key(key: KeyEvent) -> Option<UiKey> {
     Some(match key.code {
         KeyCode::Char('c') if ctrl => UiKey::CtrlC,
         KeyCode::Char('b') if ctrl => UiKey::CtrlB,
+        KeyCode::Char('d') if ctrl => UiKey::CtrlD,
+        KeyCode::Char('f') if ctrl => UiKey::CtrlF,
         KeyCode::Char('m') if ctrl => UiKey::CtrlM,
+        KeyCode::Char('n') if ctrl => UiKey::CtrlN,
         KeyCode::Char('o') if ctrl => UiKey::CtrlO,
+        KeyCode::Char('r') if ctrl => UiKey::CtrlR,
         KeyCode::Char('u') if ctrl => UiKey::CtrlU,
         KeyCode::Char('w') if ctrl => UiKey::CtrlW,
         KeyCode::Char('j') if ctrl => UiKey::ShiftEnter,
@@ -256,6 +263,50 @@ fn dispatch(
         }
         Effect::RequestModels => {
             let _ = commands.send("/models --silent".into());
+        }
+        Effect::RequestSessions => {
+            let _ = commands.send("/sessions --silent".into());
+        }
+        Effect::ResumeSession(id) => {
+            if commands.send(format!("/resume {id}")).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::NewSession => {
+            if commands.send("/new".into()).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::DeleteSession(id) => {
+            if commands.send(format!("/session-delete {id}")).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::RequestTurns(mode) => {
+            let cmd = match mode {
+                crate::TurnPickerMode::Fork => "/turns --fork",
+                crate::TurnPickerMode::Revert => "/turns --revert",
+            };
+            let _ = commands.send(cmd.into());
+        }
+        Effect::ForkClone(node_id) => {
+            let cmd = match node_id {
+                Some(id) => format!("/fork --node {id}"),
+                None => "/fork --current".into(),
+            };
+            if commands.send(cmd).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::RevertTo(node_id) => {
+            if commands.send(format!("/revert --node {node_id}")).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::Unrevert => {
+            if commands.send("/unrevert".into()).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
         }
         Effect::Submit(line) => {
             app.push_item(Item::User { text: line.clone() });

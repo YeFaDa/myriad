@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -46,13 +46,22 @@ impl DaemonClient {
 
     /// Connect to `$MYRIAD_SOCKET` or the daemon's default location.
     pub fn connect_default() -> anyhow::Result<Self> {
-        let path = std::env::var("MYRIAD_SOCKET")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-                PathBuf::from(dir).join("myriad/myriadd.sock")
-            });
-        Self::connect(path)
+        Self::connect(myriad_core::config::Config::default_socket_path())
+    }
+
+    /// Query unified daemon health (`daemon.health`).
+    pub fn health(&mut self) -> anyhow::Result<Value> {
+        self.request("daemon.health", json!({}))
+    }
+
+    /// List workspace sessions known to the daemon (`session.list`).
+    pub fn list_sessions(&mut self) -> anyhow::Result<Vec<myriad_core::session::SessionSummary>> {
+        let value = self.request("session.list", json!({}))?;
+        let sessions = value
+            .get("sessions")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        Ok(serde_json::from_value(sessions)?)
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {

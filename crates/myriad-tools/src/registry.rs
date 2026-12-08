@@ -89,6 +89,16 @@ impl ToolRegistry {
         self.tools.push(tool);
     }
 
+    /// Insert `tool`, replacing any existing tool with the same name.
+    pub fn insert_or_replace(&mut self, tool: Box<dyn Tool>) {
+        let name = tool.spec().name;
+        if let Some(slot) = self.tools.iter_mut().find(|t| t.spec().name == name) {
+            *slot = tool;
+        } else {
+            self.tools.push(tool);
+        }
+    }
+
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.iter().map(|tool| tool.spec()).collect()
     }

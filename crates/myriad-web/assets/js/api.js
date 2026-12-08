@@ -40,7 +40,16 @@ export const api = {
 
   sessions: () => request('/api/sessions'),
   fork: (nodeId) => post('/api/session/fork', { node_id: nodeId }),
+  forkClone: (nodeId = null, title = null) =>
+    post('/api/session/fork-clone', { node_id: nodeId, title }),
+  revertSession: (body = {}) => post('/api/session/revert', body),
+  unrevertSession: () => post('/api/session/unrevert', {}),
   clearSession: () => post('/api/session/clear', {}),
+  sessionNew: () => post('/api/session/new', {}),
+  sessionResume: (sessionId) => post('/api/session/resume', { session_id: sessionId }),
+  sessionRename: (sessionId, title) => post('/api/session/rename', { session_id: sessionId, title }),
+  sessionDelete: (sessionId) => post('/api/session/delete', { session_id: sessionId }),
+  chatCancel: () => post('/api/chat/cancel', {}),
 
   swarmSnapshot: (since = 0) => request(`/api/swarm/snapshot?since=${since}`),
   taskAdd: (id, title, deps = []) => post('/api/swarm/task', { id, title, deps }),
