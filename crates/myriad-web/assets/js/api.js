@@ -65,12 +65,26 @@ export const api = {
   unfold: (foldId) => post('/api/compaction/unfold', { fold_id: foldId }),
 };
 
+function dispatchFrame(frame, onEvent) {
+  const payload = frame
+    .split('\n')
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trim())
+    .join('\n');
+  if (!payload) return;
+  try {
+    onEvent(JSON.parse(payload));
+  } catch (error) {
+    console.warn('skipping malformed SSE frame', payload, error);
+  }
+}
+
 /**
  * Stream one orchestrator turn.
  *
  * `POST /api/chat/stream` answers with `text/event-stream`; every frame is a
  * single `data: {json TurnEvent}` line. Frames are decoded incrementally so
- * partial TCP reads never split an event.
+ * partial TCP reads never split an event, and CRLF boundaries are normalized.
  */
 export async function streamTurn(message, onEvent, signal) {
   const response = await fetch('/api/chat/stream', {
@@ -82,41 +96,47 @@ export async function streamTurn(message, onEvent, signal) {
 
   if (!response.ok) {
     const text = await response.text();
-    let message = `${response.status} ${response.statusText}`;
+    let errorMessage = `${response.status} ${response.statusText}`;
     try {
       const data = JSON.parse(text);
-      if (data && data.error) message = data.error;
+      if (data && data.error) errorMessage = data.error;
     } catch {
       /* keep the status line */
     }
-    throw new Error(message);
+    throw new Error(errorMessage);
   }
   if (!response.body) throw new Error('streaming is not supported by this browser');
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let pendingCR = false;
+
+  const pushChunk = (rawChunk) => {
+    if (!rawChunk) return;
+    let chunk = pendingCR ? `\r${rawChunk}` : rawChunk;
+    pendingCR = chunk.endsWith('\r');
+    if (pendingCR) chunk = chunk.slice(0, -1);
+    buffer += chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary >= 0) {
+      dispatchFrame(buffer.slice(0, boundary), onEvent);
+      buffer = buffer.slice(boundary + 2);
+      boundary = buffer.indexOf('\n\n');
+    }
+  };
+
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let boundary = buffer.indexOf('\n\n');
-    while (boundary >= 0) {
-      const frame = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + 2);
-      const payload = frame
-        .split('\n')
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trim())
-        .join('\n');
-      if (payload) {
-        try {
-          onEvent(JSON.parse(payload));
-        } catch (error) {
-          console.warn('skipping malformed SSE frame', payload, error);
-        }
-      }
-      boundary = buffer.indexOf('\n\n');
-    }
+    pushChunk(decoder.decode(value, { stream: true }));
+  }
+
+  const flushed = decoder.decode() + (pendingCR ? '\n' : '');
+  pendingCR = false;
+  pushChunk(flushed);
+  if (buffer.trim()) {
+    dispatchFrame(buffer, onEvent);
   }
 }

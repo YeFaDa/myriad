@@ -24,65 +24,32 @@
     <div class="tb-sheet" aria-hidden="true"></div>
     <div class="tb-group">
       <button type="button" class="icon-btn" id="btn-rail" title="Toggle rail (Ctrl+B)" aria-label="Toggle rail"></button>
-      <span class="brand"><span class="mark">◆</span>Myriad</span>
-      <span class="ws-path" id="ws-path" title="">—</span>
+      <div class="brand-block">
+        <span class="brand">Myriad</span>
+        <span class="ws-path" id="ws-path" title="">—</span>
+      </div>
     </div>
     <div class="tb-group right">
-      <span class="meta-pill" id="pill-tokens" title="Tokens used in this process"><span class="label">0 tok</span></span>
       <button type="button" class="icon-btn" id="btn-theme" title="Toggle light / dark theme" aria-label="Toggle theme"></button>
-      <button type="button" class="vault-trigger" id="btn-vault-open" title="Encrypted API key vault &amp; workspace settings">
-        <i class="dot"></i><span class="label">Vault</span>
+      <button type="button" class="icon-btn has-dot" id="btn-vault-open" title="Encrypted API key vault &amp; workspace settings" aria-label="Vault">
+        <i class="dot" id="vault-dot"></i>
       </button>
       <button type="button" class="icon-btn" id="btn-inspector" title="Toggle inspector (Ctrl+I)" aria-label="Toggle inspector"></button>
     </div>
   </header>
 
-  <aside class="rail" id="rail" aria-label="Workspace rail">
-    <div class="rail-top">
-      <button type="button" class="new-session-btn" id="btn-session-new" title="Start a new session"></button>
-      <button type="button" class="icon-btn small" id="btn-sessions-refresh" title="Refresh session tree" aria-label="Refresh sessions"></button>
-    </div>
-
-    <section class="section" id="sec-sessions">
-      <div class="section-head">
-        <h2>Sessions</h2>
-      </div>
-      <div class="list" id="session-list"></div>
-    </section>
-
-    <section class="section" id="sec-agents">
-      <div class="section-head">
-        <div class="section-title">
-          <h2>Swarm</h2>
-          <i class="dot" id="daemon-dot" title="myriadd swarm daemon"></i>
-        </div>
-        <div class="actions">
-          <button type="button" class="icon-btn small" id="btn-swarm-refresh" title="Refresh swarm" aria-label="Refresh swarm"></button>
-          <button type="button" class="icon-btn small" id="btn-task-new" title="Add a swarm task" aria-label="Add swarm task"></button>
-        </div>
-      </div>
-      <div class="banner" id="daemon-banner" hidden></div>
-      <form class="inline-form" id="task-form" hidden>
-        <input type="text" id="task-id" placeholder="task id (e.g. auth-audit)" spellcheck="false">
-        <input type="text" id="task-title" placeholder="title" spellcheck="false">
-        <div class="row">
-          <button type="submit" class="btn small primary">Add task</button>
-          <button type="button" class="btn small ghost" id="btn-task-cancel">Cancel</button>
-        </div>
-      </form>
-      <div class="list" id="agent-list"></div>
-    </section>
-
-    <footer class="rail-foot" id="rail-foot"></footer>
+  <aside class="rail" id="rail" aria-label="Sessions">
+    <button type="button" class="new-session-btn" id="btn-session-new"></button>
+    <div class="list" id="session-list"></div>
   </aside>
 
   <main class="center" id="center">
     <div class="canvas" id="canvas">
-      <div class="canvas-inner" id="transcript">
+      <div class="canvas-inner" id="transcript" role="log" aria-live="off" aria-label="Conversation">
         <div class="hero" id="hero">
-          <div class="hero-mark">◆</div>
-          <h1>What should we build or audit?</h1>
-          <p>Plan ↔ Execute orchestrator with hard guardrails, swarm workers in isolated worktrees, and a self-optimizing prompt loop.</p>
+          <div class="hero-mark" id="hero-mark" aria-hidden="true"></div>
+          <h1>What should we build?</h1>
+          <p>Plan ↔ Execute orchestrator, parallel swarm workers in isolated worktrees, branchable sessions.</p>
           <div class="chips">
             <button type="button" class="chip" data-prompt="/plan Map this workspace and propose the three highest-leverage changes">/plan architecture review</button>
             <button type="button" class="chip" data-prompt="/swarm Audit error handling across crates in parallel">/swarm parallel audit</button>
@@ -99,22 +66,35 @@
     <div class="composer-wrap">
       <form class="composer" id="composer" autocomplete="off">
         <div class="slash-menu" id="slash-menu" hidden role="listbox"></div>
-        <textarea id="input" rows="1" placeholder="Ask Myriad — type / for commands" spellcheck="false"></textarea>
+        <textarea id="input" rows="1" placeholder="Ask Myriad — type / for commands" spellcheck="false"
+                  role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="slash-menu"></textarea>
         <div class="composer-foot">
           <div class="composer-controls">
-            <select id="agent-select" class="compact-select" title="Primary agent prompt" aria-label="Primary agent"></select>
-            <button type="button" class="orch-toggle" id="btn-orch" title="Toggle dual-model Orchestrator (Plan ↔ Execute)">Orch</button>
+            <div class="agent-pick" id="agent-picker">
+              <!-- A native <select> can never carry the kit's contour light:
+                   the element is replaced, so ::before never paints. Same pill
+                   material as the model button, same COUI Menu below it. -->
+              <button type="button" class="model-btn agent-btn" id="btn-agent"
+                      aria-haspopup="dialog" aria-expanded="false" title="Primary agent">
+                <span class="model-id" id="agent-current">Agent</span>
+                <i class="caret"></i>
+              </button>
+              <div class="menu" id="agent-pop" hidden role="dialog" aria-label="Agent">
+                <div class="menu-list" id="agent-list" role="listbox" aria-label="Agents"></div>
+              </div>
+            </div>
+            <button type="button" class="orch-toggle" id="btn-orch" aria-pressed="false"
+                    title="Dual-model orchestrator (Plan ↔ Execute)" aria-label="Dual-model orchestrator"></button>
             <div class="seg" id="mode-seg" role="group" aria-label="Orchestrator mode">
               <button type="button" data-mode="plan" title="Read-only investigation">Plan</button>
               <button type="button" data-mode="execute" title="Full tool access, step-capped">Execute</button>
             </div>
             <div class="picker" id="model-picker">
-              <button type="button" class="model-btn" id="btn-model" aria-haspopup="listbox" aria-expanded="false">
+              <button type="button" class="model-btn" id="btn-model" aria-haspopup="dialog" aria-expanded="false">
                 <span class="model-id" id="model-current">Select model</span>
                 <i class="caret"></i>
               </button>
               <div class="orch-slots" id="orch-slots" hidden>
-                <span class="orch-phase" id="orch-phase">Plan</span>
                 <button type="button" class="model-btn slot-btn" id="btn-model-planner" title="Set Planner model">
                   <span class="slot-tag p">P</span>
                   <span class="model-id" id="planner-current">-</span>
@@ -124,32 +104,57 @@
                   <span class="model-id" id="executor-current">-</span>
                 </button>
               </div>
-              <div class="model-pop" id="model-pop" hidden>
-                <div class="model-pop-head">
-                  <input type="text" id="model-filter" placeholder="Filter models" spellcheck="false" autocomplete="off">
-                  <button type="button" class="icon-btn small" id="btn-models-refresh" title="Fetch live /models" aria-label="Refresh models"></button>
+
+              <!-- COUI Menu: 28dp sheet, 8dp content inset, 40dp rows clamped
+                   into capsules, selection = primary tint + trailing tick. -->
+              <div class="menu" id="model-pop" hidden role="dialog" aria-label="Model">
+                <div class="menu-search">
+                  <i class="menu-search-icon" id="model-search-icon"></i>
+                  <input type="text" id="model-filter" placeholder="Search models" spellcheck="false" autocomplete="off" aria-label="Search models">
                 </div>
-                <div class="model-pop-meta" id="model-pop-meta">
-                  <div class="seg compact" id="picker-target-seg" hidden>
-                    <button type="button" data-target="planner">Planner</button>
-                    <button type="button" data-target="executor">Executor</button>
-                  </div>
-                  <div class="effort-row" id="effort-row" role="group" aria-label="Reasoning effort">
-                    <button type="button" data-effort="default" class="active">default</button>
-                    <button type="button" data-effort="low">low</button>
-                    <button type="button" data-effort="medium">med</button>
-                    <button type="button" data-effort="high">high</button>
-                  </div>
+                <div class="seg menu-target" id="picker-target-seg" hidden>
+                  <button type="button" data-target="planner">Planner</button>
+                  <button type="button" data-target="executor">Executor</button>
                 </div>
-                <div class="model-list" id="model-list" role="listbox"></div>
-                <div class="model-pop-foot" id="model-foot"></div>
+                <div class="menu-list" id="model-list" role="listbox" aria-label="Models"></div>
+                <div class="menu-rule" id="model-rule"></div>
+                <!-- Levels are per model: built from the catalog's
+                     capabilities.reasoning.effort, never a fixed ladder. -->
+                <div class="menu-chips" id="effort-row" role="group" aria-label="Reasoning effort"></div>
+                <div class="menu-note" id="model-foot" hidden></div>
               </div>
             </div>
           </div>
           <div class="composer-actions">
-            <span class="hint" id="composer-hint">Enter sends · Shift+Enter newline</span>
-            <button type="button" class="btn danger stop-btn" id="btn-stop" hidden>Stop</button>
-            <button type="submit" class="btn primary send-btn" id="btn-send">Send</button>
+            <div class="ctx" id="ctx">
+              <button type="button" class="ctx-ring" id="ctx-ring" style="--p:0"
+                      aria-label="Context window usage" aria-describedby="ctx-pop"
+                      aria-expanded="false" aria-controls="ctx-pop">
+                <svg viewBox="0 0 26 26" aria-hidden="true">
+                  <circle class="ctx-track" cx="13" cy="13" r="11" pathLength="100"></circle>
+                  <circle class="ctx-value" cx="13" cy="13" r="11" pathLength="100"></circle>
+                </svg>
+              </button>
+              <div class="ctx-pop" id="ctx-pop">
+                <div class="ctx-pop-head">
+                  <span class="ctx-pop-title">Context</span>
+                  <span class="ctx-pop-pct" id="ctx-pct">—</span>
+                </div>
+                <div class="conic" id="ctx-fill" style="--p:0">
+                  <i class="conic-rail"></i>
+                  <i class="conic-fill"></i>
+                  <i class="conic-head"></i>
+                  <i class="conic-glow"></i>
+                </div>
+                <dl class="ctx-rows">
+                  <div><dt>Tokens</dt><dd id="ctx-used">0</dd></div>
+                  <div><dt>Window</dt><dd id="ctx-limit">—</dd></div>
+                  <div><dt>Model</dt><dd id="ctx-model">—</dd></div>
+                </dl>
+              </div>
+            </div>
+            <button type="button" class="btn danger stop-btn" id="btn-stop" hidden title="Stop (Esc)" aria-label="Stop"></button>
+            <button type="submit" class="btn primary send-btn" id="btn-send" title="Send (Enter)" aria-label="Send"></button>
           </div>
         </div>
       </form>
@@ -158,16 +163,19 @@
 
   <aside class="inspector" id="inspector" aria-label="Inspector">
     <div class="inspector-head">
-      <div class="tabs" role="tablist">
-        <button type="button" role="tab" data-tab="swarm" class="active">Swarm</button>
-        <button type="button" role="tab" data-tab="board">Board</button>
-        <button type="button" role="tab" data-tab="context">Plan &amp; Context</button>
+      <div class="tabs" role="tablist" aria-label="Inspector sections">
+        <button type="button" role="tab" id="tab-swarm" data-tab="swarm" class="active"
+                aria-selected="true" aria-controls="pane-swarm" tabindex="0"><i class="ti"></i>Swarm</button>
+        <button type="button" role="tab" id="tab-board" data-tab="board"
+                aria-selected="false" aria-controls="pane-board" tabindex="-1"><i class="ti"></i>Board</button>
+        <button type="button" role="tab" id="tab-context" data-tab="context"
+                aria-selected="false" aria-controls="pane-context" tabindex="-1"><i class="ti"></i>Context</button>
       </div>
       <button type="button" class="icon-btn small" id="btn-inspector-close" title="Close inspector (Ctrl+I)" aria-label="Close inspector"></button>
     </div>
-    <div class="pane" data-pane="swarm" id="pane-swarm"></div>
-    <div class="pane" data-pane="board" id="pane-board" hidden></div>
-    <div class="pane" data-pane="context" id="pane-context" hidden></div>
+    <div class="pane" data-pane="swarm" id="pane-swarm" role="tabpanel" aria-labelledby="tab-swarm" tabindex="0"></div>
+    <div class="pane" data-pane="board" id="pane-board" role="tabpanel" aria-labelledby="tab-board" tabindex="0" hidden></div>
+    <div class="pane" data-pane="context" id="pane-context" role="tabpanel" aria-labelledby="tab-context" tabindex="0" hidden></div>
   </aside>
 </div>
 
@@ -184,13 +192,18 @@
       <section class="modal-section">
         <p class="modal-desc">API keys are encrypted locally with AES-256-GCM and never leave this machine.</p>
         <form class="stack" id="vault-form">
-          <select id="vault-provider" aria-label="Provider">
-            <option value="opencode-go">opencode-go</option>
-            <option value="deepseek">deepseek</option>
-            <option value="anthropic">anthropic</option>
-            <option value="openai">openai</option>
-            <option value="openrouter">openrouter</option>
-          </select>
+          <div class="provider-pick" id="vault-provider-picker">
+            <input type="hidden" id="vault-provider" value="opencode-go">
+            <button type="button" class="provider-btn" id="btn-vault-provider"
+                    aria-haspopup="listbox" aria-expanded="false" aria-controls="vault-provider-list"
+                    aria-label="Provider">
+              <span class="model-id" id="vault-provider-current">opencode-go</span>
+              <i class="caret"></i>
+            </button>
+            <div class="menu menu-down" id="vault-provider-pop" hidden role="dialog" aria-label="Provider">
+              <div class="menu-list" id="vault-provider-list" role="listbox" aria-label="Providers"></div>
+            </div>
+          </div>
           <input type="password" id="vault-key" placeholder="Paste API key" autocomplete="off" spellcheck="false">
           <button type="submit" class="btn primary" id="btn-vault-save">Save &amp; connect</button>
         </form>
@@ -222,7 +235,11 @@
 </div>
 
 <div class="scrim" id="scrim" hidden></div>
-<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<!-- The transcript is a role="log" but silent on rebuild; a finished turn is
+     announced through this one-line region instead of re-reading the whole
+     conversation. -->
+<div class="sr-only" id="sr-live" role="status" aria-live="polite"></div>
 <script type="module" src="/assets/js/app.js"></script>
 </body>
 </html>
