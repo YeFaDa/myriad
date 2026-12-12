@@ -688,14 +688,18 @@ function modelBody(spec) {
 }
 
 async function setModel(id) {
-  // Carrying the effort over is only valid if the new model lists that level;
-  // otherwise the spec would demand a budget the provider does not support.
-  const previous = targetEffort();
-  const keep = previous && effortsFor(id).includes(previous) ? previous : '';
-  const payload = slotSpec(id, keep, false);
+  // Keep the explicit choice (including Auto) when re-selecting the same model.
+  // A different model starts at its highest catalog-advertised reasoning level.
+  const sameModel = id === targetModel();
+  const previous = sameModel ? targetEffort() : '';
+  const levels = effortsFor(id);
+  const effort = sameModel
+    ? previous
+    : (levels.at(-1) || '');
+  const payload = slotSpec(id, effort, false);
   try {
     const result = await api.orch(modelBody(payload));
-    toast(result?.message || `model → ${id}${keep ? ` (${keep})` : ''}`, 'ok');
+    toast(result?.message || `model → ${id}${effort ? ` (${effort})` : ''}`, 'ok');
     await Promise.all([refreshStatus(), refreshSessions()]);
     renderModelList();
   } catch (error) {

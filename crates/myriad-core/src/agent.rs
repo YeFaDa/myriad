@@ -51,6 +51,7 @@ pub struct AgentOptions {
     pub temperature: Option<f32>,
     pub reasoning_effort: Option<String>,
     pub max_tool_rounds: usize,
+    pub memory: crate::config::MemoryConfig,
 }
 
 impl AgentOptions {
@@ -62,6 +63,7 @@ impl AgentOptions {
             temperature: None,
             reasoning_effort: None,
             max_tool_rounds: 100,
+            memory: Default::default(),
         }
     }
 }
@@ -145,6 +147,7 @@ pub struct Agent {
     cancel: Option<watch::Receiver<u64>>,
     /// Reversible folds applied to the outgoing request history.
     compaction: CompactionIndex,
+    memory: Option<crate::memory_runtime::MemoryRuntime>,
     /// Model context window in tokens, when the catalog knows it.
     context_limit: Option<u64>,
     /// Live-catalog effort ladder for the current model, when known.
@@ -196,6 +199,7 @@ impl Agent {
             last_revert: None,
             cancel: None,
             compaction: CompactionIndex::new(),
+            memory: None,
             context_limit: None,
             effort_levels: None,
         }
@@ -384,6 +388,9 @@ impl Agent {
     }
 
     pub fn set_provider(&mut self, provider: Arc<dyn Provider>) {
+        if !Arc::ptr_eq(&self.provider, &provider) {
+            self.effort_levels = None;
+        }
         self.provider = provider;
     }
 
@@ -403,6 +410,8 @@ impl Agent {
             // `set_reasoning_effort` for the new model is never validated
             // against stale levels.
             self.effort_levels = None;
+            self.set_reasoning_effort(None);
+            self.context_limit = None;
             self.ctx.set_model(Some(self.options.model.clone()));
         }
     }
@@ -445,6 +454,14 @@ impl Agent {
                 .is_some_and(|tools| tools.iter().any(|t| t == name))
     }
 
+    fn bind_memory(&mut self) {
+        self.memory = crate::memory_runtime::MemoryRuntime::bind(
+            &crate::session::default_home(),
+            self.session.meta(),
+            self.options.memory,
+        );
+    }
+
     /// Use a persistent (or pre-populated) session tree.
     pub fn with_session(mut self, session: SessionTree) -> Self {
         if !session.id().is_empty() {
@@ -453,6 +470,7 @@ impl Agent {
         self.sync_session_identity();
         self.compaction = session.saved_compaction().clone();
         self.session = session;
+        self.bind_memory();
         self
     }
 
@@ -466,6 +484,7 @@ impl Agent {
         self.sync_session_identity();
         self.compaction = session.saved_compaction().clone();
         self.session = session;
+        self.bind_memory();
         self.last_revert = None;
     }
 
@@ -608,10 +627,14 @@ impl Agent {
         mut on_event: impl FnMut(AgentEvent),
     ) -> anyhow::Result<TurnOutcome> {
         self.last_revert = None;
+        let input = input.into();
+        if let Some(memory) = &mut self.memory {
+            memory.begin_turn();
+        }
         let pre_git_tree =
             CheckpointStore::capture_git_tree(self.ctx.root(), self.ctx.checkpoints().root());
         self.ctx.checkpoints().begin_turn(self.ctx.root());
-        let user_node_id = self.session.append(Message::user(input.into()))?;
+        let user_node_id = self.session.append(Message::user(input.clone()))?;
         let timestamp_ms = self
             .session
             .node(&user_node_id)
@@ -649,6 +672,14 @@ impl Agent {
             elapsed_ms,
         });
         self.persist_compaction()?;
+        if let Ok(out) = &res
+            && out.stop_reason == StopReason::EndTurn
+            && self.tool_allowed("memory")
+            && self.tool_allowed("Write")
+            && let Some(memory) = &mut self.memory
+        {
+            memory.after_turn(&input, out, self.provider.clone(), &self.session_id);
+        }
         res
     }
 
@@ -691,7 +722,7 @@ impl Agent {
                 });
             }
 
-            let system = match &self.turn_suffix {
+            let mut system = match &self.turn_suffix {
                 Some(suffix) if !suffix.trim().is_empty() => {
                     format!("{}\n\n{}", self.options.system.trim_end(), suffix.trim())
                 }
@@ -704,6 +735,15 @@ impl Agent {
                 .is_some()
             {
                 self.persist_compaction()?;
+                if let Some(memory) = &mut self.memory {
+                    memory.refresh();
+                }
+            }
+            let memory_writable = self.tool_allowed("Write");
+            if self.tool_allowed("memory")
+                && let Some(memory) = &self.memory
+            {
+                memory.append_context(&mut system);
             }
             let request = ChatRequest {
                 model: self.options.model.clone(),
@@ -723,6 +763,9 @@ impl Agent {
                             input_schema: spec.input_schema,
                         })
                         .collect();
+                    if self.memory.is_some() && self.tool_allowed("memory") {
+                        specs.push(crate::memory_runtime::spec(memory_writable));
+                    }
                     // Model-driven context management (billion-context style)
                     // is one stable meta-tool so it cannot consume several
                     // provider tool slots or drift across mode allowlists.
@@ -774,6 +817,7 @@ impl Agent {
             // all deltas/signatures into single strings corrupts signatures
             // when a response has multiple thinking blocks.)
             let mut thinking_blocks: Vec<(usize, ContentBlock)> = Vec::new();
+            let mut replay = None;
             let mut pending: Vec<PendingCall> = Vec::new();
             let mut by_id: HashMap<String, usize> = HashMap::new();
             let mut usage = Usage::default();
@@ -834,6 +878,9 @@ impl Agent {
                     StreamEvent::RedactedThinking { data } => {
                         thinking_blocks
                             .push((pending.len(), ContentBlock::RedactedThinking { data }));
+                    }
+                    StreamEvent::GeminiReplay { model, parts } => {
+                        replay = Some(ContentBlock::GeminiReplay { model, parts });
                     }
                     StreamEvent::ToolCallStart { id, name } => {
                         by_id.insert(id.clone(), pending.len());
@@ -958,6 +1005,7 @@ impl Agent {
             for (_, block) in completed {
                 blocks.push(block);
             }
+            blocks.extend(replay);
             let turn_spec = crate::orchestrator::ModelSpec::new(self.options.model.clone())
                 .with_effort(self.options.reasoning_effort.clone());
             self.session
@@ -1023,6 +1071,11 @@ impl Agent {
                                 "tool `{}` is disabled in the current mode",
                                 call.name
                             ))
+                        } else if call.name == "memory" {
+                            self.memory.as_mut().map_or_else(
+                                || LocalToolResult::error("project memory is disabled"),
+                                |m| m.execute(&call.arguments, memory_writable),
+                            )
                         } else if call.name == "context" {
                             self.handle_context_tool(&call.arguments)
                         } else {
@@ -1183,6 +1236,110 @@ mod tests {
             ),
             requests,
         )
+    }
+
+    #[tokio::test]
+    async fn project_memory_is_scoped_and_only_the_index_enters_the_prompt() {
+        use crate::config::MemoryConfig;
+        use crate::memory_runtime::MemoryRuntime;
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = crate::session::SessionMeta::default();
+        let config = MemoryConfig {
+            enabled: true,
+            extraction: false,
+        };
+        assert!(MemoryRuntime::bind(home.path(), &meta, config).is_none());
+        meta.workspace = Some(dir.path().display().to_string());
+        assert!(MemoryRuntime::bind(home.path(), &meta, Default::default()).is_none());
+        let bind = || MemoryRuntime::bind(home.path(), &meta, config);
+        let write = serde_json::json!({"action":"write", "name":"language", "kind":"user", "description":"preferred locale", "body":"private fact body"});
+        let mut memory = bind().unwrap();
+        assert!(memory.execute(&write, false).is_error);
+        assert!(!memory.execute(&write, true).is_error);
+        let (mut agent, requests) = agent_with_requests(vec![vec![]], dir.path());
+        agent.memory = bind();
+        agent.set_allowlist(Some(vec!["memory".into()]));
+        agent.run_turn("review", |_| {}).await.unwrap();
+        let requests = requests.lock().unwrap();
+        let request = &requests[0];
+        let system = request.system.as_deref().unwrap();
+        assert!(system.contains("preferred locale"));
+        assert!(!system.contains("private fact body"));
+        assert_eq!(
+            request.tools[0].input_schema["properties"]["action"]["enum"],
+            serde_json::json!(["index", "read"])
+        );
+        let mut reopened = bind().unwrap();
+        let read = serde_json::json!({"action":"read", "name":"language"});
+        assert!(
+            reopened
+                .execute(&read, false)
+                .content
+                .contains("private fact body")
+        );
+        assert!(
+            !reopened
+                .execute(
+                    &serde_json::json!({"action":"forget","name":"language"}),
+                    true
+                )
+                .is_error
+        );
+        assert!(bind().unwrap().execute(&read, false).is_error);
+        meta.parent = Some("other".into());
+        assert!(MemoryRuntime::bind(home.path(), &meta, config).is_none());
+    }
+
+    #[tokio::test]
+    async fn optional_extraction_uses_the_turn_model_without_overwriting_user_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = crate::session::SessionMeta {
+            workspace: Some("/project".into()),
+            ..Default::default()
+        };
+        let config = crate::config::MemoryConfig {
+            enabled: true,
+            extraction: true,
+        };
+        let fact = serde_json::json!({"name":"language","kind":"user","description":"language","body":"中文"});
+        let (mut agent, requests) = agent_with_requests(
+            vec![
+                vec![StreamEvent::TextDelta {
+                    text: "好的".into(),
+                }],
+                vec![
+                    StreamEvent::TextDelta {
+                        text: fact.to_string(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: Usage::default(),
+                    },
+                ],
+            ],
+            dir.path(),
+        );
+        agent.memory = crate::memory_runtime::MemoryRuntime::bind(dir.path(), &meta, config);
+        agent.set_reasoning_effort(Some("high".into()));
+        agent.run_turn("请一直用中文回复", |_| {}).await.unwrap();
+        let store = crate::memory::ProjectMemory::new(dir.path(), std::path::Path::new("/project"));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while store.read("language").is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        store
+            .insert_if_absent("language", "user", "other", "English")
+            .unwrap();
+        assert!(store.read("language").unwrap().contains("中文"));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].model, "test-model");
+        assert_eq!(requests[1].reasoning_effort.as_deref(), Some("high"));
+        assert!(requests[1].tools.is_empty());
     }
 
     #[test]

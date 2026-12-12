@@ -8,8 +8,12 @@ temperature = 0.2
 # max_tool_rounds = 100  # optional per-turn limit; keep partial work when reached
 # profile = "coder"      # loads profiles/coder.md into the system prompt
 
+[memory]
+enabled = false         # project-scoped Markdown index and memory tool
+extraction = false      # optional background model requests, may incur charges
+
 [providers.deepseek]
-kind = "openai"         # openai | responses | anthropic
+kind = "openai"         # openai | responses | anthropic | gemini
 base_url = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"
 model = "deepseek-chat"

@@ -587,6 +587,8 @@ fn flatten_message(message: &Message) -> String {
             // Opaque payload: contributes to byte accounting via its data
             // length but has no searchable plaintext.
             ContentBlock::RedactedThinking { data } => parts.push(data.clone()),
+            // Text and tool calls are already counted in the canonical blocks.
+            ContentBlock::GeminiReplay { .. } => {}
         }
     }
     parts.join(" ")

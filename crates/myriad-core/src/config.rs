@@ -6,21 +6,29 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use myriad_wire::providers::{Anthropic, OpenAiCompat, Responses};
+use myriad_wire::providers::{Anthropic, Gemini, OpenAiCompat, Responses};
 use myriad_wire::resilience::{Budget, Resilience, TokenBucket};
 use myriad_wire::{CatalogAuth, ModelInfo, Provider};
 use serde::Deserialize;
+
+use crate::orchestrator::{ModelSlot, ModelSpec, Orchestrator};
 
 /// Provider protocol family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
     /// OpenAI chat-completions protocol (OpenAI, DeepSeek, local servers).
+    #[serde(alias = "openai-chat-completions", alias = "chat-completions")]
     OpenAi,
     /// OpenAI Responses protocol (`/v1/responses`).
+    #[serde(alias = "openai-responses")]
     Responses,
     /// Anthropic Messages protocol.
+    #[serde(alias = "anthropic-messages", alias = "messages")]
     Anthropic,
+    /// Google Gemini streaming generateContent.
+    #[serde(alias = "google-generative-ai", alias = "generate-content")]
+    Gemini,
 }
 
 /// One configured provider endpoint.
@@ -55,17 +63,40 @@ impl ProviderConfig {
         catalog: &[ModelInfo],
     ) -> anyhow::Result<(ProviderKind, String)> {
         let Some(info) = catalog.iter().find(|m| m.id == model_id) else {
+            // The shared Go entry point serves multiple protocols. Use the
+            // upstream Go templates on cold start, before /models is available.
+            if myriad_wire::is_opencode_go_base_url(&self.base_url)
+                && self.base_url.trim_end_matches('/').ends_with("/zen/go/v1")
+            {
+                let kind = match model_id {
+                    "gemini-4-argon" => {
+                        return Ok((
+                            ProviderKind::Gemini,
+                            "https://opencode.ai/inference/go/google/v1beta".into(),
+                        ));
+                    }
+                    "gpt-6-luna" | "gpt-5.6-luna" | "grok-4.7" | "grok-4.6" => {
+                        ProviderKind::Responses
+                    }
+                    "claude-haiku-5-5" | "minimax-m3" | "minimax-m2.7" | "minimax-m2.5"
+                    | "qwen3.8-max" | "qwen3.8-flash" | "qwen3.7-max" | "qwen3.7-plus"
+                    | "qwen3.6-plus" | "qwen4-max" => ProviderKind::Anthropic,
+                    _ => self.kind,
+                };
+                return Ok((kind, self.base_url.clone()));
+            }
             return Ok((self.kind, self.base_url.clone()));
         };
-        let Some(rec) = info.recommended_api.as_deref() else {
+        let Some(rec) = info.chat_api() else {
             return Ok((self.kind, self.base_url.clone()));
         };
         let kind = match rec {
-            "chat-completions" => ProviderKind::OpenAi,
-            "responses" => ProviderKind::Responses,
-            "messages" => ProviderKind::Anthropic,
+            "chat-completions" | "openai-chat-completions" => ProviderKind::OpenAi,
+            "responses" | "openai-responses" => ProviderKind::Responses,
+            "messages" | "anthropic-messages" => ProviderKind::Anthropic,
+            "generate-content" | "google-generative-ai" => ProviderKind::Gemini,
             other => anyhow::bail!(
-                "model `{model_id}` requires unsupported protocol `{other}` (supported: chat-completions, responses, messages)"
+                "model `{model_id}` requires unsupported protocol `{other}` (supported: chat-completions, responses, messages, generate-content)"
             ),
         };
         let base_url = info
@@ -105,6 +136,13 @@ impl ProviderConfig {
             }
             ProviderKind::Responses => {
                 let mut provider = Responses::new(base_url, api_key).with_resilience(resilience);
+                for (name, value) in &self.headers {
+                    provider = provider.with_header(name.clone(), value.clone());
+                }
+                Box::new(provider)
+            }
+            ProviderKind::Gemini => {
+                let mut provider = Gemini::new(base_url, api_key).with_resilience(resilience);
                 for (name, value) in &self.headers {
                     provider = provider.with_header(name.clone(), value.clone());
                 }
@@ -272,6 +310,7 @@ impl ProviderConfig {
     pub async fn fetch_models(&self, resilience: &Resilience) -> anyhow::Result<Vec<ModelInfo>> {
         let api_key = self.api_key()?;
         let auth = match self.kind {
+            ProviderKind::Gemini => CatalogAuth::GoogleKey,
             ProviderKind::Anthropic => CatalogAuth::AnthropicKey,
             ProviderKind::OpenAi | ProviderKind::Responses => CatalogAuth::Bearer,
         };
@@ -399,11 +438,20 @@ impl HooksConfig {
     }
 }
 
+/// User-level workspace memory. Extraction may make additional provider calls.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    pub enabled: bool,
+    pub extraction: bool,
+}
+
 /// Root configuration document.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub agent: AgentConfig,
+    pub memory: MemoryConfig,
     pub limits: LimitsConfig,
     pub sandbox: SandboxConfig,
     pub hooks: HooksConfig,
@@ -411,6 +459,116 @@ pub struct Config {
 }
 
 impl Config {
+    /// Bind model metadata to the account and protocol that supplied it.
+    /// Different providers can serve the same id with different capabilities.
+    fn model_catalog<'a>(
+        &self,
+        base: Option<&ProviderConfig>,
+        live: &'a [ModelInfo],
+        name: Option<&str>,
+    ) -> anyhow::Result<(ProviderConfig, std::borrow::Cow<'a, [ModelInfo]>)> {
+        let provider = match name {
+            Some(name) => self
+                .providers
+                .get(name)
+                .cloned()
+                .or_else(|| ProviderConfig::preset(name))
+                .ok_or_else(|| anyhow::anyhow!("unknown provider `{name}`"))?,
+            None => base
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no base provider configured"))?,
+        };
+        let same = base.is_some_and(|b| {
+            b.base_url == provider.base_url
+                && b.kind == provider.kind
+                && b.api_key_env == provider.api_key_env
+                && b.headers == provider.headers
+        });
+        let catalog = if same && !live.is_empty() {
+            std::borrow::Cow::Borrowed(live)
+        } else {
+            std::borrow::Cow::Owned(provider.cached_models())
+        };
+        Ok((provider, catalog))
+    }
+
+    /// An interactive model change follows the target's ordered capabilities.
+    /// Restoration and delegated model resolution do not invent a selection.
+    pub fn select_model(
+        &self,
+        base: &ProviderConfig,
+        live: &[ModelInfo],
+        previous: &ModelSpec,
+        mut target: ModelSpec,
+        requested: Option<&str>,
+    ) -> ModelSpec {
+        let same = target.model == previous.model
+            && target
+                .provider
+                .as_ref()
+                .is_none_or(|p| previous.provider.as_ref() == Some(p));
+        if same && target.provider.is_none() {
+            target.provider = previous.provider.clone();
+        }
+        let level = match requested {
+            Some("auto" | "default") => None,
+            Some(value) => Some(value.to_owned()),
+            None if same => previous.reasoning_effort.clone(),
+            None => self
+                .model_catalog(Some(base), live, target.provider.as_deref())
+                .ok()
+                .and_then(
+                    |(_, catalog)| match catalog.iter().find(|m| m.id == target.model) {
+                        Some(m) => m.default_reasoning_effort(),
+                        None => ModelInfo::new(&target.model).default_reasoning_effort(),
+                    },
+                ),
+        };
+        target.with_effort(level)
+    }
+
+    pub fn resolve_slot(
+        &self,
+        base: Option<&ProviderConfig>,
+        live: &[ModelInfo],
+        resilience: &Resilience,
+        spec: &ModelSpec,
+    ) -> anyhow::Result<ModelSlot> {
+        let mut spec = spec.clone().normalized()?;
+        let (provider, catalog) = self.model_catalog(base, live, spec.provider.as_deref())?;
+        spec.validate_in_catalog(&catalog);
+        let info = catalog.iter().find(|m| m.id == spec.model);
+        let (backend, _, _) =
+            provider.build_for_model(&spec.model, &catalog, resilience.clone())?;
+        let name = spec.provider.or_else(|| {
+            self.selected_provider()
+                .ok()
+                .filter(|(_, p)| {
+                    p.base_url == provider.base_url
+                        && p.api_key_env == provider.api_key_env
+                        && p.kind == provider.kind
+                })
+                .map(|(name, _)| name.to_owned())
+        });
+        Ok(ModelSlot::new(std::sync::Arc::from(backend), spec.model)
+            .with_provider_name(name)
+            .with_effort(spec.reasoning_effort)
+            .with_context_limit(info.and_then(|m| m.context_limit)))
+    }
+
+    pub fn apply_catalog(
+        &self,
+        orch: &mut Orchestrator,
+        base: Option<&ProviderConfig>,
+        live: &[ModelInfo],
+    ) {
+        let name = orch.active_slot().read().unwrap().provider_name.clone();
+        let Ok((_, catalog)) = self.model_catalog(base, live, name.as_deref()) else {
+            return;
+        };
+        orch.refresh_active_capabilities(&catalog);
+    }
+
     /// `$MYRIAD_CONFIG`, else `$XDG_CONFIG_HOME/myriad/config.toml`,
     /// else `~/.config/myriad/config.toml`.
     pub fn default_path() -> PathBuf {
@@ -567,6 +725,29 @@ token_budget = 100000
     }
 
     #[test]
+    fn explicit_auto_and_cold_resume_do_not_pick_the_highest_level() {
+        let config = Config::default();
+        let base = ProviderConfig::preset("opencode-go").unwrap();
+        let catalog = [ModelInfo::new("next").with_reasoning_efforts(["low", "high"])];
+        let original = ModelSpec::new("current").with_effort(Some("low".into()));
+        let select = |from: &ModelSpec, level| {
+            config.select_model(&base, &catalog, from, ModelSpec::new("next"), level)
+        };
+        assert_eq!(
+            select(&original, None).reasoning_effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(select(&original, Some("auto")).reasoning_effort, None);
+        let mut stored = select(&original, Some("low"));
+        assert_eq!(
+            select(&stored, None).reasoning_effort.as_deref(),
+            Some("low")
+        );
+        stored.validate_in_catalog(&[ModelInfo::new("next").with_reasoning_efforts(["max"])]);
+        assert_eq!(stored.reasoning_effort, None);
+    }
+
+    #[test]
     fn catalog_cache_paths_are_hashed_and_distinct() {
         let make = |base_url: &str| ProviderConfig {
             kind: ProviderKind::OpenAi,
@@ -601,6 +782,50 @@ token_budget = 100000
         let config = Config::load("/nonexistent/myriad/config.toml").unwrap();
         assert!(config.providers.is_empty());
         assert!(config.selected_provider().is_err());
+    }
+
+    #[test]
+    fn go_cold_start_uses_protocol_templates_only_for_go() {
+        let provider = ProviderConfig::preset("opencode-go").unwrap();
+        for (model, expected) in [
+            ("gpt-6-luna", ProviderKind::Responses),
+            ("gemini-4-argon", ProviderKind::Gemini),
+            ("claude-haiku-5-5", ProviderKind::Anthropic),
+            ("glm-5.3", ProviderKind::OpenAi),
+        ] {
+            assert_eq!(provider.resolve_route(model, &[]).unwrap().0, expected);
+        }
+        let other = ProviderConfig::preset("deepseek").unwrap();
+        assert_eq!(
+            other.resolve_route("gemini-4-argon", &[]).unwrap().0,
+            ProviderKind::OpenAi
+        );
+        let cfg: Config = toml::from_str("[memory]\nenabled = true\n").unwrap();
+        assert!(cfg.memory.enabled);
+        assert!(!cfg.memory.extraction);
+        assert!(!Config::default().memory.enabled);
+    }
+
+    #[test]
+    fn google_go_uses_advertised_generate_content_endpoint() {
+        let provider = ProviderConfig::preset("opencode-go").unwrap();
+        let mut model = ModelInfo::new("gemini-4-argon");
+        model.recommended_api = Some("interactions".into());
+        assert!(
+            provider
+                .resolve_route(&model.id, std::slice::from_ref(&model))
+                .is_err()
+        );
+        let endpoint = "https://opencode.ai/inference/go/google/v1beta";
+        model
+            .api_endpoints
+            .insert("generate-content".into(), endpoint.into());
+        assert_eq!(
+            provider
+                .resolve_route(&model.id, std::slice::from_ref(&model))
+                .unwrap(),
+            (ProviderKind::Gemini, endpoint.into())
+        );
     }
 
     #[test]

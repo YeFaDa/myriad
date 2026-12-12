@@ -10,9 +10,11 @@ fn complete_thinking(text: &mut String) -> Option<StreamEvent> {
 }
 
 pub mod anthropic;
+pub mod gemini;
 pub mod openai;
 pub mod responses;
 
 pub use anthropic::Anthropic;
+pub use gemini::Gemini;
 pub use openai::OpenAiCompat;
 pub use responses::Responses;

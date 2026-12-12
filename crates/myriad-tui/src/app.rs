@@ -1863,7 +1863,8 @@ impl App {
     }
 
     /// Publish the models a worker may be hot-swapped to.
-    pub fn set_model_catalog(&mut self, models: Vec<ModelInfo>) {
+    pub fn set_model_catalog(&mut self, mut models: Vec<ModelInfo>) {
+        models.retain(ModelInfo::supports_chat);
         let first_load = self.rail.models.is_empty();
         let previous = match &self.modal {
             Some(Modal::ModelPicker {
@@ -1930,8 +1931,48 @@ impl App {
         levels
     }
 
-    /// Keep the highlighted effort when the newly selected model supports it,
-    /// otherwise fall back to "default".
+    /// A model transition starts at the target model's highest advertised level;
+    /// movement within the same model preserves the user's explicit choice.
+    fn switch_picker_effort(
+        &self,
+        query: &str,
+        old_selected: usize,
+        selected: usize,
+        effort_index: usize,
+        previous_levels: &[String],
+    ) -> usize {
+        let models = self.model_picker_matches_for(query);
+        if models.get(old_selected) == models.get(selected) {
+            self.reconcile_picker_effort(query, selected, effort_index, previous_levels)
+        } else {
+            self.picker_effort_levels(query, selected)
+                .len()
+                .saturating_sub(1)
+        }
+    }
+
+    fn switch_picker_effort_between(
+        &self,
+        old_query: &str,
+        old_selected: usize,
+        query: &str,
+        selected: usize,
+        effort_index: usize,
+        previous_levels: &[String],
+    ) -> usize {
+        if self.model_picker_matches_for(old_query).get(old_selected)
+            == self.model_picker_matches_for(query).get(selected)
+        {
+            self.reconcile_picker_effort(query, selected, effort_index, previous_levels)
+        } else {
+            self.picker_effort_levels(query, selected)
+                .len()
+                .saturating_sub(1)
+        }
+    }
+
+    /// Keep the highlighted effort when refreshing the catalog for the same
+    /// selection, otherwise fall back to the provider default.
     fn reconcile_picker_effort(
         &self,
         query: &str,
@@ -1964,8 +2005,15 @@ impl App {
         };
         let previous_levels = self.picker_effort_levels(&query_snapshot, selected_snapshot);
         let new_query = format!("{query_snapshot}{text}");
-        let reconciled =
-            self.reconcile_picker_effort(&new_query, 0, effort_snapshot, &previous_levels);
+        let new_selected = 0;
+        let reconciled = self.switch_picker_effort_between(
+            &query_snapshot,
+            selected_snapshot,
+            &new_query,
+            new_selected,
+            effort_snapshot,
+            &previous_levels,
+        );
         if let Some(Modal::ModelPicker {
             query,
             selected,
@@ -2465,8 +2513,9 @@ impl App {
                         ..
                     }) => {
                         let previous_levels = self.picker_effort_levels(query, *selected);
-                        Some(self.reconcile_picker_effort(
+                        Some(self.switch_picker_effort(
                             query,
+                            *selected,
                             idx,
                             *effort_index,
                             &previous_levels,
@@ -2774,13 +2823,15 @@ impl App {
                     })
                 }
                 UiKey::Up | UiKey::ScrollUp => {
+                    let old_selected = selected;
                     let previous_levels = self.picker_effort_levels(&query, selected);
                     let len = self.model_picker_matches_for(&query).len();
                     if len > 0 {
                         selected = (selected as isize - 1).rem_euclid(len as isize) as usize;
                     }
-                    effort_index = self.reconcile_picker_effort(
+                    effort_index = self.switch_picker_effort(
                         &query,
+                        old_selected,
                         selected,
                         effort_index,
                         &previous_levels,
@@ -2794,13 +2845,15 @@ impl App {
                     None
                 }
                 UiKey::Down | UiKey::ScrollDown => {
+                    let old_selected = selected;
                     let previous_levels = self.picker_effort_levels(&query, selected);
                     let len = self.model_picker_matches_for(&query).len();
                     if len > 0 {
                         selected = (selected + 1) % len;
                     }
-                    effort_index = self.reconcile_picker_effort(
+                    effort_index = self.switch_picker_effort(
                         &query,
+                        old_selected,
                         selected,
                         effort_index,
                         &previous_levels,
@@ -2814,10 +2867,14 @@ impl App {
                     None
                 }
                 UiKey::Backspace => {
+                    let old_query = query.clone();
+                    let old_selected = selected;
                     let previous_levels = self.picker_effort_levels(&query, selected);
                     query.pop();
                     selected = 0;
-                    effort_index = self.reconcile_picker_effort(
+                    effort_index = self.switch_picker_effort_between(
+                        &old_query,
+                        old_selected,
                         &query,
                         selected,
                         effort_index,
@@ -2832,10 +2889,14 @@ impl App {
                     None
                 }
                 UiKey::CtrlU => {
+                    let old_query = query.clone();
+                    let old_selected = selected;
                     let previous_levels = self.picker_effort_levels(&query, selected);
                     query = String::new();
                     selected = 0;
-                    effort_index = self.reconcile_picker_effort(
+                    effort_index = self.switch_picker_effort_between(
+                        &old_query,
+                        old_selected,
                         &query,
                         selected,
                         effort_index,
@@ -2850,10 +2911,14 @@ impl App {
                     None
                 }
                 UiKey::Char(ch) => {
+                    let old_query = query.clone();
+                    let old_selected = selected;
                     let previous_levels = self.picker_effort_levels(&query, selected);
                     query.push(ch);
                     selected = 0;
-                    effort_index = self.reconcile_picker_effort(
+                    effort_index = self.switch_picker_effort_between(
+                        &old_query,
+                        old_selected,
                         &query,
                         selected,
                         effort_index,
@@ -4169,7 +4234,90 @@ mod tests {
     }
 
     #[test]
-    fn mouse_and_paste_model_selection_reconcile_effort() {
+    fn active_model_picker_switches_to_highest_but_same_model_keeps_auto() {
+        let mut app = app();
+        app.set_model_catalog(vec![
+            ModelInfo::new("model-a").with_reasoning_efforts(["low", "high"]),
+            ModelInfo::new("model-b").with_reasoning_efforts(["minimal", "max"]),
+        ]);
+        app.handle_key(UiKey::CtrlM);
+        app.handle_key(UiKey::Right); // low
+        app.handle_key(UiKey::Right); // high
+        app.handle_key(UiKey::Down); // switch to model-b, selecting max
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                selected: 1,
+                effort_index: 2,
+                ..
+            })
+        ));
+        app.handle_key(UiKey::Right); // explicit Auto
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::SelectModel {
+                model: "model-b".into(),
+                effort: None
+            })
+        );
+
+        app.model = "model-b".into();
+        app.effort = None;
+        app.handle_key(UiKey::CtrlM);
+        assert_eq!(
+            app.handle_hit(HitAction::SelectModelItem(1)),
+            Some(Effect::SelectModel {
+                model: "model-b".into(),
+                effort: None,
+            })
+        );
+    }
+
+    #[test]
+    fn planner_and_executor_model_switches_start_at_highest_effort() {
+        let mut app = app();
+        app.set_model_catalog(vec![
+            ModelInfo::new("model-a").with_reasoning_efforts(["low", "high"]),
+            ModelInfo::new("model-b").with_reasoning_efforts(["minimal", "max"]),
+        ]);
+        app.orch_planner = "model-a".into();
+        app.orch_planner_effort = Some("low".into());
+        app.open_model_picker_for(PickerTarget::Planner);
+        app.handle_key(UiKey::Down);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                target: PickerTarget::Planner,
+                selected: 1,
+                effort_index: 2,
+                ..
+            })
+        ));
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::SelectOrchModel {
+                role: "planner".into(),
+                model: "model-b".into(),
+                effort: Some("max".into()),
+            })
+        );
+
+        app.orch_executor = "model-a".into();
+        app.orch_executor_effort = Some("low".into());
+        app.open_model_picker_for(PickerTarget::Executor);
+        app.handle_key(UiKey::Down);
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::SelectOrchModel {
+                role: "executor".into(),
+                model: "model-b".into(),
+                effort: Some("max".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn mouse_and_paste_model_selection_start_at_highest_effort() {
         let mut app = app();
         app.set_model_catalog(vec![
             ModelInfo::new("model-a").with_reasoning_efforts(["low", "high"]),
@@ -4185,13 +4333,12 @@ mod tests {
                 ..
             })
         ));
-        // Clicking model-b must drop "high" (not advertised there): a stale
-        // index 2 would otherwise select model-b's "one".
+        // Clicking another model starts at its highest advertised level.
         assert_eq!(
             app.handle_hit(HitAction::SelectModelItem(1)),
             Some(Effect::SelectModel {
                 model: "model-b".into(),
-                effort: None
+                effort: Some("two".into())
             })
         );
 
@@ -4202,7 +4349,7 @@ mod tests {
         assert!(matches!(
             app.modal,
             Some(Modal::ModelPicker {
-                effort_index: 0,
+                effort_index: 3,
                 selected: 0,
                 ..
             })
@@ -4330,13 +4477,14 @@ mod tests {
         ));
         app.handle_key(UiKey::Tab);
         app.handle_key(UiKey::Down);
+        // The target starts at high. Right wraps to automatic.
         app.handle_key(UiKey::Right);
         assert_eq!(
             app.handle_key(UiKey::Enter),
             Some(Effect::SelectOrchModel {
                 role: "planner".into(),
                 model: "claude-sonnet-4-5".into(),
-                effort: Some("low".into()),
+                effort: None,
             })
         );
     }
@@ -4413,16 +4561,15 @@ mod tests {
                 ..
             })
         ));
-        // model-b only supports max: high is dropped, index resets to default.
+        // model-b only supports max, so select it on entry.
         app.handle_key(UiKey::Down);
         assert!(matches!(
             app.modal,
             Some(Modal::ModelPicker {
-                effort_index: 0,
+                effort_index: 1,
                 ..
             })
         ));
-        app.handle_key(UiKey::Right);
         assert_eq!(
             app.handle_key(UiKey::Enter),
             Some(Effect::SelectModel {

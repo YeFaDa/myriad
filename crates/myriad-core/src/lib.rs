@@ -8,6 +8,8 @@ pub mod artifacts;
 pub mod compaction;
 pub mod config;
 pub mod control;
+pub mod memory;
+mod memory_runtime;
 pub mod optimizer;
 pub mod orchestrator;
 pub mod prompt;

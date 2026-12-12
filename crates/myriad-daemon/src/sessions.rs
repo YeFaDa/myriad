@@ -21,7 +21,9 @@ use myriad_swarm::{
     SwarmMode, SwarmMonitor, SwarmSnapshot, SwarmTool, WorkerModelResolver, build_swarm_directive,
 };
 use myriad_tools::{ToolContext, ToolRegistry};
-use myriad_wire::{Provider, StopReason, normalize_reasoning_effort, validate_reasoning_effort};
+#[cfg(test)]
+use myriad_wire::validate_reasoning_effort;
+use myriad_wire::{Provider, StopReason, normalize_reasoning_effort};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
@@ -609,6 +611,7 @@ fn build_live_session(
     system = system.dynamic(format!("Workspace: {}", workspace.display()));
 
     let mut options = AgentOptions::new(&model);
+    options.memory = config.memory;
     if let Some(rounds) = config.agent.max_tool_rounds {
         options.max_tool_rounds = rounds;
     }
@@ -818,31 +821,7 @@ pub(crate) fn apply_catalog_limits_for_active_slot(
     config: &Config,
     base_pcfg: &ProviderConfig,
 ) {
-    let provider_name = orch
-        .active_slot()
-        .read()
-        .ok()
-        .and_then(|slot| slot.provider_name.clone());
-    let pcfg = match provider_name.as_deref() {
-        Some(pname) => config
-            .providers
-            .get(pname)
-            .cloned()
-            .or_else(|| ProviderConfig::preset(pname))
-            .unwrap_or_else(|| base_pcfg.clone()),
-        None => base_pcfg.clone(),
-    };
-    let catalog = pcfg.cached_models();
-    let model_id = orch.agent().model().to_string();
-    let (context_limit, effort_levels) = match catalog.iter().find(|m| m.id == model_id) {
-        Some(info) => (
-            info.context_limit,
-            Some(info.normalized_reasoning_efforts()),
-        ),
-        None => (None, None),
-    };
-    orch.agent_mut().set_context_limit(context_limit);
-    orch.agent_mut().set_effort_levels(effort_levels);
+    config.apply_catalog(orch, Some(base_pcfg), &[]);
 }
 
 pub(crate) fn resolve_slot(
@@ -851,27 +830,7 @@ pub(crate) fn resolve_slot(
     resilience: &myriad_wire::resilience::Resilience,
     spec: &ModelSpec,
 ) -> anyhow::Result<ModelSlot> {
-    let pcfg = match spec.provider.as_deref() {
-        Some(pname) => config
-            .providers
-            .get(pname)
-            .cloned()
-            .or_else(|| ProviderConfig::preset(pname))
-            .ok_or_else(|| anyhow::anyhow!("unknown provider `{pname}`"))?,
-        None => base_pcfg.clone(),
-    };
-    let catalog = pcfg.cached_models();
-    let clamped =
-        validate_reasoning_effort(spec.reasoning_effort.as_deref(), &catalog, &spec.model);
-    let context_limit = catalog
-        .iter()
-        .find(|model| model.id == spec.model)
-        .and_then(|model| model.context_limit);
-    let (prov, _, _) = pcfg.build_for_model(&spec.model, &catalog, resilience.clone())?;
-    Ok(ModelSlot::new(Arc::from(prov), spec.model.clone())
-        .with_effort(clamped)
-        .with_provider_name(spec.provider.clone())
-        .with_context_limit(context_limit))
+    config.resolve_slot(Some(base_pcfg), &[], resilience, spec)
 }
 
 async fn run_live_turn(live: Arc<LiveSession>, message: String, initial_cancel: u64) {

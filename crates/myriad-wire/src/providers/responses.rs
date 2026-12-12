@@ -188,10 +188,10 @@ pub fn build_body(request: &ChatRequest) -> Value {
     }
     if let Some(effort) = &request.reasoning_effort {
         let effort = effort.trim().to_ascii_lowercase();
-        // Only `off` (and empty/normalize-fail) omits the field; a
-        // catalog-advertised `none` passes through verbatim.
+        // Responses accepts the effort but has no `summary` request option in
+        // the Go wire mapping. Keep this protocol's shape separate from Chat.
         if effort != "off" && crate::normalize_reasoning_effort(&effort).is_some() {
-            body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
+            body["reasoning"] = json!({ "effort": effort });
         }
     }
     if !request.tools.is_empty() {
@@ -226,6 +226,7 @@ fn concat_text(content: &[ContentBlock]) -> String {
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Text(text) => Some(text.as_str()),
+            ContentBlock::GeminiReplay { .. } => None,
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -414,7 +415,7 @@ mod tests {
         assert_eq!(body["input"][2]["output"], "hello");
         assert_eq!(body["tools"][0]["name"], "Read");
         assert_eq!(body["reasoning"]["effort"], "medium");
-        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert!(body["reasoning"].get("summary").is_none());
         assert!(body.get("include").is_none());
     }
 
@@ -509,7 +510,7 @@ mod tests {
         };
         let body = build_body(&request);
         assert_eq!(body["reasoning"]["effort"], "none");
-        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert!(body["reasoning"].get("summary").is_none());
         assert!(body.get("include").is_none());
     }
 }

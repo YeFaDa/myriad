@@ -257,6 +257,7 @@ fn build_session(
     system_prompt = system_prompt.dynamic(format!("Workspace: {}", cwd.display()));
 
     let mut options = myriad_core::agent::AgentOptions::new(&model);
+    options.memory = config.memory;
     options.system = system_prompt.render();
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
@@ -388,47 +389,7 @@ fn apply_catalog_limits_for_active(
     base_pcfg: &ProviderConfig,
     base_catalog: &[myriad_wire::ModelInfo],
 ) {
-    let provider_name = orch
-        .active_slot()
-        .read()
-        .ok()
-        .and_then(|slot| slot.provider_name.clone());
-    let fallback_catalog;
-    let active_catalog = match provider_name.as_deref() {
-        Some(pname) => {
-            let pcfg = config
-                .providers
-                .get(pname)
-                .cloned()
-                .or_else(|| ProviderConfig::preset(pname));
-            match pcfg {
-                Some(p) if p.base_url != base_pcfg.base_url => {
-                    fallback_catalog = p.cached_models();
-                    fallback_catalog.as_slice()
-                }
-                _ if !base_catalog.is_empty() => base_catalog,
-                _ => {
-                    fallback_catalog = base_pcfg.cached_models();
-                    fallback_catalog.as_slice()
-                }
-            }
-        }
-        None if !base_catalog.is_empty() => base_catalog,
-        None => {
-            fallback_catalog = base_pcfg.cached_models();
-            fallback_catalog.as_slice()
-        }
-    };
-    let model_id = orch.agent().model().to_string();
-    let (context_limit, effort_levels) = match active_catalog.iter().find(|m| m.id == model_id) {
-        Some(info) => (
-            info.context_limit,
-            Some(info.normalized_reasoning_efforts()),
-        ),
-        None => (None, None),
-    };
-    orch.agent_mut().set_context_limit(context_limit);
-    orch.agent_mut().set_effort_levels(effort_levels);
+    config.apply_catalog(orch, Some(base_pcfg), base_catalog);
 }
 
 fn resolve_model_slot(
@@ -438,43 +399,7 @@ fn resolve_model_slot(
     resilience: &myriad_wire::resilience::Resilience,
     raw: &ModelSpec,
 ) -> anyhow::Result<ModelSlot> {
-    let mut spec = raw.clone().normalized()?;
-    let (pcfg, effective_catalog_owned);
-    let effective_catalog = match spec.provider.as_deref() {
-        Some(pname) => {
-            pcfg = config
-                .providers
-                .get(pname)
-                .cloned()
-                .or_else(|| ProviderConfig::preset(pname))
-                .ok_or_else(|| anyhow::anyhow!("unknown provider `{pname}`"))?;
-            if pcfg.base_url == base_pcfg.base_url && !catalog.is_empty() {
-                catalog
-            } else {
-                effective_catalog_owned = pcfg.cached_models();
-                &effective_catalog_owned
-            }
-        }
-        None => {
-            pcfg = base_pcfg.clone();
-            if catalog.is_empty() {
-                effective_catalog_owned = pcfg.cached_models();
-                &effective_catalog_owned
-            } else {
-                catalog
-            }
-        }
-    };
-    spec.validate_in_catalog(effective_catalog);
-    let context_limit = effective_catalog
-        .iter()
-        .find(|model| model.id == spec.model)
-        .and_then(|model| model.context_limit);
-    let (prov, _, _) = pcfg.build_for_model(&spec.model, effective_catalog, resilience.clone())?;
-    Ok(ModelSlot::new(Arc::from(prov), spec.model)
-        .with_effort(spec.reasoning_effort)
-        .with_provider_name(spec.provider)
-        .with_context_limit(context_limit))
+    config.resolve_slot(Some(base_pcfg), catalog, resilience, raw)
 }
 
 fn orch_mode_label(orch: &Orchestrator) -> String {
@@ -694,7 +619,7 @@ impl Driver {
                     model,
                     effort,
                 }) => {
-                    let effort = effort.unwrap_or_default();
+                    let effort = effort.as_deref().unwrap_or("auto");
                     let line = match role.as_deref() {
                         Some(role) => format!("/orch {role} {model} {effort}"),
                         None => format!("/model {model} {effort}"),
@@ -1621,13 +1546,19 @@ impl Driver {
                         );
                         return;
                     };
-                    let spec = spec.with_effort(effort.map(str::to_string));
                     if catalog.lock().unwrap().is_empty()
                         && let Ok(models) = pcfg.fetch_models(resilience).await
                     {
                         publish_catalog(catalog, events, models);
                     }
                     let cat_snap = catalog.lock().unwrap().clone();
+                    let spec = config.select_model(
+                        pcfg,
+                        &cat_snap,
+                        &orch.planner_slot().spec(),
+                        spec,
+                        effort,
+                    );
                     match resolve_model_slot(config, pcfg, &cat_snap, resilience, &spec) {
                         Ok(slot) => {
                             let label = slot.display_label();
@@ -1663,13 +1594,19 @@ impl Driver {
                         );
                         return;
                     };
-                    let spec = spec.with_effort(effort.map(str::to_string));
                     if catalog.lock().unwrap().is_empty()
                         && let Ok(models) = pcfg.fetch_models(resilience).await
                     {
                         publish_catalog(catalog, events, models);
                     }
                     let cat_snap = catalog.lock().unwrap().clone();
+                    let spec = config.select_model(
+                        pcfg,
+                        &cat_snap,
+                        &orch.executor_slot().spec(),
+                        spec,
+                        effort,
+                    );
                     match resolve_model_slot(config, pcfg, &cat_snap, resilience, &spec) {
                         Ok(slot) => {
                             let label = slot.display_label();
@@ -1712,6 +1649,20 @@ impl Driver {
                         publish_catalog(catalog, events, models);
                     }
                     let cat_snap = catalog.lock().unwrap().clone();
+                    let p_spec = config.select_model(
+                        pcfg,
+                        &cat_snap,
+                        &orch.planner_slot().spec(),
+                        p_spec,
+                        None,
+                    );
+                    let e_spec = config.select_model(
+                        pcfg,
+                        &cat_snap,
+                        &orch.executor_slot().spec(),
+                        e_spec,
+                        None,
+                    );
                     match (
                         resolve_model_slot(config, pcfg, &cat_snap, resilience, &p_spec),
                         resolve_model_slot(config, pcfg, &cat_snap, resilience, &e_spec),
@@ -2097,13 +2048,19 @@ impl Driver {
                 );
                 return;
             };
-            spec = spec.with_effort(effort.map(str::to_string));
             if catalog.lock().unwrap().is_empty()
                 && let Ok(models) = pcfg.fetch_models(resilience).await
             {
                 publish_catalog(catalog, events, models);
             }
             let cat_snap = catalog.lock().unwrap().clone();
+            spec = config.select_model(
+                pcfg,
+                &cat_snap,
+                &orch.active_slot().read().unwrap().spec(),
+                spec,
+                effort,
+            );
             match resolve_model_slot(config, pcfg, &cat_snap, resilience, &spec) {
                 Ok(slot) => {
                     let label = slot.display_label();
@@ -3059,6 +3016,8 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     system_prompt = system_prompt.dynamic(format!("Workspace: {}", cwd.display()));
 
     let mut options = myriad_core::agent::AgentOptions::new(&model);
+    options.memory = config.memory;
+    options.memory.extraction = false;
     options.system = system_prompt.render();
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
@@ -3137,12 +3096,18 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
                 eprintln!("invalid model spec `{raw}`");
                 continue;
             };
-            spec = spec.with_effort(effort.map(str::to_string));
             if cached_catalog.is_empty()
                 && let Ok(models) = provider_config.fetch_models(&resilience).await
             {
                 cached_catalog = models;
             }
+            spec = config.select_model(
+                provider_config,
+                &cached_catalog,
+                &orchestrator.active_slot().read().unwrap().spec(),
+                spec,
+                effort,
+            );
             match resolve_model_slot(
                 &config,
                 provider_config,

@@ -227,9 +227,21 @@ pub fn build_body(request: &ChatRequest) -> Value {
     }
     if let Some(effort) = &request.reasoning_effort {
         let effort = effort.trim().to_ascii_lowercase();
+        // Kimi K2.7 Code and MiMo V2.5 expose reasoning as a fixed model
+        // behavior; OpenCode's catalog still carries an option but its wire
+        // adapter intentionally does not send it.
+        let model = request.model.to_ascii_lowercase();
+        let fixed_effort = model.starts_with("kimi-k2.7-code") || model.starts_with("mimo-v2.5");
         // Only `off` (and empty/normalize-fail) omits the field; a
         // catalog-advertised `none` passes through verbatim.
-        if effort != "off" && crate::normalize_reasoning_effort(&effort).is_some() {
+        if matches!(model.as_str(), "mimo-v2.6-pro" | "mimo-v2.6-flash")
+            && matches!(effort.as_str(), "enabled" | "disabled")
+        {
+            body["thinking"] = json!({"type": effort});
+        } else if !fixed_effort
+            && effort != "off"
+            && crate::normalize_reasoning_effort(&effort).is_some()
+        {
             body["reasoning_effort"] = json!(effort);
         }
     }
@@ -259,6 +271,7 @@ fn concat_text(content: &[ContentBlock]) -> String {
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Text(text) => Some(text.as_str()),
+            ContentBlock::GeminiReplay { .. } => None,
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -271,6 +284,7 @@ fn concat_thinking(content: &[ContentBlock]) -> String {
         .filter_map(|block| match block {
             ContentBlock::Thinking(text) => Some(text.as_str()),
             ContentBlock::ThinkingSigned { text, .. } => Some(text.as_str()),
+            ContentBlock::GeminiReplay { .. } => None,
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -558,6 +572,41 @@ mod tests {
             ..ChatRequest::default()
         };
         assert_eq!(build_body(&request)["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn mimo_chat_toggle_uses_thinking_type() {
+        for model in ["mimo-v2.6-pro", "mimo-v2.6-flash"] {
+            for level in ["disabled", "enabled"] {
+                let mut request = ChatRequest::new(model);
+                request.reasoning_effort = Some(level.into());
+                let body = build_body(&request);
+                assert_eq!(body["thinking"]["type"], level);
+                assert!(body.get("reasoning_effort").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_effort_models_do_not_receive_reasoning_effort() {
+        for model in ["kimi-k2.7-code", "kimi-k2.7-code-highspeed", "mimo-v2.5"] {
+            let request = ChatRequest {
+                model: model.into(),
+                reasoning_effort: Some("enabled".into()),
+                ..ChatRequest::default()
+            };
+            assert!(
+                build_body(&request).get("reasoning_effort").is_none(),
+                "{model}"
+            );
+        }
+
+        let request = ChatRequest {
+            model: "glm-5.3".into(),
+            reasoning_effort: Some("max".into()),
+            ..ChatRequest::default()
+        };
+        assert_eq!(build_body(&request)["reasoning_effort"], "max");
     }
 
     #[test]

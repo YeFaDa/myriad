@@ -25,6 +25,11 @@ pub enum ContentBlock {
     /// Anthropic redacted thinking block: opaque encrypted `data` that must
     /// be returned verbatim on the next turn (no plaintext to show).
     RedactedThinking { data: String },
+    /// Signed Gemini parts for exact same-model replay. Never display as text.
+    GeminiReplay {
+        model: String,
+        parts: Vec<serde_json::Value>,
+    },
     /// A request from the model to run a tool.
     ToolCall(ToolCall),
     /// The output of a previously requested tool.
@@ -133,6 +138,11 @@ pub enum StreamEvent {
     RedactedThinking {
         data: String,
     },
+    /// The canonical text and tool events are delivered separately.
+    GeminiReplay {
+        model: String,
+        parts: Vec<serde_json::Value>,
+    },
     ToolCallStart {
         id: String,
         name: String,
@@ -185,6 +195,10 @@ enum ContentBlockRepr {
     RedactedThinking {
         data: String,
     },
+    GeminiReplay {
+        model: String,
+        parts: Vec<serde_json::Value>,
+    },
     ToolCall {
         id: String,
         name: String,
@@ -209,6 +223,10 @@ impl From<&ContentBlock> for ContentBlockRepr {
             ContentBlock::RedactedThinking { data } => {
                 Self::RedactedThinking { data: data.clone() }
             }
+            ContentBlock::GeminiReplay { model, parts } => Self::GeminiReplay {
+                model: model.clone(),
+                parts: parts.clone(),
+            },
             ContentBlock::ToolCall(call) => Self::ToolCall {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -232,6 +250,7 @@ impl From<ContentBlockRepr> for ContentBlock {
                 ContentBlock::ThinkingSigned { text, signature }
             }
             ContentBlockRepr::RedactedThinking { data } => ContentBlock::RedactedThinking { data },
+            ContentBlockRepr::GeminiReplay { model, parts } => Self::GeminiReplay { model, parts },
             ContentBlockRepr::ToolCall {
                 id,
                 name,
@@ -273,6 +292,10 @@ mod tests {
     #[test]
     fn message_roundtrips_through_json() {
         let message = Message::assistant(vec![
+            ContentBlock::GeminiReplay {
+                model: "gemini-4-argon".into(),
+                parts: vec![serde_json::json!({"text":"hi", "thoughtSignature":"opaque"})],
+            },
             ContentBlock::Thinking("plan".into()),
             ContentBlock::Text("hi".into()),
             ContentBlock::ToolCall(ToolCall {

@@ -100,7 +100,7 @@ myriad-wire → myriad-tools → myriad-core → myriad-swarm → myriad-daemon 
 
 | Crate | 职责 |
 | :--- | :--- |
-| `myriad-wire` | 多协议 LLM 流式客户端（OpenAI Chat/Responses、Anthropic Messages）、动态 `/models` 路由、Token Bucket 限流与预算熔断 |
+| `myriad-wire` | 多协议 LLM 流式客户端（OpenAI Chat/Responses、Anthropic Messages、Google Gemini GenerateContent）、动态 `/models` 路由、Token Bucket 限流与预算熔断 |
 | `myriad-tools` | 9 个核心工具、Checkpoint、Linux Landlock 沙箱、Hooks、MCP 与 LSP 客户端 |
 | `myriad-core` | Agent Turn Loop、`TurnEvent` 事件流、双模 Orchestrator、JSONL 分支会话树、可逆 Compaction、Vault 与提示词组装 |
 | `myriad-swarm` | Task DAG、Mailbox/Board 游标增量、Git Worktree 池、Verifier 门禁、`Hunt → Refute → Verify` 审计模板与 Playbook |
@@ -114,9 +114,24 @@ myriad-wire → myriad-tools → myriad-core → myriad-swarm → myriad-daemon 
 ## 模式、思考强度与上下文折叠
 
 - **模式与工具解耦**：`/orch` 的 Plan/Execute 是“模型槽位 + 权限”预设；`/free`（仅 CLI/TUI，Web 无此模式）是 shell-first 的自由模式——工具策略（Bash/文件/联网/fold 工具）与模型槽位解耦，不强制 handoff 流程。强模型可用 `/free`，弱模型保留预设护栏。Plan 模式在 schema 与调用两层硬拦截写工具。
-- **思考强度按模型目录走**：每个模型的 `reasoning_efforts` 来自 provider 的 `/models` 目录（如 `low/high/max`、`minimal…xhigh`），TUI `Ctrl+M`、Web 模型菜单、`/model <id> [effort]`、主 Agent 指派 Subagent/Swarm 时的 `reasoning_effort` 都按该目录透传，不写死档位；目录未加载时只显示 default，拉到目录后立即按各模型返回的档位动态生成（名字或数字均可，数字档位如 1/2/3 同样原样展示与发送）。档位校验没有数值最近档钳制：模型已在目录中列出、但未广告所选档位（含该模型没有任何档位）时，该值直接丢弃、回落到 provider 默认值（不发明梯度、也不就近匹配）；目录尚未加载或模型未被列出时则不校验，档位原样保留并发送。TUI 与 Web 在初始化时都会重新拉取网关的 `/models` 目录刷新档位（`myriad repl` 启动时先读缓存、仅在缓存为空时于 `/model` 拉取）；上次目录缓存在 `$MYRIAD_HOME/models-cache/`（默认 `~/.myriad/models-cache/`，拉取失败时继续用缓存）。
-- **上下文**：模型可通过 `context` 执行 `fold`、`unfold` 和 `search`。已知模型窗口时，按约 4 字节/token 估算，投影超过窗口的 80% 或增长约 50k token 时尝试折叠。工具调用与结果成对保留；折叠索引随会话写入 JSONL，回退或切换分支时失效。没有跨会话自动成长记忆，长期约定写在 `AGENTS.md`。
+- **模型协议**参考 [ZCode v4.2.0 的内置配置](https://github.com/zai-org/ZCode/blob/82a618d43999f50b22115cfba5d602ec2c6b9e8b/config/provider/zcode-builtin.json)。支持 OpenAI Chat、Responses、Anthropic Messages 和 Google GenerateContent。OpenCode Go 优先按目录路由，Gemini 若同时列出 Interactions 与 GenerateContent，使用后者。向量和决策模型不出现在聊天选择器中。
+- **思考强度**优先使用供应商声明的档位，明确的空列表表示无可选档位。缺少声明时按已知模型规则补齐。TUI 和 Web 选择不同模型时默认选目录最后一档，仍可手动选择自动档。恢复旧会话时只校验已保存的档位。命令行可以用 `/model <id> [effort]` 显式指定，子代理与 Swarm 接受 `reasoning_effort`。协议适配器负责把选择转换为开关、预算或强度字段。
+- **上下文**：模型可通过 `context` 执行 `fold`、`unfold` 和 `search`。已知模型窗口时，按约 4 字节/token 估算，投影超过窗口的 80% 或增长约 50k token 时尝试折叠。工具调用与结果成对保留；折叠索引随会话写入 JSONL，回退或切换分支时失效。
 - **设计参考**：[Freehand](https://arxiv.org/abs/2612.02442) 讨论减少预设工作流；Myriad 保留可选的双模型交接和并发 Swarm。`/free` 是独立工具策略，不代表提升模型能力或自动解除系统权限。
+
+## 项目记忆
+
+用户和项目的 `AGENTS.md` 继续独立加载。项目记忆参考 ZCode 的 Markdown 索引设计，默认关闭。在主配置中可分别启用记忆工具和后台提取，重启运行实例后生效。
+
+```toml
+[memory]
+enabled = true
+extraction = false
+```
+
+有工作区的主会话可用 `memory` 工具读取索引和事实。执行模式下可以要求模型记住、更新或忘记一条事实。索引在会话加载和自动折叠后读取，最多 200 行、25,000 字符，事实正文按需读取。无工作区和普通子代理不使用主项目的记忆。记忆写入独立于会话回退，关闭开关会保留文件。
+
+**费用提示**：仅当两个开关都为真时，符合条件的成功交互轮次才会使用当前模型在后台额外请求一次。提取只允许新增事实，已有同名文件会保留。模型可能误判，应定期检查索引。REPL 和 daemon 单次调用不启动后台提取。
 
 ## 配置与数据目录
 
@@ -131,6 +146,7 @@ TUI 默认使用启动目录，Web 和 REPL 默认无工作区。可用 `--works
 | Orchestrator 模型槽 | `~/.config/myriad/orchestrator.json` | 与主配置同目录 |
 | 全局/自定义 Agent 与规则 | `~/.config/myriad/AGENTS.md`、`~/.config/myriad/agents/*.md`、`~/.config/myriad/profiles/*.md` | 配置目录；项目内可覆盖 `AGENTS.md` 与 `.myriad/agents/*.md` |
 | 会话（JSONL 会话树，含 subagent 子会话） | `~/.myriad/sessions/` | `$MYRIAD_HOME/sessions`（`$MYRIAD_HOME` 默认 `~/.myriad`） |
+| 项目记忆 | `~/.myriad/memories/projects/<目录名>-<哈希>/memory/MEMORY.md` | `$MYRIAD_HOME/memories`，事实文件与索引同目录 |
 | 大输出外置句柄 | `~/.myriad/artifacts/` | 同上（`$MYRIAD_HOME/artifacts`） |
 | 文件/Git Turn Checkpoint | `~/.myriad/checkpoints/` | 同上（`$MYRIAD_HOME/checkpoints`） |
 | 模型能力目录缓存 | `~/.myriad/models-cache/` | 同上（`$MYRIAD_HOME/models-cache`） |

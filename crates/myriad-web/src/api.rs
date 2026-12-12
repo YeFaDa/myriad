@@ -364,14 +364,17 @@ async fn models(state: &Arc<Mutex<WebState>>) -> Response {
             }
             return Response::json(
                 "200 OK",
-                json!({ "models": cached, "current": current, "stale": true }),
+                json!({ "models": cached.iter().filter(|m| m.supports_chat()).collect::<Vec<_>>(), "current": current, "stale": true }),
             );
         }
     }
     match config.fetch_models(&resilience).await {
         Ok(models) => {
             state.lock().await.catalog = models.clone();
-            Response::json("200 OK", json!({ "models": models, "current": current }))
+            Response::json(
+                "200 OK",
+                json!({ "models": models.iter().filter(|m| m.supports_chat()).collect::<Vec<_>>(), "current": current }),
+            )
         }
         Err(error) => Response::json(
             "502 Bad Gateway",
@@ -387,46 +390,7 @@ fn resolve_web_slot(
     resilience: &myriad_wire::resilience::Resilience,
     spec: &ModelSpec,
 ) -> anyhow::Result<ModelSlot> {
-    let mut eff_spec = spec.clone().normalized()?;
-    let (pcfg, effective_catalog_owned);
-    let effective_catalog = match eff_spec.provider.as_deref() {
-        Some(pname) => {
-            pcfg = config
-                .providers
-                .get(pname)
-                .cloned()
-                .or_else(|| ProviderConfig::preset(pname))
-                .ok_or_else(|| anyhow::anyhow!("unknown provider `{pname}`"))?;
-            if base_pcfg.is_some_and(|b| b.base_url == pcfg.base_url) && !catalog.is_empty() {
-                catalog
-            } else {
-                effective_catalog_owned = pcfg.cached_models();
-                &effective_catalog_owned
-            }
-        }
-        None => {
-            pcfg = base_pcfg
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("no base provider configured"))?;
-            if catalog.is_empty() {
-                effective_catalog_owned = pcfg.cached_models();
-                &effective_catalog_owned
-            } else {
-                catalog
-            }
-        }
-    };
-    eff_spec.validate_in_catalog(effective_catalog);
-    let context_limit = effective_catalog
-        .iter()
-        .find(|model| model.id == eff_spec.model)
-        .and_then(|model| model.context_limit);
-    let (prov, _, _) =
-        pcfg.build_for_model(&eff_spec.model, effective_catalog, resilience.clone())?;
-    Ok(ModelSlot::new(Arc::from(prov), eff_spec.model)
-        .with_effort(eff_spec.reasoning_effort)
-        .with_provider_name(eff_spec.provider)
-        .with_context_limit(context_limit))
+    config.resolve_slot(base_pcfg, catalog, resilience, spec)
 }
 
 fn apply_web_catalog_limits(
@@ -435,49 +399,7 @@ fn apply_web_catalog_limits(
     base_pcfg: Option<&ProviderConfig>,
     base_catalog: &[myriad_wire::ModelInfo],
 ) {
-    let provider_name = orch
-        .active_slot()
-        .read()
-        .ok()
-        .and_then(|slot| slot.provider_name.clone());
-    let fallback_catalog;
-    let active_catalog = match provider_name.as_deref() {
-        Some(pname) => {
-            let pcfg = config
-                .providers
-                .get(pname)
-                .cloned()
-                .or_else(|| ProviderConfig::preset(pname));
-            match (pcfg, base_pcfg) {
-                (Some(p), Some(b)) if p.base_url == b.base_url && !base_catalog.is_empty() => {
-                    base_catalog
-                }
-                (Some(p), _) => {
-                    fallback_catalog = p.cached_models();
-                    fallback_catalog.as_slice()
-                }
-                (None, _) => base_catalog,
-            }
-        }
-        None if !base_catalog.is_empty() => base_catalog,
-        None => match base_pcfg {
-            Some(b) => {
-                fallback_catalog = b.cached_models();
-                fallback_catalog.as_slice()
-            }
-            None => base_catalog,
-        },
-    };
-    let model_id = orch.agent().model().to_string();
-    let (context_limit, effort_levels) = match active_catalog.iter().find(|m| m.id == model_id) {
-        Some(info) => (
-            info.context_limit,
-            Some(info.normalized_reasoning_efforts()),
-        ),
-        None => (None, None),
-    };
-    orch.agent_mut().set_context_limit(context_limit);
-    orch.agent_mut().set_effort_levels(effort_levels);
+    config.apply_catalog(orch, base_pcfg, base_catalog);
 }
 
 fn render_agent_system_for_web(def: &AgentDef, workspace: &std::path::Path) -> String {
@@ -794,13 +716,18 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         );
     };
 
-    let built = match config.build_with(guard.resilience.clone()) {
-        Ok(built) => built,
+    let built = match config.build_for_model(
+        &config.model,
+        &config.cached_models(),
+        guard.resilience.clone(),
+    ) {
+        Ok((built, _, _)) => built,
         Err(error) => return Response::error("400 Bad Request", error.to_string()),
     };
     let provider_arc: Arc<dyn myriad_wire::Provider> = Arc::from(built);
     let tools = ToolRegistry::core();
     let mut options = AgentOptions::new(&config.model);
+    options.memory = guard.config.memory;
     if let Some(rounds) = guard.config.agent.max_tool_rounds {
         options.max_tool_rounds = rounds;
     }
@@ -2330,7 +2257,9 @@ fn message_preview(message: &Message) -> String {
                 }
                 text.push_str(&call.name);
             }
-            ContentBlock::ToolResult(_) | ContentBlock::RedactedThinking { .. } => {}
+            ContentBlock::ToolResult(_)
+            | ContentBlock::RedactedThinking { .. }
+            | ContentBlock::GeminiReplay { .. } => {}
         }
     }
     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");

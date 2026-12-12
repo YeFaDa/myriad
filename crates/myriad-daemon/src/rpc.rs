@@ -439,16 +439,18 @@ impl DaemonState {
             message: e.to_string(),
         })?;
         let resilience = config.limits.resilience();
-        let provider: Arc<dyn Provider> =
-            Arc::from(pcfg.build_with(resilience.clone()).map_err(|e| RpcError {
-                code: -32000,
-                message: e.to_string(),
-            })?);
         let model = config
             .agent
             .model
             .clone()
             .unwrap_or_else(|| pcfg.model.clone());
+        let (backend, _, _) = pcfg
+            .build_for_model(&model, &pcfg.cached_models(), resilience.clone())
+            .map_err(|e| RpcError {
+                code: -32000,
+                message: e.to_string(),
+            })?;
+        let provider: Arc<dyn Provider> = Arc::from(backend);
         let profile_dirs = vec![workspace.join("profiles")];
         let tools = ToolRegistry::core();
         let mut system = SystemPrompt::new();
@@ -457,6 +459,8 @@ impl DaemonState {
         }
         system = system.dynamic(format!("Workspace: {}", workspace.display()));
         let mut options = AgentOptions::new(&model);
+        options.memory = config.memory;
+        options.memory.extraction = false;
         if let Some(rounds) = config.agent.max_tool_rounds {
             options.max_tool_rounds = rounds;
         }

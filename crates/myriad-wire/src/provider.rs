@@ -39,7 +39,8 @@ pub fn is_opencode_go_base_url(base_url: &str) -> bool {
             || host.to_ascii_lowercase().ends_with(".opencode.ai")
     });
     let path = url.path().trim_end_matches('/').to_ascii_lowercase();
-    let path_ok = path == "/zen/go/v1" || path.starts_with("/inference/go/");
+    let path_ok =
+        path == "/zen/go/v1" || path == "/inference/go" || path.starts_with("/inference/go/");
     host_ok && path_ok
 }
 

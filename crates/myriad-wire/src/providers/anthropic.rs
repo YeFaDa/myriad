@@ -79,9 +79,13 @@ impl Provider for Anthropic {
                 let mut builder = self
                     .client
                     .post(self.endpoint())
-                    .header("x-api-key", &self.api_key)
                     .header("anthropic-version", ANTHROPIC_VERSION)
                     .json(&body);
+                if crate::is_opencode_go_base_url(&self.base_url) {
+                    builder = builder.bearer_auth(&self.api_key);
+                } else {
+                    builder = builder.header("x-api-key", &self.api_key);
+                }
                 for (name, value) in &dynamic_headers {
                     if !self
                         .extra_headers
@@ -219,6 +223,44 @@ fn claude_adaptive(model: &str) -> bool {
     }
 }
 
+fn model_family(model: &str) -> String {
+    model.to_ascii_lowercase()
+}
+
+fn is_minimax_adaptive(model: &str) -> bool {
+    model_family(model).starts_with("minimax-m3")
+}
+
+fn is_minimax_fixed(model: &str) -> bool {
+    model_family(model).starts_with("minimax-m2.7")
+}
+
+fn is_qwen_toggle(model: &str) -> bool {
+    let model = model_family(model);
+    model.starts_with("qwen3.7-") || model.starts_with("qwen3.6-")
+}
+
+fn is_qwen_effort(model: &str) -> bool {
+    let model = model_family(model);
+    model.starts_with("qwen3.8-") || model == "qwen4-max"
+}
+
+fn is_mimo_toggle(model: &str) -> bool {
+    model_family(model).starts_with("mimo-v2.6-")
+}
+
+fn is_kimi_manual_toggle(model: &str) -> bool {
+    model_family(model).starts_with("kimi-k2.7-code")
+}
+
+fn is_kimi_effort_only(model: &str) -> bool {
+    model_family(model).starts_with("kimi-k3")
+}
+
+fn is_claude_family(model: &str) -> bool {
+    model_family(model).contains("claude")
+}
+
 /// Build the JSON request body for the Messages API.
 ///
 /// Adjacent messages with the same role are merged: the API rejects
@@ -297,6 +339,7 @@ pub fn build_body(request: &ChatRequest) -> Value {
                                 "input": call.arguments,
                             }));
                         }
+                        ContentBlock::GeminiReplay { .. } => {}
                         _ => {}
                     }
                 }
@@ -363,52 +406,90 @@ pub fn build_body(request: &ChatRequest) -> Value {
         // Empty string is the no-effort default (same as `None`).
         if !raw_effort.trim().is_empty() {
             let normalized = crate::normalize_reasoning_effort(raw_effort);
-            let disabled = matches!(normalized.as_deref(), Some("off" | "none"));
-            // Malformed effort (normalize rejected it, e.g. "not a level"):
-            // omit `thinking` entirely and take the provider default, like
-            // the OpenAI/Responses paths. Inventing a medium budget here
-            // would surprise-enable thinking the caller never asked for.
-            // Well-formed unknown levels (Some("ultra")) keep the
-            // catalog-passthrough fallbacks below.
+            let effort = normalized.as_deref().unwrap_or_default();
+            let disabled = matches!(effort, "off" | "none" | "disabled");
             let malformed = normalized.is_none();
-            if disabled {
-                if claude_always_thinking(&request.model) {
-                    // Fable/Mythos cannot disable thinking; the closest
-                    // reachable state is adaptive + lowest effort. This
-                    // still thinks (and bills) — there is no off switch.
-                    body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
-                    body["output_config"] = json!({ "effort": "low" });
+            let model = request.model.as_str();
+            if is_minimax_fixed(model) {
+                // This model has a fixed reasoning mode and rejects controls.
+            } else if !malformed && is_minimax_adaptive(model) {
+                body["thinking"] = json!({
+                    "type": if disabled { "disabled" } else { "adaptive" }
+                });
+                thinking_enabled = !disabled;
+            } else if !malformed && (is_qwen_toggle(model) || is_mimo_toggle(model)) {
+                body["thinking"] = json!({
+                    "type": if disabled { "disabled" } else { "enabled" }
+                });
+                thinking_enabled = !disabled;
+            } else if !malformed && is_kimi_manual_toggle(model) {
+                if !disabled {
+                    body["thinking"] = json!({ "type": "enabled" });
                     thinking_enabled = true;
-                } else if claude_adaptive(&request.model) {
-                    // Adaptive models default to thinking on when the field
-                    // is omitted, so say so explicitly.
-                    body["thinking"] = json!({ "type": "disabled" });
                 }
-                // Manual-budget models: omitting `thinking` is off.
-            } else if !malformed {
-                let effort = normalized.as_deref().unwrap_or_default();
-                if claude_adaptive(&request.model) {
-                    body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
-                    // Anthropic's effort vocabulary is
-                    // low/medium/high/xhigh/max — "minimal" (a cross-provider
-                    // level) maps to its lowest rung, and "xhigh" is gated
-                    // per model family/version. Unknown levels omit the
-                    // field (provider default) rather than sending junk.
+            } else if !malformed && is_qwen_effort(model) {
+                if disabled {
+                    body["thinking"] = json!({ "type": "disabled" });
+                } else {
+                    body["thinking"] = json!({ "type": "enabled" });
+                    if let Some(mapped) = match effort {
+                        "minimal" => Some("low"),
+                        "low" | "medium" | "high" | "xhigh" | "max" => Some(effort),
+                        _ => None,
+                    } {
+                        body["output_config"] = json!({ "effort": mapped });
+                    }
+                    thinking_enabled = true;
+                }
+            } else if !malformed
+                && !is_claude_family(model)
+                && matches!(effort, "enabled" | "disabled")
+            {
+                if disabled {
+                    body["thinking"] = json!({ "type": "disabled" });
+                } else {
+                    body["thinking"] = json!({ "type": "adaptive" });
+                    body["output_config"] = json!({ "effort": "high" });
+                    thinking_enabled = true;
+                }
+            } else if !malformed
+                && (is_kimi_effort_only(model) || model_family(model).starts_with("gpt-"))
+            {
+                // Kimi K3 and GPT routed through Anthropic accept effort
+                // through output_config without a Claude thinking envelope.
+                if !disabled {
                     let mapped = match effort {
                         "minimal" => Some("low"),
                         "low" | "medium" | "high" | "max" => Some(effort),
-                        "xhigh" if claude_supports_xhigh(&request.model) => Some("xhigh"),
+                        "xhigh" => Some("xhigh"),
                         _ => None,
                     };
                     if let Some(mapped) = mapped {
                         body["output_config"] = json!({ "effort": mapped });
                     }
+                }
+            } else if !malformed {
+                if disabled {
+                    if claude_always_thinking(model) {
+                        body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+                        body["output_config"] = json!({ "effort": "low" });
+                        thinking_enabled = true;
+                    } else if claude_adaptive(model) {
+                        body["thinking"] = json!({ "type": "disabled" });
+                    }
+                } else if claude_adaptive(model) {
+                    body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+                    let mapped = match effort {
+                        "minimal" => Some("low"),
+                        "low" | "medium" | "high" | "max" => Some(effort),
+                        "xhigh" if claude_supports_xhigh(model) => Some("xhigh"),
+                        _ => None,
+                    };
+                    if let Some(mapped) = mapped {
+                        body["output_config"] = json!({ "effort": mapped });
+                    }
+                    thinking_enabled = true;
                 } else {
-                    // Manual-budget translation only; the level itself came
-                    // from the live catalog. Known names keep their
-                    // historical budgets and numeric ladders grow
-                    // exponentially by value; well-formed unknown levels
-                    // fall back to a medium budget.
                     let budget = match effort {
                         "minimal" => 1024u32,
                         "low" => 4096,
@@ -431,8 +512,8 @@ pub fn build_body(request: &ChatRequest) -> Value {
                     if current_max <= budget {
                         body["max_tokens"] = json!(budget + 2048);
                     }
+                    thinking_enabled = true;
                 }
-                thinking_enabled = true;
             }
         }
     }
@@ -767,6 +848,54 @@ mod tests {
                 );
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn maps_opencode_go_anthropic_model_effort_shapes() {
+        let make = |model: &str, effort: &str| ChatRequest {
+            model: model.into(),
+            reasoning_effort: Some(effort.into()),
+            ..ChatRequest::default()
+        };
+
+        let body = build_body(&make("minimax-m3", "enabled"));
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert!(body.get("output_config").is_none());
+        let body = build_body(&make("minimax-m3", "disabled"));
+        assert_eq!(body["thinking"]["type"], "disabled");
+
+        let body = build_body(&make("minimax-m2.7", "enabled"));
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("output_config").is_none());
+
+        for model in ["qwen3.7-max", "qwen3.7-plus", "qwen3.7-flash"] {
+            let body = build_body(&make(model, "disabled"));
+            assert_eq!(body["thinking"]["type"], "disabled", "{model}");
+            let body = build_body(&make(model, "enabled"));
+            assert_eq!(body["thinking"]["type"], "enabled", "{model}");
+            assert!(body["thinking"].get("budget_tokens").is_none(), "{model}");
+        }
+
+        for model in ["mimo-v2.6-flash", "mimo-v2.6-pro"] {
+            let body = build_body(&make(model, "disabled"));
+            assert_eq!(body["thinking"]["type"], "disabled", "{model}");
+            let body = build_body(&make(model, "enabled"));
+            assert_eq!(body["thinking"]["type"], "enabled", "{model}");
+        }
+
+        let body = build_body(&make("qwen3.8-max", "xhigh"));
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["output_config"]["effort"], "xhigh");
+        assert!(body["thinking"].get("budget_tokens").is_none());
+        let body = build_body(&make("qwen3.8-flash", "medium"));
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["output_config"]["effort"], "medium");
+
+        for (model, effort) in [("kimi-k3", "max"), ("gpt-5.6-sol", "xhigh")] {
+            let body = build_body(&make(model, effort));
+            assert_eq!(body["output_config"]["effort"], effort);
+            assert!(body.get("thinking").is_none());
         }
     }
 

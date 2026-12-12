@@ -305,6 +305,7 @@ impl Default for Guardrails {
                 "Subagent".into(),
                 "Swarm".into(),
                 "context".into(),
+                "memory".into(),
             ],
         }
     }
@@ -480,11 +481,35 @@ impl Orchestrator {
         Arc::clone(&self.active_slot)
     }
 
+    /// Keep the parent, handoff slot and delegated work on the same validated
+    /// selection even when the provider refreshes its catalog mid-session.
+    pub fn refresh_active_capabilities(&mut self, catalog: &[ModelInfo]) {
+        let model = self.agent.model();
+        let info = catalog.iter().find(|info| info.id == model);
+        let levels = if let Some(info) = info {
+            self.agent.set_context_limit(info.context_limit);
+            Some(info.normalized_reasoning_efforts())
+        } else {
+            let levels = myriad_wire::models::resolve_reasoning_efforts(model, None);
+            (!levels.is_empty()).then_some(levels)
+        };
+        self.agent.set_effort_levels(levels);
+        let mut live = self.active_slot.write().unwrap();
+        live.reasoning_effort = self.agent.reasoning_effort().map(str::to_owned);
+        live.context_limit = self.agent.context_limit();
+        if self.enabled && !self.free_mode {
+            match self.mode {
+                Mode::Plan => self.planner = live.clone(),
+                Mode::Execute => self.executor = live.clone(),
+            }
+        }
+    }
+
     /// Update the active model slot: in single-model mode updates the agent
     /// directly; in `/orch` dual-model mode updates the currently active role
     /// (`planner` in Plan mode, `executor` in Execute mode).
     pub fn set_active_slot(&mut self, slot: ModelSlot) {
-        if self.enabled {
+        if self.enabled && !self.free_mode {
             match self.mode {
                 Mode::Plan => self.planner = slot,
                 Mode::Execute => self.executor = slot,
@@ -688,6 +713,7 @@ impl Orchestrator {
                     "web_search",
                     "web_fetch",
                     "context",
+                    "memory",
                 ]
                 .iter()
                 .map(|s| s.to_string())
@@ -1749,6 +1775,25 @@ mod tests {
         orch.set_mode(Mode::Execute);
         assert_eq!(orch.agent().model(), "model-b");
         assert_eq!(orch.agent().reasoning_effort(), Some("xhigh"));
+    }
+
+    #[test]
+    fn provider_switch_and_catalog_refresh_update_delegated_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Arc::new(ScriptedProvider::new("a", vec![]));
+        let b = Arc::new(ScriptedProvider::new("b", vec![]));
+        let mut orch = orchestrator_with(a.clone(), dir.path(), Guardrails::default());
+        orch.set_active_slot(ModelSlot::new(a, "same").with_effort(Some("low".into())));
+        orch.refresh_active_capabilities(&[ModelInfo::new("same").with_reasoning_efforts(["low"])]);
+        orch.set_active_slot(ModelSlot::new(b, "same").with_effort(Some("high".into())));
+        assert_eq!(orch.agent().reasoning_effort(), Some("high"));
+        let mut info = ModelInfo::new("same").with_reasoning_efforts(["max"]);
+        info.context_limit = Some(4096);
+        orch.refresh_active_capabilities(&[info]);
+        assert_eq!(orch.agent().reasoning_effort(), None);
+        assert_eq!(orch.active_slot().read().unwrap().reasoning_effort, None);
+        assert_eq!(orch.executor_slot().reasoning_effort, None);
+        assert_eq!(orch.executor_slot().context_limit, Some(4096));
     }
 
     #[test]
