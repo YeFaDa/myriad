@@ -7,16 +7,37 @@ use myriad_core::agent::{Agent, AgentOptions};
 use myriad_core::config::{Config, ProviderConfig};
 use myriad_core::orchestrator::{Guardrails, Mode, ModelSpec, Orchestrator};
 use myriad_core::prompt::{SystemPrompt, discover_project_rules, load_profile_from};
-use myriad_core::session::{SessionStore, SessionTree};
-use myriad_core::stream::history_to_transcript;
-use myriad_core::subagent::SubagentTool;
-use myriad_swarm::{AgentWorker, CheckSpec, SwarmRuntime, SwarmTool, TaskStatus, Verifier};
+use myriad_core::session::SessionStore;
+use myriad_core::stream::session_to_transcript;
+use myriad_core::subagent::{BackgroundSubagentNotification, SubagentModelResolver, SubagentTool};
+use myriad_swarm::{
+    AgentWorker, CheckSpec, SwarmRuntime, SwarmTool, TaskStatus, Verifier, WorkerModelResolver,
+};
 use myriad_tools::{ToolContext, ToolRegistry};
-use myriad_wire::Provider;
+use myriad_wire::{Message, Provider, validate_reasoning_effort};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::sessions::SessionManager;
+use crate::sessions::{
+    SessionManager, apply_catalog_limits_for_active_slot, resolve_slot, validated_spec,
+};
+
+/// Map session-manager anyhow errors: workspace mismatches and invalid
+/// model specs are invalid-request (-32602), everything else generic.
+fn session_rpc_error(error: anyhow::Error) -> RpcError {
+    let message = error.to_string();
+    let code = if message.contains("workspace mismatch")
+        || message.contains("different workspace")
+        || message.contains("invalid model spec")
+    {
+        -32602
+    } else if message.contains("not found") {
+        -32004
+    } else {
+        -32000
+    };
+    RpcError { code, message }
+}
 use crate::store::Store;
 
 #[derive(Debug, Deserialize)]
@@ -81,12 +102,12 @@ impl DaemonState {
                 }
             }
         }
-        let store_sessions = SessionStore::for_workspace(&workspace);
+        let store_sessions = SessionStore::global();
         Ok(Self {
             workspace,
             store: Mutex::new(store),
+            sessions: SessionManager::new(store_sessions.clone()),
             store_sessions,
-            sessions: SessionManager::new(),
             shutdown: Arc::new(tokio::sync::Notify::new()),
             active_session: Mutex::new(None),
             started_at: std::time::Instant::now(),
@@ -109,9 +130,7 @@ impl DaemonState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let path = PathBuf::from(ws);
-            let store = SessionStore::for_workspace(&path);
-            (path, store)
+            (PathBuf::from(ws), self.store_sessions.clone())
         } else {
             (self.workspace.clone(), self.store_sessions.clone())
         }
@@ -124,8 +143,52 @@ impl DaemonState {
         };
         let id = request.id.clone().unwrap_or(Value::Null);
         let params = request.params.unwrap_or(Value::Null);
+        if matches!(
+            request.method.as_str(),
+            "session.events" | "session.turn.cancel" | "session.swarm"
+        ) && let Some(workspace) = params.get("workspace").and_then(Value::as_str)
+            && let Ok(sid) = field(&params, "session_id")
+            && let Some(live) = self.sessions.get(&sid).await
+            && !crate::sessions::paths_same(&live.workspace, std::path::Path::new(workspace.trim()))
+        {
+            return self.wrap_async_err(
+                request.id,
+                RpcError {
+                    code: -32602,
+                    message: "workspace mismatch".into(),
+                },
+            );
+        }
+        // Serialize all writers to the same JSONL, including notifications
+        // (requests without a response id) and the non-resident config path.
+        let _guard = if matches!(
+            request.method.as_str(),
+            "session.delete"
+                | "session.rename"
+                | "session.config"
+                | "session.orch"
+                | "session.subagent.continue"
+        ) {
+            let sid = match field(&params, "session_id") {
+                Ok(s) => s,
+                Err(e) => return self.wrap_async_err(request.id, e),
+            };
+            let Some(guard) = self.sessions.try_turn_guard(&sid).await else {
+                return self.wrap_async_err(
+                    request.id,
+                    RpcError {
+                        code: -32000,
+                        message: format!("session `{sid}` turn already in progress"),
+                    },
+                );
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let result = match request.method.as_str() {
             "agent.turn" => self.run_agent_turn(params).await,
+            "session.subagent.continue" => self.continue_subagent(&params).await,
             "session.turn.start" => {
                 let message = match field(&params, "message") {
                     Ok(m) => m,
@@ -139,8 +202,19 @@ impl DaemonState {
                     .filter(|s| !s.is_empty())
                 {
                     Some(id) => id.to_string(),
-                    None => match store.new_session() {
-                        Ok(tree) => tree.id().to_string(),
+                    None => match store.new_session_in(Some(&ws)) {
+                        Ok(mut tree) => match tree.flush_meta() {
+                            Ok(()) => tree.id().to_string(),
+                            Err(e) => {
+                                return self.wrap_async_err(
+                                    request.id,
+                                    RpcError {
+                                        code: -32000,
+                                        message: e.to_string(),
+                                    },
+                                );
+                            }
+                        },
                         Err(e) => {
                             return self.wrap_async_err(
                                 request.id,
@@ -152,21 +226,18 @@ impl DaemonState {
                         }
                     },
                 };
-                *self.active_session.lock().unwrap() = Some(sid.clone());
                 self.sessions
                     .start_turn(&ws, &sid, message)
                     .await
                     .map(|since| {
+                        *self.active_session.lock().unwrap() = Some(sid.clone());
                         json!({
                             "session_id": sid,
                             "since": since,
                             "started": true,
                         })
                     })
-                    .map_err(|e| RpcError {
-                        code: -32000,
-                        message: e.to_string(),
-                    })
+                    .map_err(session_rpc_error)
             }
             "session.turn.cancel" => {
                 let sid = match field(&params, "session_id") {
@@ -200,10 +271,7 @@ impl DaemonState {
                 self.sessions
                     .configure_orch(&ws, &sid, &params)
                     .await
-                    .map_err(|e| RpcError {
-                        code: -32000,
-                        message: e.to_string(),
-                    })
+                    .map_err(session_rpc_error)
             }
             "session.swarm" => {
                 let sid = match field(&params, "session_id") {
@@ -227,19 +295,48 @@ impl DaemonState {
                     None => Ok(json!({ "workers": [], "board": [] })),
                 }
             }
+            "session.config" => {
+                let sid = match field(&params, "session_id") {
+                    Ok(s) => s,
+                    Err(e) => return self.wrap_async_err(request.id, e),
+                };
+                let (ws, _) = self.resolve_workspace_and_store(&params);
+                match self
+                    .sessions
+                    .apply_config_if_loaded(&ws, &sid, &params)
+                    .await
+                {
+                    Ok(Some(summary)) => {
+                        let summary_ws = summary
+                            .workspace
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| self.workspace.display().to_string());
+                        let _ = self
+                            .store
+                            .lock()
+                            .unwrap()
+                            .upsert_session(&summary_ws, &summary);
+                        Ok(json!({ "summary": summary }))
+                    }
+                    Ok(None) => return self.handle_line(line),
+                    Err(e) => Err(session_rpc_error(e)),
+                }
+            }
             "session.delete" => {
-                let sid = params.get("session_id").and_then(Value::as_str).map(str::to_string);
-                let out = self.handle_line(line);
-                if let Some(sid) = sid {
+                let sid = match field(&params, "session_id") {
+                    Ok(s) => s,
+                    Err(e) => return self.wrap_async_err(request.id, e),
+                };
+                let result = self.dispatch("session.delete", params);
+                if result.is_ok() {
                     self.sessions.evict(&sid).await;
                 }
-                return out;
+                result
             }
             _ => return self.handle_line(line),
         };
-        if request.id.is_none() {
-            return None;
-        }
+        request.id.as_ref()?;
         let response = match result {
             Ok(result) => Response {
                 jsonrpc: "2.0",
@@ -269,8 +366,27 @@ impl DaemonState {
         })
     }
 
+    async fn continue_subagent(&self, params: &Value) -> Result<Value, RpcError> {
+        let sid = field(params, "session_id")?;
+        let child = field(params, "subagent_id")?;
+        let task = field(params, "task")?;
+        if child.trim().is_empty() || task.trim().is_empty() {
+            return Err(RpcError {
+                code: -32602,
+                message: "subagent_id and task must not be blank".into(),
+            });
+        }
+        let (workspace, _) = self.resolve_workspace_and_store(params);
+        self.sessions
+            .continue_subagent(&workspace, &sid, child.trim(), task.trim())
+            .await
+            .map_err(session_rpc_error)?;
+        Ok(json!({ "ok": true }))
+    }
+
     async fn run_agent_turn(&self, params: Value) -> Result<Value, RpcError> {
         let message = field(&params, "message")?;
+        let (workspace, sessions) = self.resolve_workspace_and_store(&params);
         let requested_session = params
             .get("session_id")
             .and_then(Value::as_str)
@@ -278,36 +394,53 @@ impl DaemonState {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let tree = match requested_session {
-            Some(id) => self.store_sessions.open(&id).map_err(|e| RpcError {
+        let selected_id = requested_session.or_else(|| {
+            self.active_session
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|id| sessions.open_for_workspace(id, Some(&workspace)).is_ok())
+        });
+        let session_id = selected_id.or_else(|| {
+            sessions
+                .new_session_in(Some(&workspace))
+                .ok()
+                .and_then(|mut tree| {
+                    tree.flush_meta().ok()?;
+                    Some(tree.id().to_string())
+                })
+        });
+        let Some(session_id) = session_id else {
+            return Err(RpcError {
                 code: -32000,
-                message: e.to_string(),
-            })?,
-            None => {
-                let active = self.active_session.lock().unwrap().clone();
-                match active.and_then(|id| self.store_sessions.open(&id).ok()) {
-                    Some(tree) => tree,
-                    None => self.store_sessions.new_session().map_err(|e| RpcError {
-                        code: -32000,
-                        message: e.to_string(),
-                    })?,
-                }
-            }
+                message: "cannot create session".into(),
+            });
         };
-        let session_id = tree.id().to_string();
+        // One-shot turns must not run concurrently with a live turn (or a
+        // second one-shot turn) on the same session file.
+        let Some(_turn_guard) = self.sessions.try_turn_guard(&session_id).await else {
+            return Err(RpcError {
+                code: -32000,
+                message: format!("session `{session_id}` turn already in progress"),
+            });
+        };
+        let tree = sessions
+            .open_for_workspace(&session_id, Some(&workspace))
+            .map_err(session_rpc_error)?;
+        self.sessions.evict(&session_id).await;
         *self.active_session.lock().unwrap() = Some(session_id.clone());
 
         let config = Config::load_default().map_err(|e| RpcError {
             code: -32000,
             message: e.to_string(),
         })?;
-        let (_pname, pcfg) = config.selected_provider_or_preset().map_err(|e| RpcError {
+        let (pname, pcfg) = config.selected_provider_or_preset().map_err(|e| RpcError {
             code: -32000,
             message: e.to_string(),
         })?;
         let resilience = config.limits.resilience();
         let provider: Arc<dyn Provider> =
-            Arc::from(pcfg.build_with(resilience).map_err(|e| RpcError {
+            Arc::from(pcfg.build_with(resilience.clone()).map_err(|e| RpcError {
                 code: -32000,
                 message: e.to_string(),
             })?);
@@ -316,47 +449,105 @@ impl DaemonState {
             .model
             .clone()
             .unwrap_or_else(|| pcfg.model.clone());
-        let profile_dirs = vec![self.workspace.join("profiles")];
-        let mut tools = ToolRegistry::core();
-        tools.push(Box::new(SubagentTool::new(
-            Arc::clone(&provider),
-            &model,
-            profile_dirs.clone(),
-        )));
+        let profile_dirs = vec![workspace.join("profiles")];
+        let tools = ToolRegistry::core();
         let mut system = SystemPrompt::new();
-        if let Some(rules) = discover_project_rules(&self.workspace) {
+        if let Some(rules) = discover_project_rules(&workspace) {
             system = system.project_rules(rules);
         }
-        system = system.dynamic(format!("Workspace: {}", self.workspace.display()));
+        system = system.dynamic(format!("Workspace: {}", workspace.display()));
         let mut options = AgentOptions::new(&model);
+        if let Some(rounds) = config.agent.max_tool_rounds {
+            options.max_tool_rounds = rounds;
+        }
         options.system = system.render();
         let agent = Agent::new(
             Arc::clone(&provider),
             tools,
-            ToolContext::new(&self.workspace),
+            ToolContext::new(&workspace),
             options,
         )
         .with_session(tree);
         let meta = agent.session().meta().clone();
-        let mut orch = Orchestrator::new(agent, Guardrails::default()).with_enabled(meta.orch_enabled);
+        let mut orch = Orchestrator::new(agent, Guardrails::default())
+            .with_enabled(meta.orch_enabled)
+            .with_provider_name(pname);
+        if !meta.orch_enabled && meta.mode.as_deref() == Some("plan") {
+            orch.set_mode(Mode::Plan);
+        }
+        if let Some(spec) = meta.planner.as_ref()
+            && let Ok(slot) = resolve_slot(&config, &pcfg, &resilience, spec)
+        {
+            orch.set_planner(slot);
+        }
+        if let Some(spec) = meta.executor.as_ref()
+            && let Ok(slot) = resolve_slot(&config, &pcfg, &resilience, spec)
+        {
+            orch.set_executor(slot);
+        }
+        if !orch.is_enabled()
+            && let Some(spec) = meta.model.as_ref()
+            && let Ok(slot) = resolve_slot(&config, &pcfg, &resilience, spec)
+        {
+            orch.set_active_slot(slot);
+        }
+        apply_catalog_limits_for_active_slot(&mut orch, &config, &pcfg);
+
+        let r_cfg = config.clone();
+        let r_pcfg = pcfg.clone();
+        let r_res = resilience.clone();
+        let subagent_resolver: SubagentModelResolver =
+            Arc::new(move |spec: &ModelSpec| resolve_slot(&r_cfg, &r_pcfg, &r_res, spec));
+        let subagent_active = orch.active_slot();
+        let subagent_plan_flag = orch.plan_mode_flag();
+        let notification_store = sessions.clone();
+        let notification_parent = session_id.clone();
+        let background_notifier = Arc::new(move |notification: BackgroundSubagentNotification| {
+            if notification.parent_session != notification_parent {
+                return;
+            }
+            if let Ok(mut tree) = notification_store.open(&notification.parent_session) {
+                let _ = tree.append(Message::user(notification.parent_prompt()));
+            }
+        });
+        orch.agent_mut().tools_mut().insert_or_replace(Box::new(
+            SubagentTool::new(Arc::clone(&provider), &model, profile_dirs.clone())
+                .with_sessions(sessions.clone())
+                .with_active_slot(subagent_active)
+                .with_model_resolver(subagent_resolver)
+                .with_plan_mode(subagent_plan_flag)
+                .with_background_notifier(background_notifier),
+        ));
+
         if let Ok(swarm_tool) = SwarmTool::new(
-            &self.workspace,
+            &workspace,
             provider,
             &model,
             profile_dirs,
             orch.plan_mode_flag(),
         ) {
+            // Identical to the live-session path in sessions.rs.
+            let r_cfg = config.clone();
+            let r_pcfg = pcfg.clone();
+            let r_res = resilience.clone();
+            let resolver: WorkerModelResolver =
+                Arc::new(move |spec: &ModelSpec| resolve_slot(&r_cfg, &r_pcfg, &r_res, spec));
             let active_slot = orch.active_slot();
-            orch.agent_mut()
-                .tools_mut()
-                .insert_or_replace(Box::new(swarm_tool.with_active_slot(active_slot)));
+            orch.agent_mut().tools_mut().insert_or_replace(Box::new(
+                swarm_tool
+                    .with_model_resolver(resolver)
+                    .with_active_slot(active_slot),
+            ));
         }
 
         orch.begin_user_turn();
-        let outcome = orch.turn(&message, &mut |_| {}).await.map_err(|e| RpcError {
-            code: -32000,
-            message: e.to_string(),
-        })?;
+        let outcome = orch
+            .turn(&message, &mut |_| {})
+            .await
+            .map_err(|e| RpcError {
+                code: -32000,
+                message: e.to_string(),
+            })?;
         orch.finish_user_turn();
         let _ = orch.sync_session_meta(meta.agent.as_deref(), None);
         let summary = orch.agent().session().summary();
@@ -364,7 +555,7 @@ impl DaemonState {
             .store
             .lock()
             .unwrap()
-            .upsert_session(&self.workspace.display().to_string(), &summary);
+            .upsert_session(&workspace.display().to_string(), &summary);
         Ok(json!({
             "session_id": session_id,
             "reply": outcome.text,
@@ -402,9 +593,7 @@ impl DaemonState {
         };
         let id = request.id.clone().unwrap_or(Value::Null);
         let result = self.dispatch(&request.method, request.params.unwrap_or(Value::Null));
-        if request.id.is_none() {
-            return None;
-        }
+        request.id.as_ref()?;
         let response = match result {
             Ok(result) => Response {
                 jsonrpc: "2.0",
@@ -447,18 +636,32 @@ impl DaemonState {
             }
             "session.list" => {
                 let (ws_path, store) = self.resolve_workspace_and_store(&params);
-                let list = store.list().map_err(|e| RpcError {
-                    code: -32000,
-                    message: e.to_string(),
-                })?;
+                let list = store
+                    .list_for_workspace(Some(&ws_path))
+                    .map_err(|e| RpcError {
+                        code: -32000,
+                        message: e.to_string(),
+                    })?;
                 let ws = ws_path.display().to_string();
                 {
                     let store = self.store.lock().unwrap();
                     for summary in &list {
-                        let _ = store.upsert_session(&ws, summary);
+                        // Each summary's own workspace wins; the request
+                        // workspace is only a fallback when it has none.
+                        let summary_ws = summary
+                            .workspace
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&ws);
+                        let _ = store.upsert_session(summary_ws, summary);
                     }
                 }
-                let active_session_id = self.active_session.lock().unwrap().clone();
+                let active_session_id = self
+                    .active_session
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .filter(|id| list.iter().any(|summary| summary.id == *id));
                 Ok(json!({
                     "workspace": ws,
                     "active_session_id": active_session_id,
@@ -467,7 +670,7 @@ impl DaemonState {
             }
             "session.create" => {
                 let (ws_path, store) = self.resolve_workspace_and_store(&params);
-                let mut tree = store.new_session().map_err(|e| RpcError {
+                let mut tree = store.new_session_in(Some(&ws_path)).map_err(|e| RpcError {
                     code: -32000,
                     message: e.to_string(),
                 })?;
@@ -476,6 +679,13 @@ impl DaemonState {
                 {
                     let _ = tree.update_meta(|m| m.title = title.trim().to_string());
                 }
+                // The tree is discarded after this handler: flush the lazy
+                // meta to disk or the just-created session does not exist
+                // for get/list (only the summary row would survive).
+                tree.flush_meta().map_err(|e| RpcError {
+                    code: -32000,
+                    message: e.to_string(),
+                })?;
                 let summary = tree.summary();
                 *self.active_session.lock().unwrap() = Some(summary.id.clone());
                 let _ = self
@@ -490,33 +700,34 @@ impl DaemonState {
             }
             "session.get" => {
                 let id = field(&params, "session_id")?;
-                let (_, store) = self.resolve_workspace_and_store(&params);
-                let path = store.path_for(&id).map_err(|e| RpcError {
-                    code: -32602,
-                    message: e.to_string(),
-                })?;
-                if !path.exists() {
-                    return Err(RpcError {
-                        code: -32004,
-                        message: format!("session `{id}` not found"),
-                    });
-                }
-                let tree = SessionTree::open_readonly(path).map_err(|e| RpcError {
-                    code: -32000,
-                    message: e.to_string(),
-                })?;
+                let (ws_path, store) = self.resolve_workspace_and_store(&params);
+                let tree = store
+                    .open_for_workspace(&id, Some(&ws_path))
+                    .map_err(|error| {
+                        let message = error.to_string();
+                        RpcError {
+                            code: if message.contains("not found") {
+                                -32004
+                            } else {
+                                -32000
+                            },
+                            message,
+                        }
+                    })?;
                 Ok(json!({
                     "summary": tree.summary(),
-                    "transcript": history_to_transcript(&tree.active_history()),
+                    "transcript": session_to_transcript(&tree),
                 }))
             }
             "session.resume" => {
                 let id = field(&params, "session_id")?;
                 let (ws_path, store) = self.resolve_workspace_and_store(&params);
-                let tree = store.open(&id).map_err(|e| RpcError {
-                    code: -32004,
-                    message: e.to_string(),
-                })?;
+                let tree = store
+                    .open_for_workspace(&id, Some(&ws_path))
+                    .map_err(|e| RpcError {
+                        code: -32004,
+                        message: e.to_string(),
+                    })?;
                 let summary = tree.summary();
                 *self.active_session.lock().unwrap() = Some(id);
                 let _ = self
@@ -526,17 +737,19 @@ impl DaemonState {
                     .upsert_session(&ws_path.display().to_string(), &summary);
                 Ok(json!({
                     "summary": summary,
-                    "transcript": history_to_transcript(&tree.active_history()),
+                    "transcript": session_to_transcript(&tree),
                 }))
             }
             "session.rename" => {
                 let id = field(&params, "session_id")?;
                 let title = field(&params, "title")?;
                 let (ws_path, store) = self.resolve_workspace_and_store(&params);
-                let summary = store.rename(&id, &title).map_err(|e| RpcError {
-                    code: -32000,
-                    message: e.to_string(),
-                })?;
+                let mut tree = store
+                    .open_for_workspace(&id, Some(&ws_path))
+                    .map_err(session_rpc_error)?;
+                tree.update_meta(|meta| meta.title = title.trim().to_owned())
+                    .map_err(session_rpc_error)?;
+                let summary = tree.summary();
                 let _ = self
                     .store
                     .lock()
@@ -546,7 +759,10 @@ impl DaemonState {
             }
             "session.delete" => {
                 let id = field(&params, "session_id")?;
-                let (_, store) = self.resolve_workspace_and_store(&params);
+                let (ws_path, store) = self.resolve_workspace_and_store(&params);
+                store
+                    .open_for_workspace(&id, Some(&ws_path))
+                    .map_err(session_rpc_error)?;
                 let deleted = store.delete(&id).map_err(|e| RpcError {
                     code: -32000,
                     message: e.to_string(),
@@ -560,28 +776,84 @@ impl DaemonState {
             }
             "session.config" => {
                 let id = field(&params, "session_id")?;
-                let mut tree = self.store_sessions.open(&id).map_err(|e| RpcError {
-                    code: -32004,
+                // Validate model specs first: present-but-unparseable (or a
+                // blank model) is -32602, never a silent skip / success.
+                let planner = validated_spec(&params, "planner").map_err(|e| RpcError {
+                    code: -32602,
                     message: e.to_string(),
                 })?;
+                let executor = validated_spec(&params, "executor").map_err(|e| RpcError {
+                    code: -32602,
+                    message: e.to_string(),
+                })?;
+                let model = validated_spec(&params, "model").map_err(|e| RpcError {
+                    code: -32602,
+                    message: e.to_string(),
+                })?;
+                let (ws_path, store) = self.resolve_workspace_and_store(&params);
+                let mut tree = store
+                    .open_for_workspace(&id, Some(&ws_path))
+                    .map_err(session_rpc_error)?;
+                // Validate the non-spec fields before mutating meta, with
+                // the same rules as the live path: an unknown mode used to
+                // persist as "execute", and unknown agents were stored
+                // unchecked. `enabled` is accepted as an alias of
+                // `orch_enabled` like the live path.
+                let mode_param = params.get("mode").and_then(Value::as_str);
+                if let Some(mode) = mode_param
+                    && !matches!(mode, "plan" | "execute")
+                {
+                    return Err(RpcError {
+                        code: -32602,
+                        message: format!("unknown mode `{mode}`"),
+                    });
+                }
+                let enabled_param = params
+                    .get("enabled")
+                    .or_else(|| params.get("orch_enabled"))
+                    .and_then(Value::as_bool);
+                let agent_param = params.get("agent").and_then(Value::as_str);
+                let agent_canonical = match agent_param {
+                    Some(req_agent) => {
+                        let ws = tree
+                            .meta()
+                            .workspace
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|| self.workspace.clone());
+                        let def = myriad_core::prompt::discover_primary_agents(&ws)
+                            .into_iter()
+                            .find(|a| a.name.eq_ignore_ascii_case(req_agent))
+                            .ok_or_else(|| RpcError {
+                                code: -32602,
+                                message: format!("unknown agent `{req_agent}`"),
+                            })?;
+                        Some(def.name)
+                    }
+                    None => None,
+                };
                 tree.update_meta(|meta| {
-                    if let Some(v) = params.get("orch_enabled").and_then(Value::as_bool) {
+                    // meta.workspace is preserved as-is: never overwritten
+                    // with the daemon/request workspace when already set
+                    // (and not set from the request at all here).
+                    if let Some(v) = enabled_param {
                         meta.orch_enabled = v;
                     }
-                    if let Some(v) = params.get("planner").and_then(Value::as_str) {
-                        meta.planner = Some(v.to_string());
+                    if let Some(v) = planner.clone() {
+                        meta.planner = Some(v);
                     }
-                    if let Some(v) = params.get("executor").and_then(Value::as_str) {
-                        meta.executor = Some(v.to_string());
+                    if let Some(v) = executor.clone() {
+                        meta.executor = Some(v);
                     }
-                    if let Some(v) = params.get("agent").and_then(Value::as_str) {
-                        meta.agent = Some(v.to_string());
+                    if let Some(v) = agent_canonical.clone() {
+                        meta.agent = Some(v);
                     }
-                    if let Some(v) = params.get("model").and_then(Value::as_str) {
-                        meta.model = Some(v.to_string());
+                    if let Some(v) = model.clone() {
+                        meta.model = Some(v);
                     }
-                    if let Some(v) = params.get("mode").and_then(Value::as_str) {
-                        meta.mode = Some(if v == "plan" { Mode::Plan.to_string() } else { Mode::Execute.to_string() });
+                    if let Some(v) = mode_param {
+                        meta.mode = Some(v.to_string());
                     }
                     if let Some(v) = params.get("swarm_active").and_then(Value::as_bool) {
                         meta.swarm_active = v;
@@ -592,11 +864,16 @@ impl DaemonState {
                     message: e.to_string(),
                 })?;
                 let summary = tree.summary();
+                let summary_ws = summary
+                    .workspace
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| self.workspace.display().to_string());
                 let _ = self
                     .store
                     .lock()
                     .unwrap()
-                    .upsert_session(&self.workspace.display().to_string(), &summary);
+                    .upsert_session(&summary_ws, &summary);
                 Ok(json!({ "summary": summary }))
             }
             "swarm.status" => {
@@ -680,12 +957,21 @@ impl DaemonState {
                         })?;
                 } else {
                     let prompt = field(&params, "prompt")?;
-                    let role = params.get("role").and_then(Value::as_str).map(str::to_string);
-                    let model_override = params.get("model").and_then(Value::as_str).map(str::to_string);
+                    let role = params
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
                     let effort = params
                         .get("reasoning_effort")
                         .and_then(Value::as_str)
-                        .map(str::to_string);
+                        .and_then(myriad_wire::normalize_reasoning_effort);
+                    // `model` accepts a plain model id (`provider/model` where `:` is
+                    // part of the id) or a structured object (`ModelSpec::from_json`);
+                    // effort travels in `reasoning_effort` (never parsed from `:`).
+                    let model_spec = validated_spec(&params, "model").map_err(|e| RpcError {
+                        code: -32602,
+                        message: e.to_string(),
+                    })?;
                     let read_only = params
                         .get("read_only")
                         .and_then(Value::as_bool)
@@ -695,17 +981,14 @@ impl DaemonState {
                         code: -32000,
                         message: e.to_string(),
                     })?;
-                    let (_pname, pcfg) = config.selected_provider_or_preset().map_err(|e| RpcError {
-                        code: -32000,
-                        message: e.to_string(),
-                    })?;
+                    let (_pname, pcfg) =
+                        config.selected_provider_or_preset().map_err(|e| RpcError {
+                            code: -32000,
+                            message: e.to_string(),
+                        })?;
                     let resilience = config.limits.resilience();
-                    let (provider, resolved_model, resolved_effort) = match model_override.as_deref() {
-                        Some(raw) => {
-                            let spec = ModelSpec::parse(raw).map_err(|e| RpcError {
-                                code: -32602,
-                                message: e.to_string(),
-                            })?;
+                    let (provider, resolved_model, resolved_effort) = match model_spec {
+                        Some(spec) => {
                             let target_pcfg = match spec.provider.as_deref() {
                                 Some(pname) => config
                                     .providers
@@ -718,13 +1001,20 @@ impl DaemonState {
                                     })?,
                                 None => pcfg.clone(),
                             };
+                            let catalog = target_pcfg.cached_models();
+                            // Top-level `reasoning_effort` wins over the
+                            // object form's own effort (string form carries
+                            // none). Pre-agreed clamp against the catalog.
+                            let wanted = effort.or(spec.reasoning_effort.clone());
+                            let validated =
+                                validate_reasoning_effort(wanted.as_deref(), &catalog, &spec.model);
                             let (prov, _, _) = target_pcfg
-                                .build_for_model(&spec.model, &[], resilience)
+                                .build_for_model(&spec.model, &catalog, resilience)
                                 .map_err(|e| RpcError {
                                     code: -32000,
                                     message: e.to_string(),
                                 })?;
-                            (Arc::from(prov), spec.model, effort.or(spec.reasoning_effort))
+                            (Arc::from(prov), spec.model, validated)
                         }
                         None => {
                             let prov: Arc<dyn Provider> =
@@ -737,7 +1027,15 @@ impl DaemonState {
                                 .model
                                 .clone()
                                 .unwrap_or_else(|| pcfg.model.clone());
-                            (prov, fallback_model, effort)
+                            // Same clamp rule against the default/active
+                            // model's catalog entry when resolvable.
+                            let catalog = pcfg.cached_models();
+                            let validated = validate_reasoning_effort(
+                                effort.as_deref(),
+                                &catalog,
+                                &fallback_model,
+                            );
+                            (prov, fallback_model, validated)
                         }
                     };
                     let profile_dir = Config::default_path()
@@ -757,8 +1055,8 @@ impl DaemonState {
                             if let Some(rules) = discover_project_rules(&ctx.worktree.path) {
                                 system = system.project_rules(rules);
                             }
-                            system =
-                                system.dynamic(format!("Worktree: {}", ctx.worktree.path.display()));
+                            system = system
+                                .dynamic(format!("Worktree: {}", ctx.worktree.path.display()));
                             let mut options = AgentOptions::new(&resolved_model);
                             options.system = system.render();
                             options.reasoning_effort = resolved_effort;
@@ -812,11 +1110,11 @@ impl DaemonState {
             }
             "swarm.log" => {
                 let task_id = field(&params, "task_id")?;
-                let since = params.get("since").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let since = params.get("since").and_then(Value::as_u64).unwrap_or(0);
                 match self.runtime.worker_log(&task_id, since) {
-                    Some((lines, model, paused)) => {
-                        Ok(json!({ "lines": lines, "model": model, "paused": paused }))
-                    }
+                    Some((lines, cursor, model, paused)) => Ok(
+                        json!({ "lines": lines, "cursor": cursor, "model": model, "paused": paused }),
+                    ),
                     None => Err(RpcError {
                         code: -32000,
                         message: format!("no worker for task `{task_id}`"),
@@ -825,10 +1123,13 @@ impl DaemonState {
             }
             "swarm.diff" => {
                 let task_id = field(&params, "task_id")?;
-                let diff = self.runtime.worker_diff(&task_id).map_err(|error| RpcError {
-                    code: -32000,
-                    message: error.to_string(),
-                })?;
+                let diff = self
+                    .runtime
+                    .worker_diff(&task_id)
+                    .map_err(|error| RpcError {
+                        code: -32000,
+                        message: error.to_string(),
+                    })?;
                 Ok(json!({ "diff": diff }))
             }
             "swarm.kill" => {
@@ -838,6 +1139,15 @@ impl DaemonState {
             }
             "swarm.verify" => {
                 let task_id = field(&params, "task_id")?;
+                if !self.runtime.worker_finished(&task_id) {
+                    return Err(RpcError {
+                        code: -32000,
+                        message: format!(
+                            "worker `{task_id}` is still running; wait for it to finish before verify"
+                        ),
+                    });
+                }
+                let _ = self.runtime.pause(&task_id);
                 let target = params
                     .get("target")
                     .and_then(Value::as_str)
@@ -870,14 +1180,11 @@ impl DaemonState {
 
     fn persist(&self) -> Result<(), RpcError> {
         let graph = self.runtime.graph();
-        self.store
-            .lock()
-            .unwrap()
-            .save_graph(&graph)
-            .map_err(|error| RpcError {
-                code: -32001,
-                message: error.to_string(),
-            })
+        let mut store = self.store.lock().unwrap();
+        store.save_graph(&graph).map_err(|error| RpcError {
+            code: -32001,
+            message: error.to_string(),
+        })
     }
 }
 
@@ -885,6 +1192,7 @@ fn field(params: &Value, name: &str) -> Result<String, RpcError> {
     params
         .get(name)
         .and_then(Value::as_str)
+        .map(|s| if name == "session_id" { s.trim() } else { s })
         .map(str::to_string)
         .ok_or_else(|| RpcError {
             code: -32602,
@@ -895,10 +1203,14 @@ fn field(params: &Value, name: &str) -> Result<String, RpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use myriad_core::session::SessionTree;
 
     fn state() -> (tempfile::TempDir, DaemonState) {
         let dir = tempfile::tempdir().unwrap();
-        let state = DaemonState::new(Store::in_memory().unwrap(), dir.path()).unwrap();
+        let mut state = DaemonState::new(Store::in_memory().unwrap(), dir.path()).unwrap();
+        // Keep tests off the real ~/.myriad store.
+        state.store_sessions = SessionStore::new(dir.path().join("sessions"));
+        state.sessions = SessionManager::new(state.store_sessions.clone());
         (dir, state)
     }
 
@@ -995,14 +1307,23 @@ mod tests {
         );
         assert_eq!(response["result"]["resumed"], true, "{response}");
 
-        let worktree_file = repo.join(".myriad/worktrees/worker-a/hi.txt");
+        let worktree_root = myriad_swarm::worktree::WorktreePool::root_for(&repo);
+        let hi_in_worktrees = || -> bool {
+            std::fs::read_dir(&worktree_root)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .any(|entry| entry.path().join("hi.txt").exists())
+                })
+                .unwrap_or(false)
+        };
         for _ in 0..100 {
-            if worktree_file.exists() {
+            if hi_in_worktrees() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(worktree_file.exists(), "worker did not finish");
+        assert!(hi_in_worktrees(), "worker did not finish");
 
         let response = call(
             &state,
@@ -1032,10 +1353,70 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn session_writes_respect_workspace_and_shared_turn_guard() {
+        let (dir, state) = state();
+        let other = tempfile::tempdir().unwrap();
+        let created = state
+            .dispatch("session.create", json!({"title":"keep"}))
+            .unwrap();
+        let sid = created["session_id"].as_str().unwrap();
+        let listed = state
+            .dispatch("session.list", json!({"workspace": other.path()}))
+            .unwrap();
+        assert_eq!(listed["sessions"], json!([]));
+        assert!(listed["active_session_id"].is_null());
+        for method in [
+            "session.rename",
+            "session.config",
+            "session.orch",
+            "session.subagent.continue",
+            "session.delete",
+        ] {
+            let request = |workspace: &std::path::Path| {
+                json!({
+                    "id": 1, "method": method,
+                    "params": {"session_id": format!(" {sid} "), "workspace":workspace,
+                        "title":"wrong", "mode":"plan", "subagent_id":"child", "task":"continue"}
+                })
+                .to_string()
+            };
+            let response = state
+                .handle_line_async(&request(other.path()))
+                .await
+                .unwrap();
+            let rejected: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(rejected["error"]["code"], -32602, "{method}: {response}");
+            let _guard = state.sessions.try_turn_guard(sid).await.unwrap();
+            let response = state.handle_line_async(&request(dir.path())).await.unwrap();
+            assert!(
+                response.contains("turn already in progress"),
+                "{method}: {response}"
+            );
+        }
+        let tree = state.store_sessions.open(sid).unwrap();
+        assert_eq!(tree.meta().title, "keep");
+        assert_eq!(tree.meta().mode, None);
+        let invalid = state
+            .handle_line_async(
+                &json!({
+                    "id":2, "method":"session.subagent.continue",
+                    "params":{"session_id":sid,"subagent_id":"child","task":" "}
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(invalid.contains("must not be blank"));
+    }
+
     #[test]
     fn daemon_health_and_session_crud_over_rpc() {
         let (_dir, state) = state();
-        let health = call(&state, r#"{"jsonrpc":"2.0","id":1,"method":"daemon.health","params":{}}"#);
+        let health = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"daemon.health","params":{}}"#,
+        );
         assert_eq!(health["result"]["ok"], true);
         assert_eq!(health["result"]["mode"], "agent-daemon");
 
@@ -1043,33 +1424,120 @@ mod tests {
             &state,
             r#"{"jsonrpc":"2.0","id":2,"method":"session.create","params":{"title":"Daemon Task"}}"#,
         );
-        let sid = created["result"]["session_id"].as_str().unwrap().to_string();
+        let sid = created["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(created["result"]["summary"]["title"], "Daemon Task");
 
         let mut tree = SessionTree::open(state.store_sessions.path_for(&sid).unwrap()).unwrap();
-        tree.update_meta(|m| m.title = "Daemon Task".into()).unwrap();
-        tree.append(myriad_wire::Message::user("hello daemon")).unwrap();
+        tree.update_meta(|m| m.title = "Daemon Task".into())
+            .unwrap();
+        tree.append(myriad_wire::Message::user("hello daemon"))
+            .unwrap();
         drop(tree);
 
-        let listed = call(&state, r#"{"jsonrpc":"2.0","id":3,"method":"session.list","params":{}}"#);
+        let listed = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":3,"method":"session.list","params":{}}"#,
+        );
         assert_eq!(listed["result"]["sessions"].as_array().unwrap().len(), 1);
 
         let renamed = call(
             &state,
-            &format!(r#"{{"jsonrpc":"2.0","id":4,"method":"session.rename","params":{{"session_id":"{sid}","title":"Updated Title"}}}}"#),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"session.rename","params":{{"session_id":"{sid}","title":"Updated Title"}}}}"#
+            ),
         );
         assert_eq!(renamed["result"]["summary"]["title"], "Updated Title");
 
         let got = call(
             &state,
-            &format!(r#"{{"jsonrpc":"2.0","id":5,"method":"session.get","params":{{"session_id":"{sid}"}}}}"#),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"session.get","params":{{"session_id":"{sid}"}}}}"#
+            ),
         );
         assert_eq!(got["result"]["transcript"].as_array().unwrap().len(), 1);
 
         let deleted = call(
             &state,
-            &format!(r#"{{"jsonrpc":"2.0","id":6,"method":"session.delete","params":{{"session_id":"{sid}"}}}}"#),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"session.delete","params":{{"session_id":"{sid}"}}}}"#
+            ),
         );
         assert_eq!(deleted["result"]["deleted"], true);
+    }
+
+    #[test]
+    fn session_get_missing_is_not_found_without_paths() {
+        let (_dir, state) = state();
+        let got = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"session.get","params":{"session_id":"nope-123"}}"#,
+        );
+        assert_eq!(got["error"]["code"], -32004, "{got}");
+        let message = got["error"]["message"].as_str().unwrap();
+        assert!(!message.contains('/'), "{message}");
+    }
+
+    #[test]
+    fn session_config_rejects_invalid_model_spec() {
+        let (_dir, state) = state();
+        let created = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"session.create","params":{"title":"cfg"}}"#,
+        );
+        let sid = created["result"]["session_id"].as_str().unwrap();
+        assert_eq!(state.store_sessions.open(sid).unwrap().meta().title, "cfg");
+
+        let bad = call(
+            &state,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"session.config","params":{{"session_id":"{sid}","planner":{{"model":"  "}}}}}}"#
+            ),
+        );
+        assert_eq!(bad["error"]["code"], -32602, "{bad}");
+
+        let bad2 = call(
+            &state,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"session.config","params":{{"session_id":"{sid}","executor":123}}}}"#
+            ),
+        );
+        assert_eq!(bad2["error"]["code"], -32602, "{bad2}");
+
+        let ok = call(
+            &state,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"session.config","params":{{"session_id":"{sid}","model":{{"model":" m ","reasoning_effort":" HIGH "}}}}}}"#
+            ),
+        );
+        assert_eq!(ok["result"]["summary"]["model"]["model"], "m", "{ok}");
+        assert_eq!(
+            ok["result"]["summary"]["model"]["reasoning_effort"], "high",
+            "{ok}"
+        );
+    }
+
+    #[test]
+    fn swarm_spawn_validates_blank_model_and_allows_colon_in_model_id() {
+        let (_dir, state) = state();
+        call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"task.add","params":{"id":"a","title":"first"}}"#,
+        );
+        let blank = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":2,"method":"swarm.spawn","params":{"task_id":"a","prompt":"x","model":"  "}}"#,
+        );
+        assert_eq!(blank["error"]["code"], -32602, "{blank}");
+
+        // Colons in a model id (e.g. `grok-4.7:xhigh`, `llama-3:free`) are
+        // part of the model id, never a validation error.
+        let colon = call(
+            &state,
+            r#"{"jsonrpc":"2.0","id":3,"method":"swarm.spawn","params":{"task_id":"a","prompt":"x","model":"grok-4.7:xhigh","reasoning_effort":"high"}}"#,
+        );
+        assert_ne!(colon["error"]["code"], -32602, "{colon}");
     }
 }

@@ -41,3 +41,4 @@ globset = "0.4"
 # errors
 thiserror = "2"
 anyhow = "1"
+fs2 = "0.4"

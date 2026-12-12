@@ -196,7 +196,10 @@ async fn search_duckduckgo(
     query: &str,
     max_results: usize,
 ) -> Result<Vec<SearchResultItem>, String> {
-    let url = format!("https://html.duckduckgo.com/html/?q={}", percent_encode(query));
+    let url = format!(
+        "https://html.duckduckgo.com/html/?q={}",
+        percent_encode(query)
+    );
     let mut resp = client
         .get(&url)
         .header(ACCEPT, "text/html")

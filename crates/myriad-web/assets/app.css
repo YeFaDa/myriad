@@ -1220,6 +1220,15 @@ input::placeholder { color: var(--faint); }
   background: var(--err-soft);
   color: var(--err);
 }
+.msg.notice .bubble {
+  padding: 8px 11px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  font-size: var(--fs-body-sm);
+  white-space: pre-wrap;
+}
 
 .turn { display: flex; flex-direction: column; gap: 10px; }
 .turn-block { min-width: 0; }
@@ -1368,6 +1377,47 @@ input::placeholder { color: var(--faint); }
   max-height: 260px;
   overflow: auto;
 }
+
+.subagent {
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-m);
+  background: var(--container8);
+  overflow: hidden;
+  margin-top: 6px;
+}
+.subagent > summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  color: var(--muted);
+  font-size: var(--fs-body-sm);
+  user-select: none;
+}
+.subagent > summary::-webkit-details-marker { display: none; }
+.subagent > summary::before { content: "▸"; color: var(--faint); font-size: var(--fs-caption); }
+.subagent[open] > summary::before { content: "▾"; }
+.subagent > summary .summary {
+  font-family: var(--mono);
+  font-size: var(--fs-control);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.subagent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--hairline);
+  background: var(--code-bg);
+}
+
+.review-files .item .meta .add { color: var(--ok); }
+.review-files .item .meta .del { color: var(--err); }
+.review-diff { padding: 10px 12px; }
 
 .plan-card {
   border: 1px solid var(--plan-border);

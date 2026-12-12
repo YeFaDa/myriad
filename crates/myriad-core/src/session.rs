@@ -5,17 +5,20 @@
 //! branch (fork). The file is append-only: node lines plus cursor markers,
 //! so a session can be replayed, rewound and resumed after a crash.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+use fs2::FileExt;
 use myriad_tools::FileBackup;
-use myriad_wire::{ContentBlock, Message, Role};
+use myriad_wire::{ContentBlock, Message, Role, Usage};
 use serde::{Deserialize, Serialize};
+
+use crate::compaction::CompactionIndex;
 
 static SESSION_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -33,17 +36,28 @@ pub struct SessionMeta {
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
-    pub model: Option<String>,
+    pub model: Option<crate::orchestrator::ModelSpec>,
     #[serde(default)]
     pub orch_enabled: bool,
     #[serde(default)]
-    pub planner: Option<String>,
+    pub planner: Option<crate::orchestrator::ModelSpec>,
     #[serde(default)]
-    pub executor: Option<String>,
+    pub executor: Option<crate::orchestrator::ModelSpec>,
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
     pub swarm_active: bool,
+    /// Workspace directory this session was started in (absent for ephemeral runs).
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Parent session that spawned this one (subagent → main agent link).
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Set when a child-agent turn has reached a terminal state. This lets a
+    /// fresh tool instance distinguish a persisted completed child from one
+    /// that is still running outside its in-memory registry.
+    #[serde(default)]
+    pub completed_at_ms: Option<u64>,
 }
 
 /// Lightweight summary of a persisted session for UIs and `/resume`.
@@ -58,12 +72,13 @@ pub struct SessionSummary {
     pub message_count: usize,
     pub node_count: usize,
     pub agent: Option<String>,
-    pub model: Option<String>,
+    pub model: Option<crate::orchestrator::ModelSpec>,
     pub orch_enabled: bool,
-    pub planner: Option<String>,
-    pub executor: Option<String>,
+    pub planner: Option<crate::orchestrator::ModelSpec>,
+    pub executor: Option<crate::orchestrator::ModelSpec>,
     pub mode: Option<String>,
     pub swarm_active: bool,
+    pub workspace: Option<String>,
 }
 
 /// One stored message.
@@ -73,10 +88,12 @@ pub struct Node {
     pub parent: Option<String>,
     pub timestamp_ms: u64,
     pub message: Message,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<crate::orchestrator::ModelSpec>,
 }
 
 /// Per-turn workspace snapshot linked to a user message node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCheckpoint {
     pub user_node_id: String,
     pub timestamp_ms: u64,
@@ -84,6 +101,12 @@ pub struct TurnCheckpoint {
     pub git_tree: Option<String>,
     #[serde(default)]
     pub files: Vec<FileBackup>,
+    /// Provider usage for the completed turn, when it reached a model round.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    /// Provider-stream duration used for the historical tok/s footer.
+    #[serde(default)]
+    pub elapsed_ms: u64,
 }
 
 /// Summary of one user turn along the active branch (for `/fork` & `/revert` pickers).
@@ -109,19 +132,27 @@ enum LogEntry {
         parent: Option<String>,
         timestamp_ms: u64,
         message: Message,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<crate::orchestrator::ModelSpec>,
     },
     /// Moves the active cursor (fork, rewind, or `id: null` to reset).
     Cursor { id: Option<String> },
     /// Updates session-level metadata (title, agent, /orch, /swarm).
-    Meta { meta: SessionMeta },
+    Meta { meta: Box<SessionMeta> },
     /// Records workspace file/git checkpoint before a user turn.
     Checkpoint { checkpoint: TurnCheckpoint },
+    /// Positional folds apply to this cursor and its linear descendants only.
+    Compaction {
+        cursor: Option<String>,
+        index: CompactionIndex,
+    },
 }
 
 /// A persistent conversation tree.
 pub struct SessionTree {
     nodes: BTreeMap<String, Node>,
     checkpoints: BTreeMap<String, TurnCheckpoint>,
+    compaction: CompactionIndex,
     cursor: Option<String>,
     file: Option<File>,
     path: Option<PathBuf>,
@@ -137,6 +168,7 @@ impl SessionTree {
         Self {
             nodes: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
+            compaction: CompactionIndex::new(),
             cursor: None,
             file: None,
             path: None,
@@ -164,6 +196,7 @@ impl SessionTree {
         let path = path.to_path_buf();
         let mut nodes = BTreeMap::new();
         let mut checkpoints = BTreeMap::new();
+        let mut compaction = CompactionIndex::new();
         // Replay in order: the last node, cursor, or meta marker wins.
         let mut cursor: Option<String> = None;
         let mut meta = SessionMeta::default();
@@ -176,7 +209,16 @@ impl SessionTree {
             .to_string();
 
         if path.exists() {
-            let content = std::fs::read_to_string(&path)?;
+            let mut lock_file = File::open(&path)?;
+            FileExt::lock_shared(&lock_file)?;
+            let mut content = String::new();
+            let read_result = lock_file.read_to_string(&mut content);
+            let unlock_result = FileExt::unlock(&lock_file);
+            if let Err(error) = read_result {
+                let _ = unlock_result;
+                return Err(error).with_context(|| format!("reading session `{}`", path.display()));
+            }
+            unlock_result?;
             let lines: Vec<&str> = content.lines().collect();
             for (index, line) in lines.iter().enumerate() {
                 if line.trim().is_empty() {
@@ -199,7 +241,11 @@ impl SessionTree {
                         parent,
                         timestamp_ms,
                         message,
+                        model,
                     } => {
+                        if parent != cursor {
+                            compaction = CompactionIndex::new();
+                        }
                         cursor = Some(id.clone());
                         earliest_ms = Some(
                             earliest_ms
@@ -224,11 +270,20 @@ impl SessionTree {
                                 parent,
                                 timestamp_ms,
                                 message,
+                                model,
                             },
                         );
                     }
-                    LogEntry::Cursor { id } => cursor = id,
-                    LogEntry::Meta { meta: next_meta } => meta = next_meta,
+                    LogEntry::Cursor { id } => {
+                        cursor = id;
+                        compaction = CompactionIndex::new();
+                    }
+                    LogEntry::Compaction { cursor: at, index } => {
+                        if at == cursor {
+                            compaction = index;
+                        }
+                    }
+                    LogEntry::Meta { meta: next_meta } => meta = *next_meta,
                     LogEntry::Checkpoint { checkpoint } => {
                         checkpoints.insert(checkpoint.user_node_id.clone(), checkpoint);
                     }
@@ -251,6 +306,7 @@ impl SessionTree {
             Ok(Self {
                 nodes,
                 checkpoints,
+                compaction,
                 cursor,
                 file,
                 path: Some(path),
@@ -266,6 +322,7 @@ impl SessionTree {
             Ok(Self {
                 nodes,
                 checkpoints,
+                compaction,
                 cursor,
                 file: None,
                 path: Some(path),
@@ -274,6 +331,21 @@ impl SessionTree {
                 seq: 0,
             })
         }
+    }
+
+    pub fn saved_compaction(&self) -> &CompactionIndex {
+        &self.compaction
+    }
+
+    pub(crate) fn save_compaction(&mut self, index: &CompactionIndex) -> anyhow::Result<()> {
+        if &self.compaction != index {
+            self.write_entry(&LogEntry::Compaction {
+                cursor: self.cursor.clone(),
+                index: index.clone(),
+            })?;
+            self.compaction = index.clone();
+        }
+        Ok(())
     }
 
     pub fn id(&self) -> &str {
@@ -291,11 +363,25 @@ impl SessionTree {
             || self.path.as_ref().is_some_and(|p| p.exists());
         if should_flush {
             self.write_entry(&LogEntry::Meta {
-                meta: self.meta.clone(),
+                meta: Box::new(self.meta.clone()),
             })?;
             self.meta_dirty = false;
         } else {
             self.meta_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Persist pending meta now, creating the session file if needed.
+    /// Lazy trees (no nodes, no file yet) otherwise keep meta only in
+    /// memory — callers that discard the tree right after creation (e.g.
+    /// the daemon's `session.create`) must flush or the session vanishes.
+    pub fn flush_meta(&mut self) -> anyhow::Result<()> {
+        if self.meta_dirty {
+            self.write_entry(&LogEntry::Meta {
+                meta: Box::new(self.meta.clone()),
+            })?;
+            self.meta_dirty = false;
         }
         Ok(())
     }
@@ -328,6 +414,7 @@ impl SessionTree {
             executor: self.meta.executor.clone(),
             mode: self.meta.mode.clone(),
             swarm_active: self.meta.swarm_active,
+            workspace: self.meta.workspace.clone(),
         }
     }
 
@@ -379,6 +466,15 @@ impl SessionTree {
 
     /// Append a message as a child of the cursor and advance it.
     pub fn append(&mut self, message: Message) -> anyhow::Result<String> {
+        self.append_with_model(message, None)
+    }
+
+    /// Append a message together with the model/effort specification that produced it.
+    pub fn append_with_model(
+        &mut self,
+        message: Message,
+        model: Option<crate::orchestrator::ModelSpec>,
+    ) -> anyhow::Result<String> {
         let id = self.next_id();
         let parent = self.cursor.clone();
         let timestamp_ms = now_ms();
@@ -398,6 +494,7 @@ impl SessionTree {
             parent: parent.clone(),
             timestamp_ms,
             message,
+            model: model.clone(),
         };
         self.nodes.insert(id.clone(), node.clone());
         self.cursor = Some(id.clone());
@@ -406,10 +503,11 @@ impl SessionTree {
             parent,
             timestamp_ms,
             message: node.message,
+            model,
         })?;
         if self.meta_dirty {
             self.write_entry(&LogEntry::Meta {
-                meta: self.meta.clone(),
+                meta: Box::new(self.meta.clone()),
             })?;
             self.meta_dirty = false;
         }
@@ -490,6 +588,7 @@ impl SessionTree {
     pub fn fork_to(&mut self, id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(self.nodes.contains_key(id), "unknown session node `{id}`");
         self.cursor = Some(id.to_string());
+        self.compaction = CompactionIndex::new();
         self.write_entry(&LogEntry::Cursor {
             id: Some(id.to_string()),
         })
@@ -498,6 +597,7 @@ impl SessionTree {
     /// Reset the cursor; the next append starts a new root.
     pub fn clear(&mut self) -> anyhow::Result<()> {
         self.cursor = None;
+        self.compaction = CompactionIndex::new();
         self.write_entry(&LogEntry::Cursor { id: None })
     }
 
@@ -517,21 +617,72 @@ impl SessionTree {
             self.file = Some(OpenOptions::new().create(true).append(true).open(path)?);
         }
         if let Some(file) = &mut self.file {
-            serde_json::to_writer(&mut *file, entry)?;
-            file.write_all(b"\n")?;
-            file.flush()?;
+            FileExt::lock_exclusive(file)?;
+            let result = (|| {
+                serde_json::to_writer(&mut *file, entry)?;
+                file.write_all(b"\n")?;
+                file.flush()?;
+                Ok::<(), anyhow::Error>(())
+            })();
+            let unlock_result = FileExt::unlock(file);
+            result?;
+            unlock_result?;
         }
         Ok(())
     }
 }
 
-/// Workspace-scoped session repository (`<workspace>/.myriad/sessions`).
+/// Root directory for Myriad's global state.
+///
+/// `$MYRIAD_HOME` wins when set, otherwise `~/.myriad`, falling back to
+/// `<temp>/myriad` when no home directory is available.
+pub fn default_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MYRIAD_HOME") {
+        let dir = PathBuf::from(dir);
+        if !dir.as_os_str().is_empty() {
+            return dir;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        if !home.as_os_str().is_empty() {
+            return home.join(".myriad");
+        }
+    }
+    std::env::temp_dir().join("myriad")
+}
+
+/// Create a fresh scratch workspace under the system temp directory.
+///
+/// Used when the user does not pass `--workspace`: the agent still gets a
+/// writable sandbox for artifacts/checkpoints, but nothing is written into the
+/// directory Myriad was launched from.
+pub fn ephemeral_workspace() -> PathBuf {
+    let stamp = now_ms();
+    let nanos = now_nanos();
+    let pid = std::process::id();
+    let seq = SESSION_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    // pid + atomic counter + nanosecond stamp keep concurrent processes in
+    // the same millisecond from colliding on one scratch directory.
+    let dir = std::env::temp_dir().join(format!("myriad-{stamp}-{nanos}-{pid}-{seq:04x}"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Session repository, normally rooted at `~/.myriad/sessions`.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     dir: PathBuf,
 }
 
 impl SessionStore {
+    /// Global store at `$MYRIAD_HOME/sessions` (default `~/.myriad/sessions`).
+    pub fn global() -> Self {
+        Self::new(default_home().join("sessions"))
+    }
+
+    /// Workspace-scoped store (`<workspace>/.myriad/sessions`), for tests and
+    /// explicit callers that want an isolated directory.
     pub fn for_workspace(workspace: impl AsRef<Path>) -> Self {
         Self::new(workspace.as_ref().join(".myriad/sessions"))
     }
@@ -558,12 +709,28 @@ impl SessionStore {
 
     /// Create a lazy new session (written to disk on first message append).
     pub fn new_session(&self) -> anyhow::Result<SessionTree> {
-        let stamp = now_ms();
         let seq = SESSION_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let id = format!("session-{stamp}-{seq:04x}");
+        // The timestamp is only cosmetic; pid + nanoseconds + a process-local
+        // sequence keeps concurrent processes from selecting the same file in
+        // the same millisecond.
+        let id = format!(
+            "session-{:x}-{:x}-{seq:04x}",
+            now_nanos(),
+            std::process::id()
+        );
         let path = self.path_for(&id)?;
         let mut tree = SessionTree::open(path)?;
         tree.meta.id = id;
+        Ok(tree)
+    }
+
+    /// Create a lazy new session tagged with the workspace it belongs to.
+    pub fn new_session_in(&self, workspace: Option<&Path>) -> anyhow::Result<SessionTree> {
+        let mut tree = self.new_session()?;
+        if let Some(workspace) = workspace {
+            let workspace = normalized_workspace_path(workspace).display().to_string();
+            tree.update_meta(|meta| meta.workspace = Some(workspace))?;
+        }
         Ok(tree)
     }
 
@@ -574,27 +741,60 @@ impl SessionStore {
         SessionTree::open(path)
     }
 
+    /// Open an existing session read-only (no write handle is taken).
+    pub fn open_readonly(&self, id: &str) -> anyhow::Result<SessionTree> {
+        let path = self.path_for(id)?;
+        anyhow::ensure!(path.exists(), "session `{id}` not found");
+        SessionTree::open_readonly(path)
+    }
+
+    /// Open a session and require it to belong to `workspace`.
+    ///
+    /// `None` is the ephemeral workspace. Sessions written by older versions
+    /// without workspace metadata are treated as ephemeral.
+    pub fn open_for_workspace(
+        &self,
+        id: &str,
+        workspace: Option<&Path>,
+    ) -> anyhow::Result<SessionTree> {
+        let tree = self.open(id)?;
+        anyhow::ensure!(
+            tree.meta().parent.is_none(),
+            "open child `{id}` through its parent"
+        );
+        anyhow::ensure!(
+            session_workspace_matches(tree.meta().workspace.as_deref(), workspace),
+            "session `{id}` belongs to a different workspace"
+        );
+        Ok(tree)
+    }
+
     /// List persisted sessions sorted by most recently updated first.
     pub fn list(&self) -> anyhow::Result<Vec<SessionSummary>> {
-        if !self.dir.exists() {
-            return Ok(Vec::new());
-        }
+        self.list_matching(|_| true)
+    }
+
+    fn list_matching(
+        &self,
+        include: impl Fn(&SessionMeta) -> bool,
+    ) -> anyhow::Result<Vec<SessionSummary>> {
         let mut summaries = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
+        if self.dir.exists() {
+            for entry in std::fs::read_dir(&self.dir)? {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Ok(tree) = SessionTree::open_readonly(&path) else {
+                    continue;
+                };
+                if include(tree.meta()) {
+                    summaries.push(tree.summary());
+                }
             }
-            let Ok(tree) = SessionTree::open_readonly(&path) else {
-                continue;
-            };
-            if tree.is_empty() && tree.meta().title.is_empty() {
-                continue;
-            }
-            summaries.push(tree.summary());
         }
         summaries.sort_by(|a, b| {
             b.updated_at_ms
@@ -604,17 +804,74 @@ impl SessionStore {
         Ok(summaries)
     }
 
+    /// List sessions belonging to one workspace.
+    ///
+    /// Session files remain in the single global store, but callers only see
+    /// the branch that applies to their current tool workspace. `None` means
+    /// the ephemeral workspace.
+    pub fn list_for_workspace(
+        &self,
+        workspace: Option<&Path>,
+    ) -> anyhow::Result<Vec<SessionSummary>> {
+        self.list_matching(|meta| {
+            meta.parent.is_none() && session_workspace_matches(meta.workspace.as_deref(), workspace)
+        })
+    }
+
     pub fn latest(&self) -> anyhow::Result<Option<SessionSummary>> {
         Ok(self.list()?.into_iter().next())
     }
 
+    pub fn latest_for_workspace(
+        &self,
+        workspace: Option<&Path>,
+    ) -> anyhow::Result<Option<SessionSummary>> {
+        Ok(self.list_for_workspace(workspace)?.into_iter().next())
+    }
+
     pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
-        let path = self.path_for(id)?;
-        if !path.exists() {
-            return Ok(false);
+        let mut targets = BTreeSet::from([id.to_string()]);
+        if self.dir.exists() {
+            let mut children: Vec<(String, Option<String>)> = Vec::new();
+            for entry in std::fs::read_dir(&self.dir)? {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                if let Ok(tree) = SessionTree::open_readonly(&path) {
+                    children.push((tree.id().to_string(), tree.meta().parent.clone()));
+                }
+            }
+            loop {
+                let before = targets.len();
+                for (candidate, parent) in &children {
+                    if parent
+                        .as_deref()
+                        .is_some_and(|parent| targets.contains(parent))
+                    {
+                        targets.insert(candidate.clone());
+                    }
+                }
+                if targets.len() == before {
+                    break;
+                }
+            }
         }
-        std::fs::remove_file(path)?;
-        Ok(true)
+        let mut deleted = false;
+        for target in targets {
+            let path = self.path_for(&target)?;
+            if path.exists() {
+                std::fs::remove_file(path)?;
+                deleted = true;
+            }
+            if self.dir == default_home().join("sessions") {
+                let _ = std::fs::remove_dir_all(default_home().join("artifacts").join(&target));
+            }
+        }
+        Ok(deleted)
     }
 
     pub fn rename(&self, id: &str, title: &str) -> anyhow::Result<SessionSummary> {
@@ -671,10 +928,11 @@ impl SessionStore {
             m.executor = src_meta.executor;
             m.mode = src_meta.mode;
             m.swarm_active = false;
+            m.workspace = src_meta.workspace;
         })?;
 
         for node in chain {
-            let new_id = forked.append(node.message)?;
+            let new_id = forked.append_with_model(node.message, node.model)?;
             if let Some(ckpt) = source.checkpoint_for(&node.id) {
                 let mut cloned_ckpt = ckpt.clone();
                 cloned_ckpt.user_node_id = new_id;
@@ -682,6 +940,20 @@ impl SessionStore {
             }
         }
         Ok(forked)
+    }
+}
+
+fn normalized_workspace_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn session_workspace_matches(recorded: Option<&str>, current: Option<&Path>) -> bool {
+    match (recorded.filter(|s| !s.trim().is_empty()), current) {
+        (None, None) => true,
+        (Some(recorded), Some(current)) => {
+            normalized_workspace_path(Path::new(recorded)) == normalized_workspace_path(current)
+        }
+        _ => false,
     }
 }
 
@@ -756,6 +1028,7 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orchestrator::ModelSpec;
     use myriad_wire::Message;
 
     #[test]
@@ -832,7 +1105,7 @@ mod tests {
     #[test]
     fn lazy_session_skips_disk_until_first_write() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::for_workspace(dir.path());
+        let store = SessionStore::new(dir.path().join("sessions"));
         let mut tree = store.new_session().unwrap();
         let path = tree.path().unwrap().to_path_buf();
         assert!(!path.exists());
@@ -845,7 +1118,7 @@ mod tests {
     #[test]
     fn session_store_list_rename_delete() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::for_workspace(dir.path());
+        let store = SessionStore::new(dir.path().join("sessions"));
         let mut s1 = store.new_session().unwrap();
         let id1 = s1.id().to_string();
         s1.append(Message::user("first task")).unwrap();
@@ -870,13 +1143,13 @@ mod tests {
     #[test]
     fn meta_persists_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::for_workspace(dir.path());
+        let store = SessionStore::new(dir.path().join("sessions"));
         let mut tree = store.new_session().unwrap();
         let id = tree.id().to_string();
         tree.update_meta(|m| {
             m.orch_enabled = true;
-            m.planner = Some("claude-opus-4-6".into());
-            m.executor = Some("deepseek-chat".into());
+            m.planner = Some(ModelSpec::new("claude-opus-4-6"));
+            m.executor = Some(ModelSpec::new("deepseek-chat"));
             m.swarm_active = true;
         })
         .unwrap();
@@ -885,8 +1158,14 @@ mod tests {
 
         let reopened = store.open(&id).unwrap();
         assert!(reopened.meta().orch_enabled);
-        assert_eq!(reopened.meta().planner.as_deref(), Some("claude-opus-4-6"));
-        assert_eq!(reopened.meta().executor.as_deref(), Some("deepseek-chat"));
+        assert_eq!(
+            reopened.meta().planner.as_ref().map(|s| s.model.as_str()),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(
+            reopened.meta().executor.as_ref().map(|s| s.model.as_str()),
+            Some("deepseek-chat")
+        );
         assert!(reopened.meta().swarm_active);
         assert_eq!(reopened.meta().title, "audit auth");
     }
@@ -908,11 +1187,11 @@ mod tests {
     #[test]
     fn fork_clone_creates_independent_session_up_to_node() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::for_workspace(dir.path());
+        let store = SessionStore::new(dir.path().join("sessions"));
         let mut src = store.new_session().unwrap();
         src.update_meta(|m| {
             m.orch_enabled = true;
-            m.planner = Some("claude-opus-4-6".into());
+            m.planner = Some(ModelSpec::new("claude-opus-4-6"));
         })
         .unwrap();
         let u1 = src.append(Message::user("first turn")).unwrap();
@@ -929,9 +1208,80 @@ mod tests {
     }
 
     #[test]
+    fn workspace_is_recorded_in_meta_and_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let workspace = dir.path().join("project");
+        let mut tree = store.new_session_in(Some(&workspace)).unwrap();
+        let id = tree.id().to_string();
+        tree.append(Message::user("do work")).unwrap();
+        drop(tree);
+
+        let summary = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap();
+        assert_eq!(
+            summary.workspace.as_deref(),
+            Some(workspace.display().to_string().as_str())
+        );
+        let reopened = store.open(&id).unwrap();
+        assert_eq!(reopened.meta().workspace, summary.workspace);
+    }
+
+    #[test]
+    fn ephemeral_workspaces_are_unique_and_carry_the_pid() {
+        let first = ephemeral_workspace();
+        let second = ephemeral_workspace();
+        assert_ne!(first, second);
+        let pid = std::process::id().to_string();
+        for dir in [&first, &second] {
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            assert!(name.starts_with("myriad-"), "{name}");
+            assert!(name.contains(&pid), "{name} must contain pid {pid}");
+            assert!(dir.is_dir());
+        }
+    }
+
+    #[test]
+    fn global_store_is_under_myriad_home() {
+        let store = SessionStore::global();
+        assert_eq!(store.dir(), default_home().join("sessions"));
+    }
+
+    #[test]
+    fn workspace_session_is_flushed_and_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let workspace = dir.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut tree = store.new_session_in(Some(&workspace)).unwrap();
+        let id = tree.id().to_string();
+        tree.flush_meta().unwrap();
+        assert!(store.path_for(&id).unwrap().exists());
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(store.list_for_workspace(Some(&workspace)).unwrap().len(), 1);
+        assert!(store.list_for_workspace(None).unwrap().is_empty());
+        assert!(store.open_for_workspace(&id, Some(&workspace)).is_ok());
+        assert!(store.open_for_workspace(&id, None).is_err());
+
+        let mut child = store.new_session().unwrap();
+        child
+            .update_meta(|meta| meta.parent = Some(id.clone()))
+            .unwrap();
+        child.append(Message::user("follow up")).unwrap();
+        assert_eq!(store.list().unwrap().len(), 2);
+        assert!(store.latest_for_workspace(None).unwrap().is_none());
+        assert!(store.open_for_workspace(child.id(), None).is_err());
+        assert!(store.open_readonly(child.id()).is_ok());
+    }
+
+    #[test]
     fn checkpoints_persist_and_expose_user_turns() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::for_workspace(dir.path());
+        let store = SessionStore::new(dir.path().join("sessions"));
         let mut tree = store.new_session().unwrap();
         let sid = tree.id().to_string();
         let u1 = tree.append(Message::user("edit main.rs")).unwrap();
@@ -943,6 +1293,7 @@ mod tests {
                 rel_path: "src/main.rs".into(),
                 backup: None,
             }],
+            ..TurnCheckpoint::default()
         })
         .unwrap();
         drop(tree);

@@ -17,39 +17,102 @@ pub mod ui;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use myriad_core::compaction::CompactionIndex;
 use myriad_core::config::{Config, ProviderConfig};
 use myriad_core::optimizer::{OrchestratorMetrics, PromptFrictionLog};
 use myriad_core::orchestrator::Orchestrator;
 use myriad_core::prompt::{AgentDef, discover_primary_agents};
 use myriad_core::session::SessionStore;
+use myriad_core::subagent::{
+    BackgroundEventNotifier, BackgroundNotifier, BackgroundSubagentEvent,
+    BackgroundSubagentNotification,
+};
 use myriad_core::vault::CredentialVault;
 use myriad_swarm::{PlaybookStore, SwarmMonitor};
-use myriad_wire::ModelInfo;
 use myriad_wire::resilience::Resilience;
+use myriad_wire::{Message, ModelInfo};
 use serde::Serialize;
+use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 
 pub use api::{TurnReport, dispatch, route, run_turn};
 pub use http::{Request, Response};
 pub use swarm::{DaemonClient, DaemonError};
 
+const MAX_EVENT_LOG: usize = 4000;
+
+/// Process-wide fan-out for every browser-visible Web event.
+pub struct EventBus {
+    next_seq: AtomicU64,
+    log: std::sync::Mutex<VecDeque<(u64, Value)>>,
+    tx: tokio::sync::broadcast::Sender<Value>,
+}
+
+impl EventBus {
+    fn new() -> Self {
+        let (tx, _) = tokio::sync::broadcast::channel(1024);
+        Self {
+            next_seq: AtomicU64::new(1),
+            log: std::sync::Mutex::new(VecDeque::new()),
+            tx,
+        }
+    }
+
+    pub fn emit(&self, kind: &str, data: Value) -> u64 {
+        // Publish in cursor order even when several child agents emit at once.
+        let mut log = self.log.lock().unwrap();
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let mut event = match data {
+            Value::Object(object) => Value::Object(object),
+            other => serde_json::json!({ "data": other }),
+        };
+        let object = event.as_object_mut().expect("event object");
+        object.insert("seq".into(), serde_json::json!(seq));
+        object.insert("kind".into(), serde_json::json!(kind));
+        log.push_back((seq, event.clone()));
+        while log.len() > MAX_EVENT_LOG {
+            log.pop_front();
+        }
+        let _ = self.tx.send(event);
+        seq
+    }
+
+    pub fn subscribe(&self, since: u64) -> (Vec<Value>, tokio::sync::broadcast::Receiver<Value>) {
+        let rx = self.tx.subscribe();
+        let backlog = self
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(seq, _)| *seq >= since)
+            .map(|(_, event)| event.clone())
+            .collect();
+        (backlog, rx)
+    }
+}
+
 /// Shared state behind `myriad web`.
 pub struct WebState {
     pub workspace: PathBuf,
+    /// Workspace used to scope persisted sessions (`None` for ephemeral sessions).
+    pub session_workspace: Option<PathBuf>,
     pub socket_path: PathBuf,
     pub config: Config,
     pub provider_config: Option<ProviderConfig>,
     pub resilience: Resilience,
     pub catalog: Vec<ModelInfo>,
+    /// Single-flight guard for the background `/models` catalog refresh:
+    /// while a fetch is in flight, further stale responses must not spawn
+    /// duplicate fetches.
+    pub catalog_refreshing: Arc<AtomicBool>,
     pub store: SessionStore,
     pub agents: Vec<AgentDef>,
     pub active_agent: usize,
-    pub compaction: CompactionIndex,
     pub metrics: OrchestratorMetrics,
     pub friction: PromptFrictionLog,
     pub playbook: PlaybookStore,
@@ -62,6 +125,12 @@ pub struct WebState {
     pub swarm_monitor: Arc<std::sync::Mutex<Option<SwarmMonitor>>>,
     /// Cancellation watch channel for interrupting in-flight turns.
     pub cancel_tx: watch::Sender<u64>,
+    pub background_notifier: BackgroundNotifier,
+    pub background_notifications:
+        Arc<Mutex<mpsc::UnboundedReceiver<BackgroundSubagentNotification>>>,
+    pub background_event_notifier: BackgroundEventNotifier,
+    pub background_events: Arc<Mutex<mpsc::UnboundedReceiver<BackgroundSubagentEvent>>>,
+    pub events: Arc<EventBus>,
     /// Whether `myriad web` attached to a running `myriadd` agent daemon.
     pub daemon_attached: bool,
     /// Credential vault directory override (`None` = `~/.config/myriad`).
@@ -77,20 +146,33 @@ impl WebState {
     ) -> Self {
         let workspace = workspace.into();
         let socket_path = Config::default_socket_path();
-        let playbook = PlaybookStore::open(workspace.join(".myriad/playbook.jsonl"))
-            .unwrap_or_else(|_| PlaybookStore::in_memory());
-        let store = SessionStore::for_workspace(&workspace);
+        let playbook =
+            PlaybookStore::open(myriad_core::session::default_home().join("playbook.jsonl"))
+                .unwrap_or_else(|_| PlaybookStore::in_memory());
+        let store = SessionStore::global();
         let agents = discover_primary_agents(&workspace);
         let config = Config::load_default().unwrap_or_default();
         let (cancel_tx, _) = watch::channel(0u64);
+        let (background_tx, background_rx) =
+            mpsc::unbounded_channel::<BackgroundSubagentNotification>();
+        let (background_event_tx, background_event_rx) =
+            mpsc::unbounded_channel::<BackgroundSubagentEvent>();
+        let background_notifier: BackgroundNotifier = Arc::new(move |notification| {
+            let _ = background_tx.send(notification);
+        });
+        let background_event_notifier: BackgroundEventNotifier = Arc::new(move |event| {
+            let _ = background_event_tx.send(event);
+        });
         let snapshot = OrchSnapshot::of(orchestrator.as_ref());
         Self {
-            workspace,
+            workspace: workspace.clone(),
+            session_workspace: Some(workspace),
             socket_path,
             config,
             provider_config,
             resilience,
             catalog: Vec::new(),
+            catalog_refreshing: Arc::new(AtomicBool::new(false)),
             store,
             agents,
             active_agent: 0,
@@ -98,8 +180,12 @@ impl WebState {
             orch_snapshot: Arc::new(std::sync::Mutex::new(snapshot)),
             swarm_monitor: Arc::new(std::sync::Mutex::new(None)),
             cancel_tx,
+            background_notifier,
+            background_notifications: Arc::new(Mutex::new(background_rx)),
+            background_event_notifier,
+            background_events: Arc::new(Mutex::new(background_event_rx)),
+            events: Arc::new(EventBus::new()),
             daemon_attached: false,
-            compaction: CompactionIndex::new(),
             metrics: OrchestratorMetrics::default(),
             friction: PromptFrictionLog::new(),
             playbook,
@@ -109,6 +195,36 @@ impl WebState {
 
     pub fn with_config(mut self, config: Config) -> Self {
         self.config = config;
+        self
+    }
+
+    pub fn with_session_store(mut self, store: SessionStore) -> Self {
+        self.store = store;
+        self
+    }
+
+    pub fn with_session_workspace(mut self, workspace: Option<PathBuf>) -> Self {
+        self.session_workspace = workspace;
+        self
+    }
+
+    pub fn with_background_notifications(
+        mut self,
+        notifier: BackgroundNotifier,
+        receiver: mpsc::UnboundedReceiver<BackgroundSubagentNotification>,
+    ) -> Self {
+        self.background_notifier = notifier;
+        self.background_notifications = Arc::new(Mutex::new(receiver));
+        self
+    }
+
+    pub fn with_background_events(
+        mut self,
+        notifier: BackgroundEventNotifier,
+        receiver: mpsc::UnboundedReceiver<BackgroundSubagentEvent>,
+    ) -> Self {
+        self.background_event_notifier = notifier;
+        self.background_events = Arc::new(Mutex::new(receiver));
         self
     }
 
@@ -159,6 +275,15 @@ impl WebState {
             .orch_snapshot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot;
+        self.emit_status(false);
+    }
+
+    pub fn emit_status(&self, busy: bool) {
+        let mut value = serde_json::to_value(self.cached_snapshot()).unwrap_or(Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("busy".into(), Value::Bool(busy));
+        }
+        self.events.emit("status", value);
     }
 }
 
@@ -169,11 +294,20 @@ pub struct OrchSnapshot {
     pub orch_enabled: bool,
     pub mode: String,
     pub planner: String,
+    #[serde(default)]
+    pub planner_provider: Option<String>,
+    pub planner_effort: Option<String>,
     pub executor: String,
+    #[serde(default)]
+    pub executor_provider: Option<String>,
+    pub executor_effort: Option<String>,
     pub steps: usize,
     pub max_steps: usize,
     pub max_consecutive_failures: usize,
     pub model: String,
+    #[serde(default)]
+    pub model_provider: Option<String>,
+    pub model_effort: Option<String>,
     pub session_id: String,
     pub session_title: String,
     pub messages: usize,
@@ -189,11 +323,17 @@ impl Default for OrchSnapshot {
             orch_enabled: false,
             mode: "offline".into(),
             planner: "-".into(),
+            planner_provider: None,
+            planner_effort: None,
             executor: "-".into(),
+            executor_provider: None,
+            executor_effort: None,
             steps: 0,
             max_steps: 0,
             max_consecutive_failures: 0,
             model: "-".into(),
+            model_provider: None,
+            model_effort: None,
             session_id: String::new(),
             session_title: String::new(),
             messages: 0,
@@ -211,16 +351,27 @@ impl OrchSnapshot {
         };
         let agent = orchestrator.agent();
         let summary = agent.session().summary();
+        let model_provider = orchestrator
+            .active_slot()
+            .read()
+            .ok()
+            .and_then(|s| s.provider_name.clone());
         Self {
             configured: true,
             orch_enabled: orchestrator.is_enabled(),
             mode: orchestrator.mode().to_string(),
-            planner: orchestrator.planner_slot().display_label(),
-            executor: orchestrator.executor_slot().display_label(),
+            planner: orchestrator.planner_slot().model.clone(),
+            planner_provider: orchestrator.planner_slot().provider_name.clone(),
+            planner_effort: orchestrator.planner_slot().reasoning_effort.clone(),
+            executor: orchestrator.executor_slot().model.clone(),
+            executor_provider: orchestrator.executor_slot().provider_name.clone(),
+            executor_effort: orchestrator.executor_slot().reasoning_effort.clone(),
             steps: orchestrator.steps(),
             max_steps: orchestrator.guardrails().max_steps,
             max_consecutive_failures: orchestrator.guardrails().max_consecutive_failures,
             model: agent.model().to_string(),
+            model_provider,
+            model_effort: agent.reasoning_effort().map(str::to_string),
             session_id: agent.session_id().to_string(),
             session_title: summary.title,
             messages: agent.history().len(),
@@ -294,6 +445,9 @@ pub async fn serve_listener(
     listener: TcpListener,
     state: Arc<Mutex<WebState>>,
 ) -> anyhow::Result<()> {
+    tokio::spawn(background_notification_worker(Arc::clone(&state)));
+    tokio::spawn(background_event_worker(Arc::clone(&state)));
+    tokio::spawn(swarm_event_worker(Arc::clone(&state)));
     loop {
         let (stream, _) = listener.accept().await?;
         let state = Arc::clone(&state);
@@ -303,7 +457,205 @@ pub async fn serve_listener(
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<WebState>>) -> anyhow::Result<()> {
+async fn swarm_event_worker(state: Arc<Mutex<WebState>>) {
+    let mut last: Option<myriad_swarm::SwarmSnapshot> = None;
+    let mut daemon_cursor = 0u64;
+    let mut daemon_event_cursor = 0u64;
+    let mut daemon_event_session = String::new();
+    let mut last_daemon = String::new();
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(150));
+    loop {
+        ticker.tick().await;
+        let (monitor, events, daemon, daemon_session) = {
+            let guard = state.lock().await;
+            (
+                guard
+                    .swarm_monitor
+                    .lock()
+                    .ok()
+                    .and_then(|monitor| monitor.clone()),
+                Arc::clone(&guard.events),
+                guard
+                    .daemon_attached
+                    .then(|| DaemonClient::new(guard.socket_path.clone())),
+                guard.cached_snapshot().session_id,
+            )
+        };
+        if let Some(snapshot) = monitor.map(|monitor| monitor.snapshot()) {
+            if last.as_ref() != Some(&snapshot) {
+                last = Some(snapshot.clone());
+                events.emit(
+                    "swarm",
+                    serde_json::json!({
+                        "source": "in-process",
+                        "snapshot": snapshot,
+                    }),
+                );
+            }
+        }
+        if let Some(client) = daemon {
+            let snapshot = client.snapshot(daemon_cursor).await;
+            daemon_cursor = snapshot
+                .get("cursor")
+                .and_then(Value::as_u64)
+                .unwrap_or(daemon_cursor);
+            let signature = snapshot.to_string();
+            if signature != last_daemon {
+                last_daemon = signature;
+                events.emit(
+                    "swarm",
+                    serde_json::json!({
+                        "source": "daemon",
+                        "snapshot": snapshot,
+                    }),
+                );
+            }
+            if !daemon_session.is_empty() {
+                if daemon_event_session != daemon_session {
+                    daemon_event_session = daemon_session.clone();
+                    daemon_event_cursor = 0;
+                }
+                if let Ok(events_value) = client
+                    .call(
+                        "session.events",
+                        serde_json::json!({
+                            "session_id": daemon_session,
+                            "since": daemon_event_cursor,
+                        }),
+                    )
+                    .await
+                {
+                    daemon_event_cursor = events_value
+                        .get("next")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(daemon_event_cursor);
+                    if let Some(items) = events_value.get("events").and_then(Value::as_array) {
+                        let first = daemon_event_cursor.saturating_sub(items.len() as u64);
+                        for (offset, event) in items.iter().enumerate() {
+                            events.emit(
+                                "daemon_turn",
+                                serde_json::json!({
+                                    "session_id": daemon_session,
+                                    "daemon_seq": first + offset as u64,
+                                    "event": event,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn background_event_worker(state: Arc<Mutex<WebState>>) {
+    let (receiver, events) = {
+        let guard = state.lock().await;
+        (
+            Arc::clone(&guard.background_events),
+            Arc::clone(&guard.events),
+        )
+    };
+    loop {
+        let event = {
+            let mut rx = receiver.lock().await;
+            let Some(event) = rx.recv().await else {
+                break;
+            };
+            event
+        };
+        events.emit(
+            "turn",
+            serde_json::json!({
+                "session_id": event.parent_session,
+                "event": myriad_core::stream::TurnEvent::Subagent {
+                    id: event.subagent_id,
+                    role: event.role,
+                    event: Box::new(event.event),
+                },
+            }),
+        );
+    }
+}
+
+async fn background_notification_worker(state: Arc<Mutex<WebState>>) {
+    let receiver = {
+        let guard = state.lock().await;
+        Arc::clone(&guard.background_notifications)
+    };
+    loop {
+        let notification = {
+            let mut rx = receiver.lock().await;
+            let Some(notification) = rx.recv().await else {
+                break;
+            };
+            notification
+        };
+        let (current_session, store) = {
+            let guard = state.lock().await;
+            (guard.cached_snapshot().session_id, guard.store.clone())
+        };
+        let prompt = notification.parent_prompt();
+        if notification.parent_session != current_session {
+            if let Ok(mut tree) = store.open(&notification.parent_session) {
+                let _ = tree.append(Message::user(prompt));
+            }
+            continue;
+        }
+        let event_bus = {
+            let guard = state.lock().await;
+            Arc::clone(&guard.events)
+        };
+        event_bus.emit(
+            "background_notice",
+            serde_json::json!({
+                "session_id": notification.parent_session,
+                "subagent_id": notification.subagent_id,
+                "role": notification.role,
+                "model": notification.model,
+                "ok": notification.result.is_ok(),
+            }),
+        );
+        loop {
+            let orchestrator = {
+                let guard = state.lock().await;
+                Arc::clone(&guard.orchestrator)
+            };
+            if orchestrator.try_lock().is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        let (current_session, initial_cancel) = {
+            let guard = state.lock().await;
+            (
+                guard.cached_snapshot().session_id,
+                *guard.cancel_tx.borrow(),
+            )
+        };
+        if current_session != notification.parent_session {
+            if let Ok(mut tree) = store.open(&notification.parent_session) {
+                let _ = tree.append(Message::user(prompt));
+            }
+            continue;
+        }
+        let mut sink = |event: myriad_core::stream::TurnEvent| {
+            event_bus.emit(
+                "background_turn",
+                serde_json::json!({
+                    "session_id": notification.parent_session,
+                    "event": event,
+                }),
+            );
+        };
+        let _ = api::run_turn(&state, &prompt, initial_cancel, &mut sink).await;
+    }
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    state: Arc<Mutex<WebState>>,
+) -> anyhow::Result<()> {
     let request = match http::read_request(&mut stream).await {
         Ok(Some(request)) => request,
         Ok(None) => return Ok(()),

@@ -93,11 +93,12 @@ const KIND_BADGE = {
 
 const state = {
   status: null,
+  lastUsage: null,
   models: [],
   modelsError: null,
+  modelsRefetchScheduled: false,
   modelFilter: '',
   pickerTarget: 'active',
-  effort: '',
   swarm: { connected: false, source: 'daemon', socket: '', error: null, tasks: [], counts: {}, ready: [], events: [], cursor: 0 },
   workerLogs: {},
   selectedWorker: null,
@@ -106,12 +107,23 @@ const state = {
   sessions: { configured: false, session_id: null, title: '', cursor: null, nodes: [], branches: [], sessions: [], transcript: [] },
   hydratedSessionId: null,
   optimize: null,
+  sessionDiff: null,
+  sessionDiffError: null,
+  sessionDiffEpoch: 0,
   tab: 'swarm',
   busy: false,
+  activeTurn: null,
+  remoteTurn: null,
+  children: new Map(),
+  daemonSeq: -1,
   abortController: null,
+  turnEpoch: 0,
+  cancelFallback: 0,
   paneKey: '',
   slashIndex: 0,
   slashMatches: [],
+  eventSource: null,
+  lastEventSeq: 0,
 };
 
 const HERO_CHIPS = [
@@ -166,6 +178,20 @@ function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/**
+ * Canonical cache hit rate, identical to the kernel's
+ * `Usage::cache_hit_rate()`: hits over `max(input_tokens, hits)`, and only
+ * when the provider reported any cache activity. Returns null otherwise.
+ */
+function cacheHitRate(usage) {
+  if (!usage) return null;
+  const hit = Number(usage.cache_read_tokens || 0);
+  const write = Number(usage.cache_write_tokens || 0);
+  if (hit === 0 && write === 0) return null;
+  const total = Math.max(Number(usage.input_tokens || 0), hit);
+  return total > 0 ? hit / total : null;
 }
 
 function formatCount(value) {
@@ -512,6 +538,11 @@ function renderTitlebar() {
   if (usedEl) usedEl.textContent = formatCount(ctxUsed);
   const limitEl = $('#ctx-limit');
   if (limitEl) limitEl.textContent = ctxLimit > 0 ? formatCount(ctxLimit) : 'unknown';
+  const cacheEl = $('#ctx-cache');
+  if (cacheEl) {
+    const rate = cacheHitRate(state.lastUsage);
+    cacheEl.textContent = rate === null ? '—' : `${Math.round(rate * 100)}%`;
+  }
   const modelEl = $('#ctx-model');
   if (modelEl) {
     const label = status?.orch_enabled
@@ -523,8 +554,8 @@ function renderTitlebar() {
     modelEl.title = label || 'none';
   }
 
-  $('#btn-send').hidden = state.busy;
-  $('#btn-stop').hidden = !state.busy;
+  $('#btn-send').hidden = false;
+  $('#btn-stop').hidden = !(state.busy || status?.busy);
 
   const orchOn = Boolean(status?.orch_enabled);
   const orchBtn = $('#btn-orch');
@@ -624,6 +655,29 @@ async function setMode(mode) {
   }
 }
 
+/** Provider recorded for the currently targeted slot, when the server sent one. */
+function targetProvider() {
+  return state.pickerTarget === 'planner'
+    ? state.status?.planner_provider || null
+    : state.pickerTarget === 'executor'
+      ? state.status?.executor_provider || null
+      : state.status?.model_provider || null;
+}
+
+/**
+ * Structured model spec for the orchestrator setters: `{provider?, model,
+ * reasoning_effort?}`. The provider travels as its own field (never encoded
+ * into the model id) and is only included when requested and recorded.
+ */
+function slotSpec(model, effort = '', preserveProvider = false) {
+  const provider = preserveProvider ? targetProvider() : null;
+  return {
+    ...(provider ? { provider } : {}),
+    model,
+    ...(effort ? { reasoning_effort: effort } : {}),
+  };
+}
+
 /** Slot-aware payload for the orchestrator model setters. */
 function modelBody(spec) {
   return state.pickerTarget === 'planner'
@@ -636,14 +690,14 @@ function modelBody(spec) {
 async function setModel(id) {
   // Carrying the effort over is only valid if the new model lists that level;
   // otherwise the spec would demand a budget the provider does not support.
-  const previous = splitSpec(targetSpec()).effort;
+  const previous = targetEffort();
   const keep = previous && effortsFor(id).includes(previous) ? previous : '';
-  const spec = keep ? `${id}:${keep}` : id;
+  const payload = slotSpec(id, keep, false);
   try {
-    const result = await api.orch(modelBody(spec));
-    toast(result?.message || `model → ${spec}`, 'ok');
-    state.effort = keep;
+    const result = await api.orch(modelBody(payload));
+    toast(result?.message || `model → ${id}${keep ? ` (${keep})` : ''}`, 'ok');
     await Promise.all([refreshStatus(), refreshSessions()]);
+    renderModelList();
   } catch (error) {
     reportError(error);
   }
@@ -672,6 +726,8 @@ function openModelPicker(refresh, target = null) {
     state.modelFilter = '';
     const filterEl = $('#model-filter');
     if (filterEl) filterEl.value = '';
+    // One stale-catalog retry is allowed per picker open.
+    state.modelsRefetchScheduled = false;
     syncPickerMeta();
     renderModelList();
     filterEl?.focus();
@@ -757,35 +813,44 @@ function syncPickerMeta() {
   renderEffortRow();
 }
 
-// Reasoning effort is part of the model spec (`id:effort`), and the catalog
+// Reasoning effort is a separate field from the model id, and the catalog
 // carries the levels each model actually exposes. A model that advertises no
 // reasoning gets no effort row at all.
 //
-// The vocabulary has to match `ModelSpec::parse` in myriad-core exactly
-// (`off | low | medium | high | max`), because that is the only set the
-// `id:effort` suffix survives. Catalogs also advertise gateway-only levels
-// (`none`, `minimal`, `xhigh`); offering those would emit a spec the backend
-// reads as a plain model id, so they are dropped instead of sent.
-const SUPPORTED_EFFORTS = ['off', 'low', 'medium', 'high', 'max'];
+// Levels come only from the live catalog for the selected model. An effort
+// the model does not advertise is dropped to the provider default by the
+// kernel (no nearest-level clamp is invented).
 const EFFORT_LABELS = {
   off: 'Off',
+  none: 'None',
+  minimal: 'Min',
   low: 'Low',
   medium: 'Med',
   high: 'High',
+  xhigh: 'XHigh',
   max: 'Max',
 };
 
-/** Split `model:effort` (and `provider/model:effort`) into its two halves. */
-function splitSpec(spec) {
-  const raw = String(spec || '').trim();
-  const match = /^(.*?):(off|low|medium|high|max)$/i.exec(raw);
-  return match
-    ? { model: match[1], effort: match[2].toLowerCase() }
-    : { model: raw, effort: '' };
+/**
+ * Open vocabulary: lowercase, de-duplicated, preserving catalog order.
+ * A gateway-added future level (`ultra`) must render as-is; only malformed
+ * tokens are dropped.
+ */
+function normalizeEfforts(efforts) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of efforts || []) {
+    const effort = String(raw).trim().toLowerCase();
+    if (/^[a-z0-9][a-z0-9_.-]{0,31}$/.test(effort) && !seen.has(effort)) {
+      seen.add(effort);
+      out.push(effort);
+    }
+  }
+  return out;
 }
 
-/** The spec string the picker is currently pointed at. */
-function targetSpec() {
+/** Model id the picker is currently pointed at. */
+function targetModel() {
   return state.pickerTarget === 'planner'
     ? state.status?.planner
     : state.pickerTarget === 'executor'
@@ -793,21 +858,29 @@ function targetSpec() {
       : state.status?.model;
 }
 
-/** Levels advertised by a model id (spec suffix ignored), in catalog order. */
-function effortsFor(spec) {
-  const { model } = splitSpec(spec);
+/** Effort currently applied to the targeted slot (empty means auto). */
+function targetEffort() {
+  const effort =
+    state.pickerTarget === 'planner'
+      ? state.status?.planner_effort
+      : state.pickerTarget === 'executor'
+        ? state.status?.executor_effort
+        : state.status?.model_effort;
+  return effort || '';
+}
+
+/** Levels advertised by a model id, in catalog order. */
+function effortsFor(model) {
   const entry = state.models.find((item) => item.id === model);
-  return (entry?.reasoning_efforts || [])
-    .map((effort) => String(effort).toLowerCase())
-    .filter((effort) => SUPPORTED_EFFORTS.includes(effort));
+  return entry ? normalizeEfforts(entry.reasoning_efforts) : [];
 }
 
 function renderEffortRow() {
   const row = $('#effort-row');
   if (!row) return;
-  const spec = targetSpec();
-  const levels = effortsFor(spec);
-  const active = splitSpec(spec).effort;
+  const model = targetModel();
+  const levels = effortsFor(model);
+  const active = targetEffort();
   // No capabilities → no knob. Hiding is the honest state; a greyed ladder
   // would imply the model has levels it does not accept.
   row.hidden = levels.length === 0;
@@ -841,16 +914,15 @@ function renderEffortRow() {
   }
 }
 
-/** Apply `model:effort` to whichever slot the picker targets. */
+/** Apply an effort level to whichever slot the picker targets. */
 async function applyEffort(level) {
-  const { model } = splitSpec(targetSpec());
+  const model = targetModel();
   if (!model || model === '-') return;
-  const next = level ? `${model}:${level}` : model;
+  const payload = slotSpec(model, level, true);
   try {
-    const result = await api.orch(modelBody(next));
+    const result = await api.orch(modelBody(payload));
     toast(result?.message || `effort → ${level || 'auto'}`, 'ok');
     await Promise.all([refreshStatus(), refreshSessions()]);
-    state.effort = level;
     renderEffortRow();
     renderModelList();
   } catch (error) {
@@ -861,7 +933,7 @@ async function applyEffort(level) {
 function renderModelList() {
   const list = $('#model-list');
   const filter = state.modelFilter.toLowerCase();
-  const current = targetSpec();
+  const current = targetModel();
   const models = state.models.filter((model) =>
     !filter ||
     model.id.toLowerCase().includes(filter) ||
@@ -880,11 +952,11 @@ function renderModelList() {
   } else {
     list.replaceChildren(
       ...models.map((model) => {
-        const active = Boolean(current && current.startsWith(model.id));
+        const active = Boolean(current && current === model.id);
         const detail = [model.name || model.owned_by, model.recommended_api]
           .filter(Boolean)
           .join(' · ');
-        const effort = active ? splitSpec(current).effort : '';
+        const effort = active ? targetEffort() : '';
         return h(
           'button',
           {
@@ -931,6 +1003,15 @@ async function loadModels() {
     const data = await api.models();
     state.models = data.models || [];
     state.modelsError = data.error || null;
+    // A stale response means the server is refreshing its catalog in the
+    // background: schedule exactly one delayed re-fetch to pick up the
+    // fresh effort ladders (re-armed on each picker open).
+    if (data.stale && !state.modelsRefetchScheduled) {
+      state.modelsRefetchScheduled = true;
+      setTimeout(() => {
+        void loadModels();
+      }, 1500);
+    }
   } catch (error) {
     state.models = [];
     state.modelsError = error.message;
@@ -1092,6 +1173,10 @@ function renderInspector() {
   if (state.tab === 'swarm') renderSwarmPane(task, rebuilt);
   else if (state.tab === 'board') renderBoardPane();
   else if (state.tab === 'context') renderContextPane();
+  else if (state.tab === 'review') {
+    renderReviewPane(rebuilt);
+    if (rebuilt || (!state.sessionDiff && !state.sessionDiffError)) refreshSessionDiff();
+  }
 }
 
 function workerHeader(task) {
@@ -1524,7 +1609,7 @@ function renderContextPane() {
       }, [
         h('div', { class: 'field-row' }, [
           h('input', { type: 'number', name: 'start', min: '0', value: '0', 'aria-label': 'start index' }),
-          h('input', { type: 'number', name: 'end', min: '0', value: String(Math.max((compaction.total_messages ?? 1) - 1, 0)), 'aria-label': 'end index' }),
+          h('input', { type: 'number', name: 'end', min: '0', value: String(Math.max((compaction.visible_messages ?? 1) - 1, 0)), 'aria-label': 'end index' }),
         ]),
         h('input', { type: 'text', name: 'summary', placeholder: 'Summary shown in place of the range' }),
         h('button', { class: 'btn small primary', type: 'submit', text: 'Fold messages' }),
@@ -1553,6 +1638,86 @@ function renderContextPane() {
 
   pane.replaceChildren(...nodes);
   pane.scrollTop = scroll;
+}
+
+let reviewSig = null;
+
+function renderReviewPane(force = false) {
+  const pane = $('#pane-review');
+  if (!pane) return;
+  const data = state.sessionDiff;
+  const error = state.sessionDiffError;
+  const sig = JSON.stringify([data?.session_id, data?.stat, data?.diff?.length, error]);
+  if (!force && sig === reviewSig && pane.firstChild) return;
+  reviewSig = sig;
+
+  if (error) {
+    pane.replaceChildren(
+      card('Session Review', [
+        h('div', { class: 'diff-empty', text: error }),
+        h('button', { class: 'btn small', type: 'button', text: 'Retry', onclick: () => refreshSessionDiff() }),
+      ]),
+    );
+    return;
+  }
+  if (!data) {
+    pane.replaceChildren(card('Session Review', [h('div', { class: 'diff-empty', text: 'Loading session diff…' })]));
+    return;
+  }
+
+  const files = data.files || [];
+  const head = h('div', { class: 'card-head' }, [
+    h('h3', { text: 'Session Review' }),
+    h('span', { class: 'meta', text: data.stat || '' }),
+    h('button', {
+      class: 'btn small ghost',
+      type: 'button',
+      text: 'Refresh',
+      onclick: () => refreshSessionDiff(),
+    }),
+  ]);
+
+  const fileList = files.length
+    ? h('div', { class: 'list review-files' }, files.map((file) =>
+        h('div', { class: 'item' }, [
+          h('i', { class: `dot-status ${file.status === 'deleted' ? 'err' : file.status === 'added' ? 'merged' : 'waiting'}` }),
+          h('div', { class: 'stack' }, [
+            h('span', { class: 'title', text: file.path }),
+            h('span', { class: 'sub', text: `${file.status || 'modified'} · ${data.source === 'git_tree' ? 'session git tree' : 'file checkpoints'}` }),
+          ]),
+          h('span', { class: 'meta' }, [
+            h('span', { class: 'add', text: `+${file.added}` }),
+            ' ',
+            h('span', { class: 'del', text: `−${file.removed}` }),
+          ]),
+        ]),
+      ))
+    : h('div', { class: 'empty', text: 'No workspace changes recorded in this session yet.' });
+
+  pane.replaceChildren(
+    h('div', { class: 'card' }, [head, fileList]),
+    data.diff
+      ? h('div', { class: 'card' }, [
+          h('div', { class: 'card-head' }, [h('h3', { text: 'Total Diff' })]),
+          h('div', { class: 'review-diff', html: renderDiff(data.diff) }),
+        ])
+      : h('div', { class: 'card' }, [h('div', { class: 'diff-empty', text: 'Nothing to review.' })]),
+  );
+}
+
+async function refreshSessionDiff() {
+  const epoch = ++state.sessionDiffEpoch;
+  try {
+    const diff = await api.sessionDiff();
+    if (epoch !== state.sessionDiffEpoch) return;
+    state.sessionDiff = diff;
+    state.sessionDiffError = null;
+  } catch (error) {
+    if (epoch !== state.sessionDiffEpoch) return;
+    state.sessionDiffError =
+      error.status === 409 ? 'A turn is in progress; the review panel refreshes when it finishes.' : error.message;
+  }
+  renderReviewPane(true);
 }
 
 function renderOptimizeModal() {
@@ -1673,17 +1838,19 @@ function attachRevertButton(msgEl, nodeId) {
 
 function attachForkButton(turnEl, targetNodeId) {
   if (!turnEl || !targetNodeId || $('.turn-actions', turnEl)) return;
-  turnEl.append(
-    h('div', { class: 'turn-actions' }, [
-      h('button', {
-        class: 'msg-act-btn',
-        type: 'button',
-        title: 'Fork from this answer into a new independent session',
-        text: 'Fork',
-        onclick: () => forkCloneSession(targetNodeId),
-      }),
-    ]),
-  );
+  const actions = h('div', { class: 'turn-actions' }, [
+    h('button', {
+      class: 'msg-act-btn',
+      type: 'button',
+      title: 'Fork from this answer into a new independent session',
+      text: 'Fork',
+      onclick: () => forkCloneSession(targetNodeId),
+    }),
+  ]);
+  // Fork belongs to a top-level model answer, never nested child text or tool output.
+  const answers = $$(':scope > .turn-block.md', turnEl).filter((el) => el.textContent.trim());
+  const anchor = answers[answers.length - 1];
+  if (anchor) anchor.insertAdjacentElement('afterend', actions);
 }
 
 function createTurn() {
@@ -1854,6 +2021,39 @@ function appendToolFinished(turn, event) {
   pinToBottom();
 }
 
+function childGroup(item, children = [], open = false) {
+  const body = h('div', { class: 'subagent-body' }, children);
+  const label = h('span', { class: 'summary' });
+  const details = h('details', { class: 'subagent', open }, [
+    h('summary', {}, [h('span', { class: 'badge run', text: 'subagent' }), label]),
+    body,
+    h('button', {
+      class: 'btn small', type: 'button', text: 'Continue subagent',
+      onclick: () => continueSubagent(item.id),
+    }),
+  ]);
+  const sub = { el: body, details, tools: new Map(), nested: true, label, role: item.role, id: item.id };
+  updateChildLabel(sub, item);
+  state.children.set(item.id, sub);
+  return sub;
+}
+
+function updateChildLabel(sub, event) {
+  const model = event.model ? ` · ${event.model}${event.reasoning_effort ? ` (${event.reasoning_effort})` : ''}` : '';
+  sub.label.textContent = `${sub.role || 'agent'}${model} · ${sub.id}`;
+}
+
+/** Render a child subagent's streamed events inside its own collapsible group. */
+function appendSubagentEvent(turn, event) {
+  let sub = state.children.get(event.id);
+  if (!sub) {
+    sub = childGroup(event, [], true);
+    turn.el.append(sub.details);
+  }
+  handleTurnEvent(sub, event.event || {});
+  pinToBottom();
+}
+
 function appendPlanCard(turn, event, readonly = false) {
   const plan = event.arguments?.plan ?? '';
   const headChildren = [
@@ -1899,15 +2099,35 @@ function finalizeTurn(turn, event) {
     if (block.el.tagName === 'DETAILS' && !block.touched) block.el.open = false;
   }
   const usage = turn.usage;
-  turn.el.append(
-    h('div', { class: 'turn-foot' }, [
-      h('span', { text: `stop: ${event.stop_reason}` }),
-      usage
-        ? h('span', { text: `${formatCount(usage.input_tokens)} in · ${formatCount(usage.output_tokens)} out` })
-        : null,
-    ]),
-  );
+  const foot = [h('span', { text: `stop: ${event.stop_reason}` })];
+  if (event.model) {
+    const label = event.reasoning_effort
+      ? `${event.model} (${event.reasoning_effort})`
+      : event.model;
+    foot.push(h('span', { class: 'meta', text: label }));
+  }
+  if (usage) {
+    foot.push(
+      h('span', {
+        text: `${formatCount(usage.input_tokens)} in · ${formatCount(usage.output_tokens)} out`,
+      }),
+    );
+    const elapsed = Number(usage.elapsed_ms || 0);
+    const output = Number(usage.output_tokens || 0);
+    if (elapsed > 0 && output > 0) {
+      foot.push(h('span', { text: `${(output / (elapsed / 1000)).toFixed(1)} tok/s` }));
+    }
+    const rate = cacheHitRate(usage);
+    if (rate !== null) {
+      foot.push(h('span', { text: `cache ${Math.round(rate * 100)}%` }));
+    }
+  }
+  turn.el.append(h('div', { class: 'turn-foot' }, foot));
   pinToBottom();
+  if (turn.nested) {
+    if (event.model) updateChildLabel(turn, event);
+    return;
+  }
   // The log itself is silent on rebuild; say one line about the turn instead of
   // making the screen reader walk the whole transcript again.
   const live = $('#sr-live');
@@ -1919,6 +2139,8 @@ function finalizeTurn(turn, event) {
 }
 
 function renderTranscript(items) {
+  state.children.clear();
+  state.remoteTurn = null;
   if (!items || !items.length) {
     showHero();
     return;
@@ -1929,15 +2151,16 @@ function renderTranscript(items) {
   let currentTurnMeta = null;
   let turn = null;
   for (const item of items) {
-    if (item.type === 'user') {
+    if (item.type === 'user' || item.type === 'notification') {
       if (turn && currentTurnMeta) {
-        attachForkButton(turn, currentTurnMeta.reply_node_id || currentTurnMeta.node_id);
+        attachForkButton(turn, currentTurnMeta.reply_node_id);
       }
       turn = null;
       currentTurnMeta = turns[userTurnIdx] || null;
       userTurnIdx += 1;
-      const msgEl = h('div', { class: 'msg user' }, [h('div', { class: 'bubble', text: item.text })]);
-      if (currentTurnMeta?.node_id) {
+      const notice = item.type === 'notification';
+      const msgEl = h('div', { class: notice ? 'msg notice' : 'msg user' }, [h('div', { class: 'bubble', text: item.text })]);
+      if (!notice && currentTurnMeta?.node_id) {
         attachRevertButton(msgEl, currentTurnMeta.node_id);
       }
       nodes.push(msgEl);
@@ -1955,6 +2178,22 @@ function renderTranscript(items) {
       turn.append(details);
     } else if (item.type === 'assistant') {
       turn.append(h('div', { class: 'turn-block md', html: renderMarkdown(item.text) }));
+    } else if (item.type === 'turn_footer') {
+      turn.append(h('div', { class: 'turn-foot' }, [h('span', { class: 'meta', text: item.text })]));
+    } else if (item.type === 'subagent') {
+      const childNodes = (item.items || []).map((sub) => {
+        if (sub.type === 'assistant') {
+          return h('div', { class: 'turn-block md', html: renderMarkdown(sub.text) });
+        }
+        if (sub.type === 'thinking') return h('pre', { text: sub.text });
+        if (sub.type === 'tool') {
+          // Historical tool calls inside a subagent group render as full
+          // tool cards (diff / error state), exactly like top-level tools.
+          return createToolCard(sub, sub.is_error ? 'error' : 'ok').card;
+        }
+        return h('div', { class: 'meta', text: sub.preview || sub.summary || sub.name || sub.text || '' });
+      });
+      turn.append(childGroup(item, childNodes).details);
     } else if (item.type === 'tool') {
       const entry = createToolCard(item, item.is_error ? 'error' : 'ok');
       turn.append(entry.card);
@@ -1964,7 +2203,7 @@ function renderTranscript(items) {
     }
   }
   if (turn && currentTurnMeta) {
-    attachForkButton(turn, currentTurnMeta.reply_node_id || currentTurnMeta.node_id);
+    attachForkButton(turn, currentTurnMeta.reply_node_id);
   }
   $('#transcript').replaceChildren(...nodes);
   scrollToBottom();
@@ -1984,15 +2223,18 @@ function handleTurnEvent(turn, event) {
     case 'tool_finished':
       appendToolFinished(turn, event);
       break;
+    case 'subagent':
+      appendSubagentEvent(turn, event);
+      break;
     case 'mode':
+      if (turn.nested) break;
       if (state.status) state.status.mode = event.mode;
       renderTitlebar();
       break;
     case 'usage':
       turn.usage = event;
-      if (state.status) {
-        state.status.total_tokens = (state.status.total_tokens || 0) + event.input_tokens + event.output_tokens;
-      }
+      if (turn.nested) break;
+      state.lastUsage = event;
       renderTitlebar();
       break;
     case 'done':
@@ -2000,38 +2242,150 @@ function handleTurnEvent(turn, event) {
       break;
     case 'error':
       appendTurnError(turn, event.message);
-      toast(event.message, 'error');
+      if (!turn.nested) toast(event.message, 'error');
       break;
     default:
       break;
   }
 }
 
+function handleGlobalEvent(payload) {
+  const seq = Number(payload?.seq || 0);
+  if (seq && seq <= state.lastEventSeq) return;
+  if (seq) state.lastEventSeq = seq;
+  if (payload.session_id && payload.session_id !== (state.hydratedSessionId || state.status?.session_id)) return;
+  if (payload.kind === 'status') {
+    state.status = { ...(state.status || {}), ...payload, busy: payload.busy ?? state.status?.busy };
+    renderTitlebar();
+    renderVault();
+    return;
+  }
+  if (payload.kind === 'swarm') {
+    refreshSwarm();
+    return;
+  }
+  if (payload.kind === 'daemon_turn') {
+    if (payload.daemon_seq <= state.daemonSeq || state.activeTurn) return;
+    state.daemonSeq = payload.daemon_seq;
+  }
+  if (['turn', 'daemon_turn'].includes(payload.kind) && payload.event?.type === 'subagent') {
+    const child = state.children.get(payload.event.id);
+    appendSubagentEvent(child || state.activeTurn || state.remoteTurn || createTurn(), payload.event);
+    return;
+  }
+  if (payload.kind === 'background_notice') {
+    state.remoteTurn = createTurn();
+    state.remoteTurn.el.append(
+      h('div', { class: 'msg notice' }, [
+        h('div', {
+          class: 'bubble',
+          text: `${payload.subagent_id} ${payload.ok ? 'finished' : 'failed'} · waking parent agent`,
+        }),
+      ]),
+    );
+    return;
+  }
+  if (payload.kind === 'background_turn') {
+    const turn = state.remoteTurn || createTurn();
+    state.remoteTurn = turn;
+    handleTurnEvent(turn, payload.event || {});
+    if (['done', 'error'].includes(payload.event?.type)) {
+      state.remoteTurn = null;
+      refreshStatus();
+      refreshSessions(true);
+      if (state.tab === 'review') refreshSessionDiff();
+      refreshSwarm();
+    }
+    return;
+  }
+  if (payload.kind === 'turn') {
+    const turn = state.activeTurn || state.remoteTurn || createTurn();
+    if (!state.activeTurn) state.remoteTurn = turn;
+    handleTurnEvent(turn, payload.event || {});
+    if (!state.activeTurn && ['done', 'error'].includes(payload.event?.type)) {
+      state.remoteTurn = null;
+    }
+    return;
+  }
+  if (payload.kind === 'daemon_turn') {
+    if (state.activeTurn) return;
+    const turn = state.remoteTurn || createTurn();
+    state.remoteTurn = turn;
+    handleTurnEvent(turn, payload.event || {});
+    if (['done', 'error'].includes(payload.event?.type)) {
+      state.remoteTurn = null;
+      refreshStatus();
+      refreshSessions(true);
+      if (state.tab === 'review') refreshSessionDiff();
+    }
+  }
+}
+
+function connectGlobalEvents() {
+  state.eventSource?.close();
+  const source = new EventSource(`/api/events?since=${state.lastEventSeq ? state.lastEventSeq + 1 : 0}`);
+  state.eventSource = source;
+  source.onmessage = (message) => {
+    try {
+      handleGlobalEvent(JSON.parse(message.data));
+    } catch (error) {
+      console.warn('ignoring malformed global event', message.data, error);
+    }
+  };
+  source.onerror = () => {
+    source.close();
+    if (state.eventSource === source) {
+      setTimeout(connectGlobalEvents, 1000);
+    }
+  };
+}
+
 async function sendMessage(text) {
-  if (state.busy) return;
+  const interrupt = state.busy || state.status?.busy === true;
+  const epoch = ++state.turnEpoch;
+  clearTimeout(state.cancelFallback);
+  state.cancelFallback = 0;
+  const previousNode = state.sessions.turns?.at(-1)?.node_id;
   state.busy = true;
   const controller = new AbortController();
   state.abortController = controller;
   renderTitlebar();
-  $('#btn-send').disabled = true;
+  $('#btn-send').disabled = false;
   const msgEl = appendUserMessage(text);
   const turn = createTurn();
+  state.activeTurn = turn;
+  if (interrupt) toast('Interrupting the active turn and inserting your message…', 'info');
   try {
-    await streamTurn(text, (event) => handleTurnEvent(turn, event), controller.signal);
+    await streamTurn(
+      text,
+      (event) => {
+        if (event.daemon_seq != null) state.daemonSeq = Math.max(state.daemonSeq, event.daemon_seq);
+        if (epoch === state.turnEpoch) handleTurnEvent(turn, event);
+      },
+      controller.signal,
+      interrupt,
+    );
   } catch (error) {
-    if (error?.name !== 'AbortError') {
+    if (epoch === state.turnEpoch && error?.name !== 'AbortError') {
       appendTurnError(turn, error.message || String(error));
       toast(error.message || String(error), 'error');
     }
   } finally {
+    if (epoch !== state.turnEpoch) return;
+    state.activeTurn = null;
+    if (state.cancelFallback) {
+      clearTimeout(state.cancelFallback);
+      state.cancelFallback = 0;
+    }
     state.busy = false;
     state.abortController = null;
-    $('#btn-send').disabled = false;
     await Promise.all([refreshStatus(), refreshSessions(), refreshSwarm()]);
+    if (state.tab === 'review') await refreshSessionDiff();
+    if (epoch !== state.turnEpoch) return;
     const latestTurn = (state.sessions.turns || []).at(-1);
-    if (latestTurn?.node_id) {
+    if (latestTurn?.node_id && latestTurn.node_id !== previousNode) {
       attachRevertButton(msgEl, latestTurn.node_id);
-      attachForkButton(turn.el, latestTurn.reply_node_id || latestTurn.node_id);
+      attachForkButton(turn.el, latestTurn.reply_node_id);
     }
     if (state.tab === 'context') refreshOptimize();
     renderTitlebar();
@@ -2039,12 +2393,19 @@ async function sendMessage(text) {
 }
 
 async function cancelTurn() {
-  if (!state.busy) return;
+  if (!state.busy && !state.status?.busy) return;
+  const controller = state.abortController;
   try {
     await api.chatCancel();
   } catch {}
-  state.abortController?.abort();
-  toast('Turn interrupted', 'info');
+  if (!controller || controller !== state.abortController) return;
+  toast('Interrupt requested; waiting for the turn to checkpoint…', 'info');
+  if (!state.cancelFallback) {
+    state.cancelFallback = window.setTimeout(() => {
+      state.cancelFallback = 0;
+      controller.abort();
+    }, 5000);
+  }
 }
 
 async function approvePlan() {
@@ -2129,10 +2490,6 @@ function applySlash(entry) {
 async function submit() {
   const text = input.value.trim();
   if (!text) return;
-  if (state.busy) {
-    toast('A turn is still streaming — stop or wait for it to finish', 'info');
-    return;
-  }
   const [head, ...rest] = text.split(/\s+/);
   const argument = rest.join(' ').trim();
   const entry = SLASH_COMMANDS.find((command) => command.cmd === head);
@@ -2217,32 +2574,45 @@ async function workerAction(id, action, body = {}) {
   renderInspector();
 }
 
+function noteSession(id) {
+  if (!id || state.hydratedSessionId === id) return false;
+  state.hydratedSessionId = id;
+  state.daemonSeq = -1;
+  state.remoteTurn = null;
+  state.children.clear();
+  invalidateReview();
+  return true;
+}
+
+function invalidateReview() {
+  state.sessionDiff = null;
+  state.sessionDiffError = null;
+  state.sessionDiffEpoch += 1;
+}
+
 async function applySessionState(
   data,
   { resetSwarm = false, hydrate = true, refreshInspectorNow = false } = {},
 ) {
+  sessionsRequest += 1;
   state.sessions = data;
-  if (hydrate && data.session_id) {
-    state.hydratedSessionId = data.session_id;
-  }
+  state.lastUsage = data.last_usage ?? null;
+  if (!hydrate || !noteSession(data.session_id)) invalidateReview();
   if (resetSwarm) {
     state.selectedWorker = null;
     state.workerLogs = {};
     state.workerDiff = '';
     state.workerDiffError = null;
   }
-  if (data.transcript && data.transcript.length) {
-    renderTranscript(data.transcript);
-  } else {
-    showHero();
-  }
+  renderTranscript(data.transcript);
+  renderTitlebar();
   if (resetSwarm) {
     await Promise.all([refreshStatus(), refreshSwarm()]);
   } else {
     await refreshStatus();
   }
   renderSessions();
-  if (refreshInspectorNow) renderInspector();
+  if (refreshInspectorNow || state.tab === 'review') renderInspector();
 }
 
 async function newSession() {
@@ -2290,9 +2660,7 @@ async function deleteSession(sessionId) {
     const data = await api.sessionDelete(sessionId);
     if (data.sessions) state.sessions.sessions = data.sessions;
     if (data.session_id && data.session_id !== state.hydratedSessionId) {
-      state.sessions.session_id = data.session_id;
-      state.hydratedSessionId = data.session_id;
-      renderTranscript(data.transcript || []);
+      await refreshSessions();
     }
     await refreshStatus();
     renderSessions();
@@ -2308,6 +2676,24 @@ async function resumeBranch(nodeId) {
     await applySessionState(data, { hydrate: false, refreshInspectorNow: true });
     toast('Branch resumed', 'ok');
   } catch (error) {
+    reportError(error);
+  }
+}
+
+async function continueSubagent(id) {
+  const task = window.prompt(`Follow-up for subagent ${id}:`);
+  if (!task?.trim()) return;
+  const child = state.children.get(id);
+  const msg = h('div', { class: 'msg user' }, [h('div', { class: 'bubble', text: task.trim() })]);
+  if (child) {
+    child.details.open = true;
+    child.el.append(msg);
+  }
+  try {
+    await api.subagentContinue(id, task.trim());
+    toast(`Follow-up sent to subagent ${id}`, 'ok');
+  } catch (error) {
+    msg.remove();
     reportError(error);
   }
 }
@@ -2352,8 +2738,9 @@ async function unrevertLast() {
 async function clearSession() {
   try {
     await api.clearSession();
-    showHero();
-    await refreshSessions();
+    invalidateReview();
+    await refreshSessions(true);
+    if (state.tab === 'review') renderInspector();
     renderTitlebar();
     toast('Session cleared', 'ok');
   } catch (error) {
@@ -2372,7 +2759,7 @@ async function removeKey(provider) {
 }
 
 async function compactOldest() {
-  const total = state.sessions.nodes.length;
+  const total = Number(state.optimize?.compaction?.visible_messages ?? state.sessions.nodes.length);
   if (total < 2) return toast('Nothing to fold yet', 'info');
   const end = Math.max(Math.floor(total / 2) - 1, 0);
   return foldRange(0, end, `Folded the first ${end + 1} messages from the hub`);
@@ -2412,7 +2799,11 @@ async function refreshStatus() {
   if (statusInFlight) return;
   statusInFlight = true;
   try {
+    const wasBusy = state.status?.busy === true;
     state.status = await api.status();
+    if (wasBusy && state.status?.busy !== true && state.tab === 'review' && state.sessionDiffError) {
+      refreshSessionDiff();
+    }
     renderTitlebar();
     renderVault();
   } catch (error) {
@@ -2422,19 +2813,18 @@ async function refreshStatus() {
   }
 }
 
-async function refreshSessions() {
+let sessionsRequest = 0;
+async function refreshSessions(replay = false) {
+  const request = ++sessionsRequest;
   try {
     const data = await api.sessions();
+    if (request !== sessionsRequest || state.busy) return;
     state.sessions = data;
-    if (
-      data.configured &&
-      data.session_id &&
-      state.hydratedSessionId !== data.session_id
-    ) {
-      state.hydratedSessionId = data.session_id;
-      if (data.transcript && data.transcript.length) {
-        renderTranscript(data.transcript);
-      }
+    state.lastUsage = data.last_usage ?? null;
+    if (data.configured && data.session_id) {
+      const changed = noteSession(data.session_id);
+      if (changed || replay) renderTranscript(data.transcript);
+      if (changed && state.tab === 'review') renderInspector();
     }
   } catch (error) {
     if (error.status !== 409) reportError(error);
@@ -2789,8 +3179,14 @@ async function boot() {
   renderVault();
   renderInspector();
   await refreshStatus();
-  await Promise.all([refreshSessions(), refreshSwarm(), loadModels(), refreshOptimize()]);
+  state.lastEventSeq = (state.status?.event_cursor || 1) - 1;
+  await refreshSessions();
+  connectGlobalEvents();
+  await Promise.all([refreshSwarm(), loadModels(), refreshOptimize()]);
   setInterval(refreshStatus, 4000);
+  setInterval(() => {
+    if (!state.busy) refreshSessions();
+  }, 4000);
   setInterval(() => {
     refreshSwarm();
     if (state.selectedWorker && state.tab === 'swarm') {

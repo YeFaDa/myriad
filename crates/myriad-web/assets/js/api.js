@@ -49,7 +49,9 @@ export const api = {
   sessionResume: (sessionId) => post('/api/session/resume', { session_id: sessionId }),
   sessionRename: (sessionId, title) => post('/api/session/rename', { session_id: sessionId, title }),
   sessionDelete: (sessionId) => post('/api/session/delete', { session_id: sessionId }),
+  sessionDiff: () => request('/api/session/diff'),
   chatCancel: () => post('/api/chat/cancel', {}),
+  subagentContinue: (id, task) => post('/api/subagent/continue', { id, task }),
 
   swarmSnapshot: (since = 0) => request(`/api/swarm/snapshot?since=${since}`),
   taskAdd: (id, title, deps = []) => post('/api/swarm/task', { id, title, deps }),
@@ -86,11 +88,11 @@ function dispatchFrame(frame, onEvent) {
  * single `data: {json TurnEvent}` line. Frames are decoded incrementally so
  * partial TCP reads never split an event, and CRLF boundaries are normalized.
  */
-export async function streamTurn(message, onEvent, signal) {
+export async function streamTurn(message, onEvent, signal, interrupt = false) {
   const response = await fetch('/api/chat/stream', {
     method: 'POST',
     headers: JSON_HEADERS,
-    body: JSON.stringify({ message }),
+    body: JSON.stringify({ message, interrupt }),
     signal,
   });
 

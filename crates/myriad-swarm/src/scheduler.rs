@@ -46,6 +46,12 @@ impl SchedulePolicy {
 pub struct ScheduleReport {
     pub merged: Vec<TaskId>,
     pub failed: Vec<TaskId>,
+    /// Tasks that never became ready: a dependency failed permanently, is
+    /// missing from the graph, or is part of a cycle. They are neither
+    /// merged nor failed — reporting only the first two would silently
+    /// present an incomplete DAG as finished.
+    #[serde(default)]
+    pub blocked: Vec<TaskId>,
     pub attempts: BTreeMap<TaskId, u32>,
 }
 
@@ -133,9 +139,20 @@ impl Scheduler {
             }
         }
 
+        // Whatever is left unmerged and unfailed is blocked (failed dep,
+        // missing dep, or cycle): surface it instead of dropping it.
+        let blocked: Vec<TaskId> = graph
+            .tasks()
+            .filter(|task| {
+                task.status != TaskStatus::Merged && !permanently_failed.contains(&task.id)
+            })
+            .map(|task| task.id.clone())
+            .collect();
+
         Ok(ScheduleReport {
             merged,
             failed: permanently_failed,
+            blocked,
             attempts,
         })
     }
@@ -186,8 +203,37 @@ mod tests {
 
         let log = seen.lock().unwrap();
         assert!(
-            log.iter()
-                .any(|(id, attempt, model)| id == "b" && *attempt == 1 && model == "strong-fallback")
+            log.iter().any(|(id, attempt, model)| id == "b"
+                && *attempt == 1
+                && model == "strong-fallback")
         );
+    }
+
+    #[tokio::test]
+    async fn dependents_of_failed_or_missing_tasks_are_reported_blocked() {
+        let mut graph = TaskGraph::new();
+        graph.add("a", "always fails", vec![]);
+        graph.add("b", "depends on a", vec!["a".into()]);
+        graph.add("c", "depends on missing", vec!["ghost".into()]);
+        graph.add("d", "independent", vec![]);
+
+        let scheduler = Scheduler::new(SchedulePolicy {
+            max_concurrency: 2,
+            max_retries: 0,
+            model_ladder: vec!["only-model".into()],
+        });
+        let report = scheduler
+            .run(&mut graph, |id, _attempt, _model| async move {
+                if id == "a" {
+                    anyhow::bail!("boom");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(report.merged, vec!["d"]);
+        assert_eq!(report.failed, vec!["a"]);
+        assert_eq!(report.blocked, vec!["b", "c"]);
     }
 }

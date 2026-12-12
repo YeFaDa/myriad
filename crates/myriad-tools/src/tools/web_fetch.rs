@@ -185,13 +185,20 @@ pub(crate) fn html_to_text(html: &str) -> String {
     while let Some((idx, ch)) = chars.next() {
         if ch == '<' {
             let mut end_idx = idx + ch.len_utf8();
+            let mut terminated = false;
             for (j, c) in chars.by_ref() {
                 end_idx = j + c.len_utf8();
                 if c == '>' {
+                    terminated = true;
                     break;
                 }
             }
-            let tag_inner = &cleaned[idx + 1..end_idx.saturating_sub(1)];
+            if !terminated {
+                // Unterminated tag at EOF: slicing `idx+1..end-1` would
+                // panic or misattribute the tail. Drop it and stop.
+                break;
+            }
+            let tag_inner = &cleaned[idx + 1..end_idx - 1];
             let tag_name = tag_inner
                 .split_whitespace()
                 .next()
@@ -414,12 +421,10 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 pub(crate) fn truncate_utf8(text: &str, max_chars: usize) -> (String, bool) {
-    let mut count = 0usize;
-    for (idx, _) in text.char_indices() {
+    for (count, (idx, _)) in text.char_indices().enumerate() {
         if count == max_chars {
             return (text[..idx].to_string(), true);
         }
-        count += 1;
     }
     (text.to_string(), false)
 }
@@ -429,6 +434,14 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn html_to_text_tolerates_unterminated_tag() {
+        // Trailing '<' with no '>' used to panic slicing idx+1..end-1.
+        assert_eq!(html_to_text("hello <"), "hello");
+        assert_eq!(html_to_text("hello <div class=\"x"), "hello");
+        assert_eq!(html_to_text("<"), "");
+    }
 
     #[test]
     fn html_to_text_strips_scripts_and_decodes_entities() {
@@ -498,9 +511,7 @@ mod tests {
         let tool = WebFetch;
         let ctx = ToolContext::new(".");
 
-        let rejected = tool
-            .run(&ctx, json!({ "url": "file:///etc/passwd" }))
-            .await;
+        let rejected = tool.run(&ctx, json!({ "url": "file:///etc/passwd" })).await;
         assert!(rejected.is_error);
 
         let ok = tool
@@ -511,7 +522,10 @@ mod tests {
         assert!(ok.content.contains("Body"), "{}", ok.content);
 
         let raw = tool
-            .run(&ctx, json!({ "url": format!("http://{addr}/"), "raw": true }))
+            .run(
+                &ctx,
+                json!({ "url": format!("http://{addr}/"), "raw": true }),
+            )
             .await;
         assert!(!raw.is_error, "{}", raw.content);
         assert!(raw.content.contains("<html>"), "{}", raw.content);

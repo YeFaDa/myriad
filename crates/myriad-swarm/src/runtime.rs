@@ -1,7 +1,7 @@
 //! Swarm runtime: concurrent workers in isolated worktrees, wired to the
 //! mailbox (steer/kill) and the board, gated by the verifier before merge.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,24 +17,63 @@ use crate::verifier::{VerificationReport, Verifier};
 use crate::worktree::{Worktree, WorktreePool};
 
 /// Shared, bounded log of a worker's streamed output.
+///
+/// Lines carry a monotonic seq (starting at 1). `since` cursors are seq
+/// values, not retained-vector indices: draining old lines for the bound
+/// must not shift what a client's cursor means (the old index semantics
+/// permanently dropped a segment after the first drain).
 #[derive(Clone, Default)]
-pub struct WorkerLog(Arc<Mutex<Vec<String>>>);
+pub struct WorkerLog(Arc<Mutex<WorkerLogState>>);
+
+#[derive(Default)]
+struct WorkerLogState {
+    lines: Vec<(u64, String)>,
+    /// Seq of the most recently pushed line (0 = nothing pushed yet).
+    last_seq: u64,
+}
 
 impl WorkerLog {
     pub fn push(&self, line: impl Into<String>) {
-        let mut lines = self.0.lock().unwrap();
-        lines.push(line.into());
-        if lines.len() > 2000 {
-            lines.drain(..500);
+        let mut state = self.0.lock().unwrap();
+        state.last_seq += 1;
+        let seq = state.last_seq;
+        state.lines.push((seq, line.into()));
+        if state.lines.len() > 2000 {
+            state.lines.drain(..500);
         }
     }
 
-    pub fn snapshot(&self, since: usize) -> Vec<String> {
-        self.0.lock().unwrap().iter().skip(since).cloned().collect()
+    /// Lines with seq greater than `since` (0 returns everything retained).
+    pub fn snapshot(&self, since: u64) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .lines
+            .iter()
+            .filter(|(seq, _)| *seq > since)
+            .map(|(_, line)| line.clone())
+            .collect()
+    }
+
+    /// Like [`Self::snapshot`], plus the cursor to pass as `since` next time.
+    pub fn snapshot_with_cursor(&self, since: u64) -> (Vec<String>, u64) {
+        let state = self.0.lock().unwrap();
+        let lines = state
+            .lines
+            .iter()
+            .filter(|(seq, _)| *seq > since)
+            .map(|(_, line)| line.clone())
+            .collect();
+        (lines, state.last_seq.max(since))
+    }
+
+    /// Seq of the latest pushed line (0 when empty).
+    pub fn cursor(&self) -> u64 {
+        self.0.lock().unwrap().last_seq
     }
 
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.0.lock().unwrap().lines.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -72,6 +111,7 @@ pub struct SwarmRuntime {
     pool: WorktreePool,
     verifier: Verifier,
     workers: Mutex<HashMap<String, WorkerHandle>>,
+    finished: Arc<Mutex<HashSet<String>>>,
 }
 
 impl SwarmRuntime {
@@ -83,6 +123,7 @@ impl SwarmRuntime {
             pool: WorktreePool::new(repo),
             verifier,
             workers: Mutex::new(HashMap::new()),
+            finished: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -109,6 +150,12 @@ impl SwarmRuntime {
         self.board.delta(since)
     }
 
+    /// Publish to the single shared board (in-place workers included, so
+    /// board seqs stay one monotonic sequence for cursor consumers).
+    pub fn publish_board(&self, kind: &str, task_id: Option<&str>, message: impl Into<String>) {
+        self.board.publish(kind, task_id, message);
+    }
+
     /// Spawn a worker for `task_id` in a fresh worktree.
     pub fn spawn_worker<F, Fut>(
         &self,
@@ -121,11 +168,29 @@ impl SwarmRuntime {
         F: FnOnce(WorkerContext) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<String>> + Send,
     {
-        let worktree = self.pool.create(branch, "HEAD")?;
         let worker_name = format!("worker-{task_id}");
+        // Reserve the task (Running + deps-merged check) *before* creating
+        // the worktree: pool.create force-deletes any existing worktree for
+        // the branch, so creating first and failing the transition here
+        // would destroy a still-running worker's directory. On create
+        // failure, roll the reservation back to Failed so it stays visible.
         {
             let mut graph = self.graph.lock().unwrap();
             graph.transition(task_id, TaskStatus::Running)?;
+        }
+        let worktree = match self.pool.create(branch, "HEAD") {
+            Ok(worktree) => worktree,
+            Err(err) => {
+                let _ = self
+                    .graph
+                    .lock()
+                    .unwrap()
+                    .transition(task_id, TaskStatus::Failed);
+                return Err(err);
+            }
+        };
+        {
+            let mut graph = self.graph.lock().unwrap();
             graph.assign(task_id, &worker_name, worktree.path.display().to_string());
         }
         let inbox = self.mailbox.register(&worker_name);
@@ -151,8 +216,11 @@ impl SwarmRuntime {
             .publish("worker.spawned", Some(task_id), format!("branch {branch}"));
 
         let task_id = task_id.to_string();
+        self.finished.lock().unwrap().remove(&task_id);
+        let task_id_finished = task_id.clone();
+        let finished = Arc::clone(&self.finished);
         Ok(tokio::spawn(async move {
-            worker(WorkerContext {
+            let result = worker(WorkerContext {
                 task_id,
                 worktree,
                 mailbox: inbox,
@@ -161,24 +229,47 @@ impl SwarmRuntime {
                 model: model_rx,
                 log,
             })
-            .await
+            .await;
+            finished.lock().unwrap().insert(task_id_finished);
+            result
         }))
+    }
+
+    pub fn worker_finished(&self, task_id: &str) -> bool {
+        self.finished.lock().unwrap().contains(task_id)
     }
 
     /// Single-point steer of one running worker.
     pub fn steer(&self, task_id: &str, instruction: &str) -> bool {
-        self.mailbox
+        let delivered = self
+            .mailbox
             .steer(&format!("worker-{task_id}"), "lead", instruction)
-            == 1
+            == 1;
+        if delivered {
+            self.board.publish(
+                "mailbox.steer",
+                Some(task_id),
+                format!("steer: {instruction}"),
+            );
+        }
+        delivered
     }
 
     pub fn message(&self, task_id: &str, content: &str) -> bool {
-        self.mailbox.send(
+        let delivered = self.mailbox.send(
             "lead",
             Some(&format!("worker-{task_id}")),
             MessageKind::Message,
             content,
-        ) == 1
+        ) == 1;
+        if delivered {
+            self.board.publish(
+                "mailbox.message",
+                Some(task_id),
+                format!("message: {content}"),
+            );
+        }
+        delivered
     }
 
     /// Pause a worker at its next turn boundary.
@@ -208,12 +299,20 @@ impl SwarmRuntime {
             .is_some_and(|handle| handle.model.send(model.to_string()).is_ok())
     }
 
-    /// Snapshot of a worker's streamed log plus its current model/pause state.
-    pub fn worker_log(&self, task_id: &str, since: usize) -> Option<(Vec<String>, String, bool)> {
+    /// Snapshot of a worker's streamed log plus its current model/pause
+    /// state. `since` is a seq cursor (see [`WorkerLog`]); the returned
+    /// cursor is the one to pass next time.
+    pub fn worker_log(
+        &self,
+        task_id: &str,
+        since: u64,
+    ) -> Option<(Vec<String>, u64, String, bool)> {
         let workers = self.workers.lock().unwrap();
         let handle = workers.get(&format!("worker-{task_id}"))?;
+        let (lines, cursor) = handle.log.snapshot_with_cursor(since);
         Some((
-            handle.log.snapshot(since),
+            lines,
+            cursor,
             handle.model.borrow().clone(),
             *handle.pause.borrow(),
         ))
@@ -403,7 +502,7 @@ mod tests {
         assert!(runtime.set_model("c", "model-2"));
         assert_eq!(handle.await.unwrap().unwrap(), "done");
 
-        let (lines, model, paused) = runtime.worker_log("c", 0).unwrap();
+        let (lines, _cursor, model, paused) = runtime.worker_log("c", 0).unwrap();
         assert!(
             lines.iter().any(|line| line.contains("paused=true")),
             "{lines:?}"
@@ -435,5 +534,32 @@ mod tests {
             .unwrap();
         assert!(runtime.steer("s", "focus on tests"));
         assert_eq!(handle.await.unwrap().unwrap(), "focus on tests");
+    }
+
+    #[test]
+    fn worker_log_seq_cursor_survives_drain() {
+        let log = WorkerLog::default();
+        for i in 1..=2500 {
+            log.push(format!("line-{i}"));
+        }
+        // Bound drained the first 500; seqs of retained lines are 501..=2500.
+        assert_eq!(log.len(), 2000);
+        assert_eq!(log.cursor(), 2500);
+
+        // A cursor taken before the drain still means "after seq N":
+        // the first post-drain poll returns exactly the retained tail
+        // beyond it, and the next cursor resumes without loss or replay.
+        let (lines, cursor) = log.snapshot_with_cursor(2000);
+        assert_eq!(lines.len(), 500);
+        assert_eq!(lines.first().unwrap(), "line-2001");
+        assert_eq!(cursor, 2500);
+
+        let (lines, cursor) = log.snapshot_with_cursor(cursor);
+        assert!(lines.is_empty());
+        assert_eq!(cursor, 2500);
+
+        log.push("line-2501");
+        let (lines, _) = log.snapshot_with_cursor(2500);
+        assert_eq!(lines, vec!["line-2501"]);
     }
 }

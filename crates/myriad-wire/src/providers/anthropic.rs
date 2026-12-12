@@ -111,6 +111,9 @@ impl Provider for Anthropic {
                             Err(WireError::Provider(value.to_string()))?;
                         }
                         Some("message_stop") => {
+                            for ev in state.drain_thinking_blocks() {
+                                yield ev;
+                            }
                             yield state.finish();
                             return;
                         }
@@ -122,6 +125,9 @@ impl Provider for Anthropic {
                     }
                 }
             }
+            for ev in state.drain_thinking_blocks() {
+                yield ev;
+            }
             yield state.finish();
         };
         let resilience = self.resilience.clone();
@@ -132,6 +138,84 @@ impl Provider for Anthropic {
             event
         });
         Ok(Box::pin(stream))
+    }
+}
+
+/// Claude family/version parsed from a model id (e.g. `claude-sonnet-4-6` -> (4, 6)).
+///
+/// Anchored on the family name: the adjacent major[.minor] digits after the
+/// family are parsed, so leading numeric prefixes (`v2-`) and trailing date
+/// suffixes (`-20251001`) are ignored.
+fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let m = model.to_ascii_lowercase();
+    let families = ["opus", "sonnet", "haiku", "fable", "mythos"];
+    let (pos, family) = families
+        .iter()
+        .filter_map(|f| m.find(f).map(|i| (i, *f)))
+        .min_by_key(|(i, _)| *i)?;
+    let rest = m[pos + family.len()..].trim_start_matches(['-', '_', '.']);
+    fn digit_run(s: &str) -> &str {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        &s[..end]
+    }
+    let major_str = digit_run(rest);
+    if major_str.is_empty() || major_str.len() > 3 {
+        return None;
+    }
+    let major: u32 = major_str.parse().ok()?;
+    let after = rest[major_str.len()..].trim_start_matches(['-', '_', '.']);
+    let minor_str = digit_run(after);
+    // A long digit run here is a date suffix (e.g. `-20250514`), not a minor.
+    let minor: u32 = if minor_str.is_empty() || minor_str.len() > 3 {
+        0
+    } else {
+        minor_str.parse().unwrap_or(0)
+    };
+    Some((major, minor))
+}
+
+fn claude_always_thinking(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("fable") || m.contains("mythos")
+}
+
+/// Whether `output_config.effort: "xhigh"` is accepted for this model
+/// (Opus 4.7+, Sonnet 5+, Haiku 5.5+, Fable/Mythos). Sending it to e.g.
+/// Sonnet 4.6 is a 400, so callers omit the field there instead.
+fn claude_supports_xhigh(model: &str) -> bool {
+    if claude_always_thinking(model) {
+        return true;
+    }
+    let m = model.to_ascii_lowercase();
+    let Some((major, minor)) = claude_version(model) else {
+        return false;
+    };
+    if m.contains("opus") {
+        major > 4 || (major == 4 && minor >= 7)
+    } else if m.contains("sonnet") {
+        major >= 5
+    } else if m.contains("haiku") {
+        major > 5 || (major == 5 && minor >= 5)
+    } else {
+        false
+    }
+}
+
+/// Models that reject a non-default `temperature` outright (regardless of
+/// thinking state): the same late-generation set as `xhigh` support.
+fn claude_rejects_temperature(model: &str) -> bool {
+    claude_supports_xhigh(model)
+}
+
+/// Newer Claude families take adaptive thinking + `output_config.effort`;
+/// older ones take an explicit `budget_tokens` (opencode's per-protocol split).
+fn claude_adaptive(model: &str) -> bool {
+    if claude_always_thinking(model) {
+        return true;
+    }
+    match claude_version(model) {
+        Some((major, minor)) => major > 4 || (major == 4 && minor >= 6),
+        None => false,
     }
 }
 
@@ -169,19 +253,51 @@ pub fn build_body(request: &ChatRequest) -> Value {
                 }
             }
             Role::Assistant => {
-                let mut blocks = Vec::new();
-                let text = concat_text(&message.content);
-                if !text.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": text }));
-                }
+                // Emit blocks in their original order: thinking blocks must
+                // precede the tool_use they belong to, and reordering
+                // (collect-all-thinking-first) corrupts interleaved
+                // [thinking, tool, thinking, tool] sequences. Consecutive
+                // text blocks merge into one. Signed blocks round-trip
+                // verbatim; unsigned `Thinking` and empty-signature blocks
+                // are dropped (the API rejects thinking without a
+                // signature); redacted blocks pass through untouched.
+                let mut blocks: Vec<Value> = Vec::new();
                 for block in &message.content {
-                    if let ContentBlock::ToolCall(call) = block {
-                        blocks.push(json!({
-                            "type": "tool_use",
-                            "id": call.id,
-                            "name": call.name,
-                            "input": call.arguments,
-                        }));
+                    match block {
+                        ContentBlock::ThinkingSigned { text, signature }
+                            if !signature.is_empty() =>
+                        {
+                            blocks.push(json!({
+                                "type": "thinking",
+                                "thinking": text,
+                                "signature": signature,
+                            }));
+                        }
+                        ContentBlock::RedactedThinking { data } => {
+                            blocks.push(json!({
+                                "type": "redacted_thinking",
+                                "data": data,
+                            }));
+                        }
+                        ContentBlock::Text(text) if !text.is_empty() => match blocks.last_mut() {
+                            Some(last)
+                                if last.get("type").and_then(Value::as_str) == Some("text") =>
+                            {
+                                let merged =
+                                    format!("{}{text}", last["text"].as_str().unwrap_or(""));
+                                last["text"] = json!(merged);
+                            }
+                            _ => blocks.push(json!({ "type": "text", "text": text })),
+                        },
+                        ContentBlock::ToolCall(call) => {
+                            blocks.push(json!({
+                                "type": "tool_use",
+                                "id": call.id,
+                                "name": call.name,
+                                "input": call.arguments,
+                            }));
+                        }
+                        _ => {}
                     }
                 }
                 if !blocks.is_empty() {
@@ -242,23 +358,92 @@ pub fn build_body(request: &ChatRequest) -> Value {
     if let Some(system) = &request.system {
         body["system"] = json!(system);
     }
-    if let Some(effort) = &request.reasoning_effort
-        && !effort.eq_ignore_ascii_case("off")
-    {
-        let budget = match effort.to_ascii_lowercase().as_str() {
-            "low" => 4096u32,
-            "medium" => 10240,
-            "high" => 24576,
-            "max" => 32768,
-            _ => 10240,
-        };
-        body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
-        let current_max = body["max_tokens"].as_u64().unwrap_or(0) as u32;
-        if current_max <= budget {
-            body["max_tokens"] = json!(budget + 2048);
+    let mut thinking_enabled = false;
+    if let Some(raw_effort) = &request.reasoning_effort {
+        // Empty string is the no-effort default (same as `None`).
+        if !raw_effort.trim().is_empty() {
+            let normalized = crate::normalize_reasoning_effort(raw_effort);
+            let disabled = matches!(normalized.as_deref(), Some("off" | "none"));
+            // Malformed effort (normalize rejected it, e.g. "not a level"):
+            // omit `thinking` entirely and take the provider default, like
+            // the OpenAI/Responses paths. Inventing a medium budget here
+            // would surprise-enable thinking the caller never asked for.
+            // Well-formed unknown levels (Some("ultra")) keep the
+            // catalog-passthrough fallbacks below.
+            let malformed = normalized.is_none();
+            if disabled {
+                if claude_always_thinking(&request.model) {
+                    // Fable/Mythos cannot disable thinking; the closest
+                    // reachable state is adaptive + lowest effort. This
+                    // still thinks (and bills) — there is no off switch.
+                    body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+                    body["output_config"] = json!({ "effort": "low" });
+                    thinking_enabled = true;
+                } else if claude_adaptive(&request.model) {
+                    // Adaptive models default to thinking on when the field
+                    // is omitted, so say so explicitly.
+                    body["thinking"] = json!({ "type": "disabled" });
+                }
+                // Manual-budget models: omitting `thinking` is off.
+            } else if !malformed {
+                let effort = normalized.as_deref().unwrap_or_default();
+                if claude_adaptive(&request.model) {
+                    body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+                    // Anthropic's effort vocabulary is
+                    // low/medium/high/xhigh/max — "minimal" (a cross-provider
+                    // level) maps to its lowest rung, and "xhigh" is gated
+                    // per model family/version. Unknown levels omit the
+                    // field (provider default) rather than sending junk.
+                    let mapped = match effort {
+                        "minimal" => Some("low"),
+                        "low" | "medium" | "high" | "max" => Some(effort),
+                        "xhigh" if claude_supports_xhigh(&request.model) => Some("xhigh"),
+                        _ => None,
+                    };
+                    if let Some(mapped) = mapped {
+                        body["output_config"] = json!({ "effort": mapped });
+                    }
+                } else {
+                    // Manual-budget translation only; the level itself came
+                    // from the live catalog. Known names keep their
+                    // historical budgets and numeric ladders grow
+                    // exponentially by value; well-formed unknown levels
+                    // fall back to a medium budget.
+                    let budget = match effort {
+                        "minimal" => 1024u32,
+                        "low" => 4096,
+                        "medium" => 10240,
+                        "high" => 24576,
+                        "xhigh" => 28672,
+                        "max" => 32768,
+                        _ => match effort.parse::<u32>() {
+                            Ok(0) => 1024,
+                            Ok(1) => 2048,
+                            Ok(2) => 4096,
+                            Ok(3) => 8192,
+                            Ok(4) => 16384,
+                            Ok(_) => 32768,
+                            Err(_) => 10240,
+                        },
+                    };
+                    body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+                    let current_max = body["max_tokens"].as_u64().unwrap_or(0) as u32;
+                    if current_max <= budget {
+                        body["max_tokens"] = json!(budget + 2048);
+                    }
+                }
+                thinking_enabled = true;
+            }
         }
     }
-    if let Some(temperature) = request.temperature {
+    // Anthropic requires temperature=1 when extended thinking is enabled.
+    // Omitting it uses the required default and avoids a provider-side 400.
+    // Late-generation models reject non-default temperature outright,
+    // thinking or not — never send it there.
+    if !thinking_enabled
+        && !claude_rejects_temperature(&request.model)
+        && let Some(temperature) = request.temperature
+    {
         body["temperature"] = json!(temperature);
     }
     if !request.tools.is_empty() {
@@ -304,40 +489,94 @@ fn tool_results(content: &[ContentBlock]) -> Vec<&crate::protocol::ToolResult> {
 #[derive(Debug, Default)]
 pub struct AnthropicState {
     stop_reason: Option<StopReason>,
+    // Keep Anthropic's disjoint counters until the last cumulative update.
     usage: Usage,
     tool_ids: HashMap<u64, String>,
+    /// Per-block-index thinking accumulators (text, signature). Keyed by
+    /// block index so interleaved thinking blocks keep their own signature
+    /// pairing instead of being concatenated into one corrupt string.
+    thinking_blocks: HashMap<u64, (String, String)>,
 }
 
 impl AnthropicState {
+    fn update_usage(&mut self, usage: &Value) {
+        // Deltas may supply only a subset of the cumulative counters.
+        for (name, counter) in [
+            ("input_tokens", &mut self.usage.input_tokens),
+            ("output_tokens", &mut self.usage.output_tokens),
+            ("cache_read_input_tokens", &mut self.usage.cache_read_tokens),
+            (
+                "cache_creation_input_tokens",
+                &mut self.usage.cache_write_tokens,
+            ),
+        ] {
+            if let Some(tokens) = usage.get(name).and_then(Value::as_u64) {
+                *counter = tokens;
+            }
+        }
+    }
+
     /// Translate one streamed event into zero or more events.
     pub fn handle(&mut self, value: &Value) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         match value.get("type").and_then(Value::as_str) {
             Some("message_start") => {
                 if let Some(usage) = value.pointer("/message/usage") {
-                    if let Some(tokens) = usage.get("input_tokens").and_then(Value::as_u64) {
-                        self.usage.input_tokens = tokens;
-                    }
-                    if let Some(tokens) = usage.get("output_tokens").and_then(Value::as_u64) {
-                        self.usage.output_tokens = tokens;
-                    }
+                    self.update_usage(usage);
                 }
             }
             Some("content_block_start") => {
                 let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(block) = value.get("content_block")
-                    && block.get("type").and_then(Value::as_str) == Some("tool_use")
-                {
-                    let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
-                    let name = block
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    self.tool_ids.insert(index, id.to_string());
-                    events.push(StreamEvent::ToolCallStart {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                    });
+                if let Some(block) = value.get("content_block") {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("tool_use") => {
+                            let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            self.tool_ids.insert(index, id.to_string());
+                            events.push(StreamEvent::ToolCallStart {
+                                id: id.to_string(),
+                                name: name.to_string(),
+                            });
+                        }
+                        Some("thinking") => {
+                            let initial = block
+                                .get("thinking")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let signature =
+                                block["signature"].as_str().unwrap_or_default().to_owned();
+                            if !initial.is_empty() {
+                                events.push(StreamEvent::ThinkingDelta {
+                                    text: initial.clone(),
+                                });
+                            }
+                            if !signature.is_empty() {
+                                events.push(StreamEvent::ThinkingSignature {
+                                    signature: signature.clone(),
+                                });
+                            }
+                            self.thinking_blocks.insert(index, (initial, signature));
+                        }
+                        Some("redacted_thinking") => {
+                            let data = block
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            events.push(StreamEvent::RedactedThinking { data });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("content_block_stop") => {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                if let Some((text, signature)) = self.thinking_blocks.remove(&index) {
+                    events.push(StreamEvent::ThinkingBlockComplete { text, signature });
                 }
             }
             Some("content_block_delta") => {
@@ -358,9 +597,26 @@ impl AnthropicState {
                                 .get("thinking")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
+                            if let Some(slot) = self.thinking_blocks.get_mut(&index) {
+                                slot.0.push_str(text);
+                            }
                             events.push(StreamEvent::ThinkingDelta {
                                 text: text.to_string(),
                             });
+                        }
+                        Some("signature_delta") => {
+                            let signature = delta
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if let Some(slot) = self.thinking_blocks.get_mut(&index) {
+                                slot.1.push_str(signature);
+                            }
+                            if !signature.is_empty() {
+                                events.push(StreamEvent::ThinkingSignature {
+                                    signature: signature.to_string(),
+                                });
+                            }
                         }
                         Some("input_json_delta") => {
                             let id = self.tool_ids.get(&index).cloned().unwrap_or_default();
@@ -386,11 +642,8 @@ impl AnthropicState {
                         other => StopReason::Other(other.to_string()),
                     });
                 }
-                if let Some(tokens) = value
-                    .pointer("/usage/output_tokens")
-                    .and_then(Value::as_u64)
-                {
-                    self.usage.output_tokens = tokens;
+                if let Some(usage) = value.get("usage") {
+                    self.update_usage(usage);
                 }
             }
             _ => {}
@@ -398,11 +651,29 @@ impl AnthropicState {
         events
     }
 
+    /// Flush any thinking blocks that never saw `content_block_stop`
+    /// (truncated streams), in block-index order.
+    pub fn drain_thinking_blocks(&mut self) -> Vec<StreamEvent> {
+        let mut indices: Vec<u64> = self.thinking_blocks.keys().copied().collect();
+        indices.sort_unstable();
+        indices
+            .into_iter()
+            .filter_map(|index| self.thinking_blocks.remove(&index))
+            .map(|(text, signature)| StreamEvent::ThinkingBlockComplete { text, signature })
+            .collect()
+    }
+
     /// Terminal event summarising the turn.
     pub fn finish(&mut self) -> StreamEvent {
+        let mut usage = std::mem::take(&mut self.usage);
+        // Normalize the final snapshot to the inclusive prompt size once.
+        usage.input_tokens = usage
+            .input_tokens
+            .saturating_add(usage.cache_read_tokens)
+            .saturating_add(usage.cache_write_tokens);
         StreamEvent::Done {
             stop_reason: self.stop_reason.take().unwrap_or(StopReason::EndTurn),
-            usage: std::mem::take(&mut self.usage),
+            usage,
         }
     }
 }
@@ -413,10 +684,50 @@ mod tests {
     use crate::protocol::{Message, ToolResult};
 
     #[test]
+    fn merges_partial_usage_snapshots_without_double_counting() {
+        let mut state = AnthropicState::default();
+        state.handle(&json!({"type":"message_start","message":{"usage":{
+            "input_tokens":1, "cache_read_input_tokens":3, "cache_creation_input_tokens":2
+        }}}));
+        let update = json!({"type":"message_delta","usage":{
+            "input_tokens":4,"cache_read_input_tokens":6,"output_tokens":5
+        }});
+        state.handle(&update);
+        state.handle(&update);
+        state.handle(&json!({"type":"message_delta","usage":{"output_tokens":7}}));
+        let StreamEvent::Done { usage, .. } = state.finish() else {
+            panic!()
+        };
+        assert_eq!(usage.input_tokens, 12);
+        assert_eq!(usage.output_tokens, 7);
+        assert_eq!(usage.cache_write_tokens, 2);
+        assert_eq!(usage.cache_hit_rate(), Some(0.5));
+    }
+
+    #[test]
+    fn initial_thinking_and_signature_are_streamed_and_retained() {
+        let mut state = AnthropicState::default();
+        let start = state.handle(&json!({"type":"content_block_start","index":1,
+            "content_block":{"type":"thinking", "thinking":"plan", "signature":"sig"}
+        }));
+        assert!(matches!(&start[..], [StreamEvent::ThinkingDelta { text },
+            StreamEvent::ThinkingSignature { signature }] if text == "plan" && signature == "sig"));
+        state.handle(&json!({"type":"content_block_delta","index":1,
+            "delta":{"type":"signature_delta","signature":"-end"}
+        }));
+        let stop = state.handle(&json!({"type":"content_block_stop","index":1}));
+        assert!(
+            matches!(&stop[..], [StreamEvent::ThinkingBlockComplete { text, signature }]
+            if text == "plan" && signature == "sig-end")
+        );
+        assert!(state.drain_thinking_blocks().is_empty());
+    }
+
+    #[test]
     fn parses_text_thinking_and_tool_use() {
         let mut state = AnthropicState::default();
         let events = [
-            json!({"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1}}}),
+            json!({"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1,"cache_read_input_tokens":5,"cache_creation_input_tokens":3}}}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
             json!({"type":"content_block_start","index":1,"content_block":{"type":"text"}}),
@@ -448,13 +759,69 @@ mod tests {
                 assert_eq!(
                     usage,
                     Usage {
-                        input_tokens: 12,
-                        output_tokens: 7
+                        input_tokens: 20,
+                        output_tokens: 7,
+                        cache_read_tokens: 5,
+                        cache_write_tokens: 3
                     }
                 );
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn adaptive_claude_uses_adaptive_thinking_and_output_config_effort() {
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            system: None,
+            messages: vec![Message::user("go")],
+            tools: vec![],
+            max_tokens: None,
+            temperature: Some(0.2),
+            reasoning_effort: Some("high".into()),
+            session_id: None,
+        };
+        let body = build_body(&request);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["thinking"]["display"], "summarized");
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn signed_thinking_blocks_round_trip_verbatim_first() {
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            system: None,
+            messages: vec![
+                Message::user("go"),
+                Message::assistant(vec![
+                    ContentBlock::ThinkingSigned {
+                        text: "plan".into(),
+                        signature: "sig123".into(),
+                    },
+                    ContentBlock::text("hi"),
+                    ContentBlock::ToolCall(crate::protocol::ToolCall {
+                        id: "tool_1".into(),
+                        name: "Read".into(),
+                        arguments: json!({}),
+                    }),
+                ]),
+            ],
+            tools: vec![],
+            max_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+            session_id: None,
+        };
+        let body = build_body(&request);
+        let content = &body["messages"][1]["content"];
+        assert_eq!(content[0]["type"], "thinking");
+        assert_eq!(content[0]["thinking"], "plan");
+        assert_eq!(content[0]["signature"], "sig123");
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[2]["type"], "tool_use");
     }
 
     #[test]
@@ -542,5 +909,375 @@ mod tests {
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["thinking"]["budget_tokens"], 24576);
         assert!(body["max_tokens"].as_u64().unwrap() > 24576);
+    }
+
+    #[test]
+    fn none_disables_thinking_and_keeps_temperature() {
+        let request = ChatRequest {
+            reasoning_effort: Some("none".into()),
+            temperature: Some(0.7),
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert!(body.get("thinking").is_none());
+        assert!((body["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn thinking_omits_temperature_to_avoid_provider_rejection() {
+        let request = ChatRequest {
+            reasoning_effort: Some("high".into()),
+            temperature: Some(0.7),
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn claude_version_anchors_on_family() {
+        assert_eq!(claude_version("claude-sonnet-4-6"), Some((4, 6)));
+        assert_eq!(claude_version("v2-claude-sonnet-4-6"), Some((4, 6)));
+        assert_eq!(claude_version("claude-haiku-5-5"), Some((5, 5)));
+        assert_eq!(claude_version("claude-sonnet-4.5"), Some((4, 5)));
+        assert_eq!(claude_version("claude-sonnet-4.6"), Some((4, 6)));
+        assert_eq!(claude_version("claude-sonnet-4-6-20260201"), Some((4, 6)));
+        assert_eq!(claude_version("claude-opus-4-5-20251101"), Some((4, 5)));
+        assert_eq!(claude_version("gpt-5"), None);
+        assert!(!claude_adaptive("claude-sonnet-4.5"));
+        assert!(claude_adaptive("claude-sonnet-4.6"));
+        assert!(claude_adaptive("v2-claude-sonnet-4-6"));
+        assert!(claude_adaptive("claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn adaptive_malformed_or_unknown_effort_omits_effort_field() {
+        // Well-formed unknown level: adaptive thinking at provider default.
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            reasoning_effort: Some("ultra".into()),
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert_eq!(body["thinking"]["type"], "adaptive", "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
+
+        // Malformed effort: no thinking config at all (provider default),
+        // never an invented adaptive enable.
+        for effort in ["not a level", "low;drop"] {
+            let request = ChatRequest {
+                model: "claude-sonnet-4-6".into(),
+                reasoning_effort: Some(effort.into()),
+                ..ChatRequest::default()
+            };
+            let body = build_body(&request);
+            assert!(body.get("thinking").is_none(), "{effort}: {body}");
+            assert!(body.get("output_config").is_none(), "{effort}: {body}");
+        }
+    }
+
+    #[test]
+    fn adaptive_effort_vocabulary_and_xhigh_gating() {
+        // "minimal" is not an Anthropic effort value; it maps to "low".
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            reasoning_effort: Some("minimal".into()),
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert_eq!(body["output_config"]["effort"], "low", "{body}");
+
+        // "xhigh" is rejected on Sonnet 4.6 (400) but valid on later models.
+        for (model, expect_xhigh) in [
+            ("claude-sonnet-4-6", false),
+            ("claude-sonnet-5", true),
+            ("claude-opus-4-7", true),
+            ("claude-opus-4-6", false),
+            ("claude-haiku-5-5", true),
+            ("claude-haiku-4-5", false),
+        ] {
+            let request = ChatRequest {
+                model: model.into(),
+                reasoning_effort: Some("xhigh".into()),
+                ..ChatRequest::default()
+            };
+            let body = build_body(&request);
+            if expect_xhigh {
+                assert_eq!(body["output_config"]["effort"], "xhigh", "{model}: {body}");
+            } else {
+                assert!(
+                    body.get("output_config").is_none(),
+                    "{model} must omit xhigh: {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manual_unknown_or_malformed_effort_maps_to_medium_budget() {
+        // Well-formed unknown level keeps the historical medium fallback.
+        let request = ChatRequest {
+            model: "claude-sonnet-4-5".into(),
+            reasoning_effort: Some("ultra".into()),
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert_eq!(body["thinking"]["type"], "enabled", "{body}");
+        assert_eq!(body["thinking"]["budget_tokens"], 10240, "{body}");
+
+        // Malformed effort: no thinking at all (provider default = off for
+        // manual models) instead of an invented medium budget.
+        for effort in ["not a level", "low;drop"] {
+            let request = ChatRequest {
+                model: "claude-sonnet-4-5".into(),
+                reasoning_effort: Some(effort.into()),
+                ..ChatRequest::default()
+            };
+            let body = build_body(&request);
+            assert!(body.get("thinking").is_none(), "{effort}: {body}");
+        }
+        // Known-level mapping is preserved.
+        for (effort, budget) in [
+            ("minimal", 1024),
+            ("low", 4096),
+            ("medium", 10240),
+            ("high", 24576),
+            ("xhigh", 28672),
+            ("max", 32768),
+            ("2", 4096),
+        ] {
+            let request = ChatRequest {
+                model: "claude-sonnet-4-5".into(),
+                reasoning_effort: Some(effort.into()),
+                ..ChatRequest::default()
+            };
+            let body = build_body(&request);
+            assert_eq!(
+                body["thinking"]["budget_tokens"], budget,
+                "{effort}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_effort_is_no_effort_default() {
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            reasoning_effort: Some("  ".into()),
+            temperature: Some(0.7),
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
+        assert!((body["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn off_on_always_thinking_models_maps_to_adaptive_low() {
+        // Fable/Mythos cannot disable thinking; omitting the field would
+        // leave adaptive on at default effort. Closest reachable: low.
+        // Temperature must also be dropped (these models reject it).
+        for effort in ["off", "none"] {
+            for model in ["claude-fable-5", "claude-mythos-5"] {
+                let request = ChatRequest {
+                    model: model.into(),
+                    reasoning_effort: Some(effort.into()),
+                    temperature: Some(0.7),
+                    ..ChatRequest::default()
+                };
+                let body = build_body(&request);
+                assert_eq!(
+                    body["thinking"]["type"], "adaptive",
+                    "{model}/{effort}: {body}"
+                );
+                assert_eq!(
+                    body["output_config"]["effort"], "low",
+                    "{model}/{effort}: {body}"
+                );
+                assert!(
+                    body.get("temperature").is_none(),
+                    "{model}/{effort}: {body}"
+                );
+            }
+        }
+        // Adaptive-but-toggleable models get an explicit disabled.
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            reasoning_effort: Some("off".into()),
+            temperature: Some(0.7),
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert_eq!(body["thinking"]["type"], "disabled", "{body}");
+        // Sonnet 4.6 still accepts temperature when thinking is disabled.
+        assert!(
+            (body["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-6,
+            "{body}"
+        );
+
+        // Late-generation models reject temperature even with thinking off.
+        let request = ChatRequest {
+            model: "claude-sonnet-5".into(),
+            reasoning_effort: Some("none".into()),
+            temperature: Some(0.7),
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert!(body.get("temperature").is_none(), "{body}");
+    }
+
+    #[test]
+    fn interleaved_signed_thinking_keeps_original_order() {
+        let call = |id: &str| {
+            ContentBlock::ToolCall(crate::protocol::ToolCall {
+                id: id.into(),
+                name: "Read".into(),
+                arguments: json!({"path": "a"}),
+            })
+        };
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            messages: vec![
+                Message::user("go"),
+                Message::assistant(vec![
+                    ContentBlock::ThinkingSigned {
+                        text: "first".into(),
+                        signature: "sig-a".into(),
+                    },
+                    call("c1"),
+                    ContentBlock::ThinkingSigned {
+                        text: "second".into(),
+                        signature: "sig-b".into(),
+                    },
+                    call("c2"),
+                ]),
+            ],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        let types: Vec<&str> = body["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, vec!["thinking", "tool_use", "thinking", "tool_use"]);
+    }
+
+    #[test]
+    fn empty_signature_dropped_empty_text_signed_kept_and_redacted_passthrough() {
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            messages: vec![
+                Message::user("go"),
+                Message::assistant(vec![
+                    ContentBlock::ThinkingSigned {
+                        text: "unsigned-ish".into(),
+                        signature: String::new(),
+                    },
+                    ContentBlock::ThinkingSigned {
+                        text: String::new(),
+                        signature: "sig-only".into(),
+                    },
+                    ContentBlock::RedactedThinking {
+                        data: "opaque-blob".into(),
+                    },
+                    ContentBlock::text("hi"),
+                ]),
+            ],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        let content = &body["messages"][1]["content"];
+        let types: Vec<&str> = content
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, vec!["thinking", "redacted_thinking", "text"]);
+        assert_eq!(content[0]["thinking"], "");
+        assert_eq!(content[0]["signature"], "sig-only");
+        assert_eq!(content[1]["data"], "opaque-blob");
+    }
+
+    #[test]
+    fn stream_emits_per_block_thinking_completions_and_redacted() {
+        let mut state = AnthropicState::default();
+        let events = [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan A"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-a"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"Read"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"redacted_thinking","data":"blob-2"}}),
+            json!({"type":"content_block_start","index":3,"content_block":{"type":"thinking"}}),
+            json!({"type":"content_block_delta","index":3,"delta":{"type":"signature_delta","signature":"sig-b"}}),
+            json!({"type":"content_block_stop","index":3}),
+        ];
+        let mut out = Vec::new();
+        for event in &events {
+            out.extend(state.handle(event));
+        }
+        let completions: Vec<&StreamEvent> = out
+            .iter()
+            .filter(|ev| matches!(ev, StreamEvent::ThinkingBlockComplete { .. }))
+            .collect();
+        assert_eq!(completions.len(), 2);
+        assert!(
+            matches!(completions[0], StreamEvent::ThinkingBlockComplete { text, signature } if text == "plan A" && signature == "sig-a")
+        );
+        // Empty-text signed block (display: omitted) still completes.
+        assert!(
+            matches!(completions[1], StreamEvent::ThinkingBlockComplete { text, signature } if text.is_empty() && signature == "sig-b")
+        );
+        assert!(
+            out.iter()
+                .any(|ev| matches!(ev, StreamEvent::RedactedThinking { data } if data == "blob-2"))
+        );
+    }
+
+    #[test]
+    fn unsigned_thinking_blocks_are_dropped_signed_kept_first() {
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            messages: vec![
+                Message::user("go"),
+                Message::assistant(vec![
+                    ContentBlock::Thinking("draft".into()),
+                    ContentBlock::ThinkingSigned {
+                        text: "plan".into(),
+                        signature: "sig123".into(),
+                    },
+                    ContentBlock::text("hi"),
+                ]),
+            ],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        let content = &body["messages"][1]["content"];
+        assert_eq!(content.as_array().unwrap().len(), 2, "{content}");
+        assert_eq!(content[0]["type"], "thinking");
+        assert_eq!(content[0]["thinking"], "plan");
+        assert_eq!(content[0]["signature"], "sig123");
+        assert_eq!(content[1]["type"], "text");
+    }
+
+    #[test]
+    fn empty_signature_delta_is_skipped() {
+        let mut state = AnthropicState::default();
+        let events = state.handle(
+            &json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}),
+        );
+        assert!(events.is_empty());
+        let events = state.handle(
+            &json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+        );
+        assert!(
+            matches!(&events[..], [StreamEvent::ThinkingSignature { signature }] if signature == "sig")
+        );
     }
 }

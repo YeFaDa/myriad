@@ -1,7 +1,10 @@
 //! Configuration loading (`~/.config/myriad/config.toml`).
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use myriad_wire::providers::{Anthropic, OpenAiCompat, Responses};
 use myriad_wire::resilience::{Budget, Resilience, TokenBucket};
@@ -182,7 +185,90 @@ impl ProviderConfig {
         }
     }
 
+    /// Last-known catalog for `{MYRIAD_HOME}/models-cache/<hash>.json`,
+    /// written on every successful live fetch. Lets every startup show the
+    /// previous session's dynamic effort ladder instantly while a fresh
+    /// fetch replaces it in the background.
+    pub fn cached_models(&self) -> Vec<ModelInfo> {
+        let path = self.catalog_cache_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // No cache yet is the normal first-run state, not an error.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => {
+                eprintln!(
+                    "warning: cannot read model cache {}: {error}",
+                    path.display()
+                );
+                return Vec::new();
+            }
+        };
+        match serde_json::from_str(&text) {
+            Ok(models) => models,
+            Err(error) => {
+                eprintln!(
+                    "warning: ignoring corrupt model cache {}: {error}",
+                    path.display()
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    fn catalog_cache_path(&self) -> std::path::PathBuf {
+        // Hex hash of the base URL: collision-free across URLs that merely
+        // differ in punctuation, and never an empty stem for an empty URL.
+        let mut hasher = DefaultHasher::new();
+        self.base_url.hash(&mut hasher);
+        self.api_key_env.hash(&mut hasher);
+        format!("{:?}", self.kind).hash(&mut hasher);
+        crate::session::default_home()
+            .join("models-cache")
+            .join(format!("{:x}.json", hasher.finish()))
+    }
+
+    fn store_catalog_cache(&self, models: &[ModelInfo]) {
+        static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let path = self.catalog_cache_path();
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!(
+                "warning: cannot create model cache dir {}: {error}",
+                parent.display()
+            );
+            return;
+        }
+        let text = match serde_json::to_string(models) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("warning: cannot serialize model cache: {error}");
+                return;
+            }
+        };
+        // Atomic publish: write a temp file in the same directory, then rename.
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".{}.tmp-{}-{seq}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("models"),
+            std::process::id()
+        ));
+        let write_result = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(error) = write_result {
+            eprintln!(
+                "warning: cannot write model cache {}: {error}",
+                path.display()
+            );
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
     /// Fetch the live model catalog from this provider's `/models` endpoint.
+    /// Every call refreshes from the gateway; on failure the last-known
+    /// cached catalog is returned instead of an error when one exists.
     pub async fn fetch_models(&self, resilience: &Resilience) -> anyhow::Result<Vec<ModelInfo>> {
         let api_key = self.api_key()?;
         let auth = match self.kind {
@@ -194,7 +280,25 @@ impl ProviderConfig {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        Ok(myriad_wire::fetch_models(&self.base_url, &api_key, auth, &headers, resilience).await?)
+        match myriad_wire::fetch_models(&self.base_url, &api_key, auth, &headers, resilience).await
+        {
+            Ok(models) => {
+                self.store_catalog_cache(&models);
+                Ok(models)
+            }
+            Err(error) => {
+                eprintln!(
+                    "warning: live model fetch failed for {}: {error}",
+                    self.base_url
+                );
+                let cached = self.cached_models();
+                if cached.is_empty() {
+                    Err(error.into())
+                } else {
+                    Ok(cached)
+                }
+            }
+        }
     }
 }
 
@@ -460,6 +564,36 @@ token_budget = 100000
         let resilience = config.limits.resilience();
         assert!(resilience.limiter.is_some());
         assert!(resilience.budget.is_some());
+    }
+
+    #[test]
+    fn catalog_cache_paths_are_hashed_and_distinct() {
+        let make = |base_url: &str| ProviderConfig {
+            kind: ProviderKind::OpenAi,
+            base_url: base_url.to_string(),
+            api_key_env: "TEST_KEY".into(),
+            model: "m".into(),
+            headers: BTreeMap::new(),
+        };
+        // URLs that sanitize to the same stem under the old scheme differ now.
+        let a = make("https://example.com/a-b").catalog_cache_path();
+        let b = make("https://example.com/a/b").catalog_cache_path();
+        assert_ne!(a, b);
+        let mut other_key = make("https://example.com/a-b");
+        other_key.api_key_env = "OTHER_KEY".into();
+        assert_ne!(
+            make("https://example.com/a-b").catalog_cache_path(),
+            other_key.catalog_cache_path()
+        );
+        let empty = make("").catalog_cache_path();
+        let name = empty.file_name().unwrap().to_str().unwrap();
+        assert_ne!(name, ".json");
+        assert!(name.ends_with(".json") && name.len() > ".json".len());
+        assert!(
+            name[..name.len() - 5]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit())
+        );
     }
 
     #[test]

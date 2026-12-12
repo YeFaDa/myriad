@@ -97,12 +97,11 @@ impl Provider for OpenAiCompat {
         let stream = async_stream::try_stream! {
             let mut decoder = SseDecoder::new();
             let mut state = OpenAiState::default();
-            while let Some(chunk) = bytes.next().await {
+            'stream: while let Some(chunk) = bytes.next().await {
                 let chunk = chunk?;
                 for event in decoder.feed(&chunk) {
                     if event.data.trim() == "[DONE]" {
-                        yield state.finish();
-                        return;
+                        break 'stream;
                     }
                     let value: Value = serde_json::from_str(&event.data)?;
                     if let Some(error) = value.get("error") {
@@ -112,6 +111,9 @@ impl Provider for OpenAiCompat {
                         yield ev;
                     }
                 }
+            }
+            if let Some(event) = super::complete_thinking(&mut state.thinking) {
+                yield event;
             }
             yield state.finish();
         };
@@ -136,10 +138,14 @@ pub fn build_body(request: &ChatRequest) -> Value {
 
     // DeepSeek only needs `reasoning_content` echoed back inside the current
     // user turn's tool-call loop; older turns are dropped to keep input small.
-    let last_user = request
-        .messages
-        .iter()
-        .rposition(|message| message.role == Role::User);
+    // A user-role message containing only tool results is still that turn.
+    let last_user = request.messages.iter().rposition(|message| {
+        message.role == Role::User
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text(text) if !text.is_empty()))
+    });
 
     for (index, message) in request.messages.iter().enumerate() {
         match message.role {
@@ -219,10 +225,13 @@ pub fn build_body(request: &ChatRequest) -> Value {
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
     }
-    if let Some(effort) = &request.reasoning_effort
-        && !effort.eq_ignore_ascii_case("off")
-    {
-        body["reasoning_effort"] = json!(effort);
+    if let Some(effort) = &request.reasoning_effort {
+        let effort = effort.trim().to_ascii_lowercase();
+        // Only `off` (and empty/normalize-fail) omits the field; a
+        // catalog-advertised `none` passes through verbatim.
+        if effort != "off" && crate::normalize_reasoning_effort(&effort).is_some() {
+            body["reasoning_effort"] = json!(effort);
+        }
     }
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(
@@ -261,6 +270,7 @@ fn concat_thinking(content: &[ContentBlock]) -> String {
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Thinking(text) => Some(text.as_str()),
+            ContentBlock::ThinkingSigned { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -282,6 +292,7 @@ fn tool_results(content: &[ContentBlock]) -> Vec<&crate::protocol::ToolResult> {
 pub struct OpenAiState {
     stop_reason: Option<StopReason>,
     usage: Usage,
+    thinking: String,
     tool_ids: HashMap<u64, String>,
 }
 
@@ -297,6 +308,17 @@ impl OpenAiState {
             if let Some(tokens) = usage.get("completion_tokens").and_then(Value::as_u64) {
                 self.usage.output_tokens = tokens;
             }
+            // OpenAI reports cached prompt tokens under prompt_tokens_details;
+            // DeepSeek exposes the same figure as prompt_cache_hit_tokens.
+            // When both are present, take the larger rather than letting the
+            // latter silently override the former.
+            let cached = usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64);
+            let hit = usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64);
+            if let Some(tokens) = [cached, hit].into_iter().flatten().max() {
+                self.usage.cache_read_tokens = tokens;
+            }
         }
 
         let Some(choices) = value.get("choices").and_then(Value::as_array) else {
@@ -304,17 +326,30 @@ impl OpenAiState {
         };
         for choice in choices {
             if let Some(delta) = choice.get("delta") {
+                if let Some(text) = ["reasoning_content", "reasoning"]
+                    .iter()
+                    .filter_map(|key| delta.get(key).and_then(Value::as_str))
+                    .find(|text| !text.is_empty())
+                {
+                    self.thinking.push_str(text);
+                    events.push(StreamEvent::ThinkingDelta {
+                        text: text.to_string(),
+                    });
+                }
+                // The agent stores completed blocks, not display deltas. Close
+                // the block before the tool it belongs to, including mixed chunks.
+                if (delta["content"].as_str().is_some_and(|s| !s.is_empty())
+                    || delta["tool_calls"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty()))
+                    && let Some(event) = super::complete_thinking(&mut self.thinking)
+                {
+                    events.push(event);
+                }
                 if let Some(text) = delta.get("content").and_then(Value::as_str)
                     && !text.is_empty()
                 {
                     events.push(StreamEvent::TextDelta {
-                        text: text.to_string(),
-                    });
-                }
-                if let Some(text) = delta.get("reasoning_content").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    events.push(StreamEvent::ThinkingDelta {
                         text: text.to_string(),
                     });
                 }
@@ -384,22 +419,25 @@ mod tests {
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Read","arguments":"{\"pa"}}]},"index":0}]}),
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a\"}"}}]},"index":0}]}),
             json!({"choices":[{"delta":{},"finish_reason":"tool_calls","index":0}]}),
-            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":4}}}),
         ];
         let mut events = Vec::new();
         for chunk in &chunks {
             events.extend(state.handle(chunk));
         }
         assert!(matches!(&events[0], StreamEvent::ThinkingDelta { text } if text == "think "));
-        assert!(matches!(&events[1], StreamEvent::TextDelta { text } if text == "hi"));
         assert!(
-            matches!(&events[2], StreamEvent::ToolCallStart { id, name } if id == "call_1" && name == "Read")
+            matches!(&events[1], StreamEvent::ThinkingBlockComplete { text, signature } if text == "think " && signature.is_empty())
+        );
+        assert!(matches!(&events[2], StreamEvent::TextDelta { text } if text == "hi"));
+        assert!(
+            matches!(&events[3], StreamEvent::ToolCallStart { id, name } if id == "call_1" && name == "Read")
         );
         assert!(
-            matches!(&events[3], StreamEvent::ToolCallDelta { arguments_delta, .. } if arguments_delta == "{\"pa")
+            matches!(&events[4], StreamEvent::ToolCallDelta { arguments_delta, .. } if arguments_delta == "{\"pa")
         );
         assert!(
-            matches!(&events[4], StreamEvent::ToolCallDelta { arguments_delta, .. } if arguments_delta == "th\":\"a\"}")
+            matches!(&events[5], StreamEvent::ToolCallDelta { arguments_delta, .. } if arguments_delta == "th\":\"a\"}")
         );
 
         match state.finish() {
@@ -409,12 +447,30 @@ mod tests {
                     usage,
                     Usage {
                         input_tokens: 10,
-                        output_tokens: 5
+                        output_tokens: 5,
+                        cache_read_tokens: 4,
+                        cache_write_tokens: 0
                     }
                 );
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn reasoning_aliases_complete_once_before_a_tool_call() {
+        let mut state = OpenAiState::default();
+        state.handle(&json!({"choices":[{"delta":{"reasoning":"part "}}]}));
+        let events = state.handle(&json!({"choices":[{"delta":{
+            "reasoning_content":"two", "reasoning":"two",
+            "tool_calls":[{"id":"call_1","function":{"name":"Read"}}]
+        }}]}));
+        assert!(matches!(&events[..], [
+            StreamEvent::ThinkingDelta { .. },
+            StreamEvent::ThinkingBlockComplete { text, signature },
+            StreamEvent::ToolCallStart { .. }
+        ] if text == "part two" && signature.is_empty()));
+        assert!(state.thinking.is_empty());
     }
 
     #[test]
@@ -459,6 +515,10 @@ mod tests {
         assert_eq!(body["tools"][0]["function"]["name"], "Read");
         assert_eq!(body["reasoning_effort"], "high");
         assert_eq!(body["stream"], true);
+
+        let mut user_result = request;
+        user_result.messages[2].role = Role::User;
+        assert_eq!(build_body(&user_result), body);
     }
 
     #[test]
@@ -477,5 +537,51 @@ mod tests {
         let messages = body["messages"].as_array().unwrap();
         assert!(messages[1].get("reasoning_content").is_none());
         assert_eq!(messages[3]["reasoning_content"], "new plan");
+    }
+
+    #[test]
+    fn omits_only_disabled_and_malformed_efforts() {
+        for effort in ["off", "", "not a level", "low;drop"] {
+            let request = ChatRequest {
+                reasoning_effort: Some(effort.into()),
+                ..ChatRequest::default()
+            };
+            let body = build_body(&request);
+            assert!(
+                body.get("reasoning_effort").is_none(),
+                "effort `{effort}` must not be sent: {body}"
+            );
+        }
+        // Catalog-advertised `none` is a real level here, not a sentinel.
+        let request = ChatRequest {
+            reasoning_effort: Some("none".into()),
+            ..ChatRequest::default()
+        };
+        assert_eq!(build_body(&request)["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn cache_read_takes_max_of_cached_and_hit_tokens() {
+        let mut state = OpenAiState::default();
+        state.handle(&json!({"choices":[],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":9},"prompt_cache_hit_tokens":4}}));
+        assert_eq!(
+            state.finish(),
+            StreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 0,
+                    cache_read_tokens: 9,
+                    cache_write_tokens: 0
+                },
+            }
+        );
+
+        let mut state = OpenAiState::default();
+        state.handle(&json!({"choices":[],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":4},"prompt_cache_hit_tokens":9}}));
+        match state.finish() {
+            StreamEvent::Done { usage, .. } => assert_eq!(usage.cache_read_tokens, 9),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

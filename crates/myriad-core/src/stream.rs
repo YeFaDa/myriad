@@ -7,7 +7,7 @@
 //! hub render the same stream, so both stay in sync with the kernel by
 //! construction.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::AgentEvent;
@@ -20,7 +20,7 @@ pub const PREVIEW_CHARS: usize = 600;
 pub const DIFF_LINES: usize = 240;
 
 /// One incremental event of a turn, ready to be rendered or serialised.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TurnEvent {
     Thinking {
@@ -44,15 +44,37 @@ pub enum TurnEvent {
         diff: Option<String>,
         bytes: usize,
     },
+    /// A nested event streamed by a child subagent, tagged with the child's
+    /// session id and role so frontends can render it in its own group.
+    Subagent {
+        id: String,
+        role: String,
+        event: Box<TurnEvent>,
+    },
     Mode {
         mode: String,
     },
     Usage {
         input_tokens: u64,
         output_tokens: u64,
+        #[serde(default)]
+        cache_read_tokens: u64,
+        #[serde(default)]
+        cache_write_tokens: u64,
+        /// Provider-stream duration, excluding tool execution, used to derive
+        /// output tokens/sec.
+        #[serde(default)]
+        elapsed_ms: u64,
     },
     Done {
         stop_reason: String,
+        /// Model that produced the answer; absent when the driver has no
+        /// model to report.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Reasoning effort active for the turn, when set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
     },
     Error {
         message: String,
@@ -60,11 +82,22 @@ pub enum TurnEvent {
 }
 
 impl TurnEvent {
+    pub fn usage(usage: &myriad_wire::Usage, elapsed_ms: u64) -> Self {
+        Self::Usage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            elapsed_ms,
+        }
+    }
+
     /// Derive the UI event for one kernel event.
     pub fn from_agent(event: AgentEvent) -> Self {
         match event {
             AgentEvent::TextDelta(text) => Self::Text { text },
             AgentEvent::ThinkingDelta(text) => Self::Thinking { text },
+            AgentEvent::RoundUsage { usage, elapsed_ms } => Self::usage(&usage, elapsed_ms),
             AgentEvent::ToolCallStarted {
                 id,
                 name,
@@ -89,6 +122,7 @@ impl TurnEvent {
                 id,
                 name,
             },
+            AgentEvent::Subagent { id, role, event } => Self::Subagent { id, role, event },
         }
     }
 }
@@ -139,7 +173,10 @@ pub fn tool_summary(name: &str, arguments: &Value) -> String {
             )
         }
         "apply_patch" => summarise_apply_patch(text("patch").or_else(|| text("input"))),
-        other => format!("{other}({})", truncate(first_string(arguments).unwrap_or(""), 48)),
+        other => format!(
+            "{other}({})",
+            truncate(first_string(arguments).unwrap_or(""), 48)
+        ),
     }
 }
 
@@ -194,6 +231,11 @@ pub fn tool_diff(name: &str, arguments: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Unified diff between two texts, for session-wide change review.
+pub fn text_diff(path: &str, old: &str, new: &str) -> String {
+    render_diff(path, &line_diff(old, new))
 }
 
 fn render_diff(path: &str, changes: &[(char, String)]) -> String {
@@ -264,7 +306,11 @@ fn line_diff(old: &str, new: &str) -> Vec<(char, String)> {
 }
 
 fn count_lines(text: &str) -> usize {
-    if text.is_empty() { 0 } else { text.lines().count() }
+    if text.is_empty() {
+        0
+    } else {
+        text.lines().count()
+    }
 }
 
 fn summarise_apply_patch(patch: Option<&str>) -> String {
@@ -319,8 +365,10 @@ fn render_apply_patch_diff(patch: &str) -> Option<String> {
 
     for line in patch.lines() {
         let trimmed = line.trim();
-        if matches!(trimmed, "*** Begin Patch" | "*** End Patch" | "<<EOF" | "<<'EOF'" | "<<\"EOF\"" | "EOF")
-            || trimmed.starts_with("*** Environment ID: ")
+        if matches!(
+            trimmed,
+            "*** Begin Patch" | "*** End Patch" | "<<EOF" | "<<'EOF'" | "<<\"EOF\"" | "EOF"
+        ) || trimmed.starts_with("*** Environment ID: ")
         {
             continue;
         }
@@ -358,10 +406,7 @@ fn render_apply_patch_diff(patch: &str) -> Option<String> {
 }
 
 fn first_string(value: &Value) -> Option<&str> {
-    value
-        .as_object()?
-        .values()
-        .find_map(|value| value.as_str())
+    value.as_object()?.values().find_map(|value| value.as_str())
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -379,10 +424,17 @@ pub enum TranscriptItem {
     User {
         text: String,
     },
+    Notification {
+        text: String,
+    },
     Thinking {
         text: String,
     },
     Assistant {
+        text: String,
+    },
+    /// Dim metadata rendered beneath a persisted answer (model, tok/s, cache).
+    TurnFooter {
         text: String,
     },
     Tool {
@@ -395,12 +447,22 @@ pub enum TranscriptItem {
         diff: Option<String>,
         bytes: usize,
     },
+    /// A persisted child subagent session, nested under the parent turn that
+    /// spawned it (reconstructed from the global session store on load).
+    Subagent {
+        id: String,
+        role: String,
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
+        items: Vec<TranscriptItem>,
+    },
 }
 
 /// Convert persisted `Message` history into UI-ready [`TranscriptItem`]s.
 pub fn history_to_transcript(messages: &[myriad_wire::Message]) -> Vec<TranscriptItem> {
-    use std::collections::HashMap;
     use myriad_wire::{ContentBlock, Role};
+    use std::collections::HashMap;
 
     let mut items: Vec<TranscriptItem> = Vec::new();
     let mut tool_index: HashMap<String, usize> = HashMap::new();
@@ -435,12 +497,24 @@ pub fn history_to_transcript(messages: &[myriad_wire::Message]) -> Vec<Transcrip
                     }
                 }
                 if !user_text.trim().is_empty() {
-                    items.push(TranscriptItem::User { text: user_text });
+                    if user_text
+                        .trim_start()
+                        .starts_with("<background_subagent_result")
+                    {
+                        items.push(TranscriptItem::Notification {
+                            text: background_notification_text(&user_text),
+                        });
+                    } else {
+                        items.push(TranscriptItem::User { text: user_text });
+                    }
                 }
             }
             Role::Assistant => {
                 for block in &message.content {
                     match block {
+                        ContentBlock::ThinkingSigned { text, .. } if !text.trim().is_empty() => {
+                            items.push(TranscriptItem::Thinking { text: text.clone() });
+                        }
                         ContentBlock::Thinking(text) if !text.trim().is_empty() => {
                             items.push(TranscriptItem::Thinking { text: text.clone() });
                         }
@@ -488,6 +562,150 @@ pub fn history_to_transcript(messages: &[myriad_wire::Message]) -> Vec<Transcrip
     items
 }
 
+fn background_notification_text(raw: &str) -> String {
+    let body = raw
+        .find('>')
+        .map(|start| &raw[start + 1..])
+        .unwrap_or(raw)
+        .split("</background_subagent_result>")
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    if body.is_empty() {
+        "Background subagent completed.".to_string()
+    } else {
+        format!("Background subagent: {body}")
+    }
+}
+
+/// Convert a persisted active branch into UI items, attaching one historical
+/// footer to each completed user turn that produced an assistant answer.
+pub fn session_to_transcript(session: &crate::session::SessionTree) -> Vec<TranscriptItem> {
+    let ids = session.active_node_ids();
+    let nodes: Vec<&crate::session::Node> = ids.iter().filter_map(|id| session.node(id)).collect();
+    let user_positions: Vec<usize> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| (node.message.role == myriad_wire::Role::User).then_some(index))
+        .collect();
+    let mut out = Vec::new();
+    let prefix_end = user_positions.first().copied().unwrap_or(nodes.len());
+    out.extend(history_to_transcript(
+        &nodes[..prefix_end]
+            .iter()
+            .map(|node| node.message.clone())
+            .collect::<Vec<_>>(),
+    ));
+
+    for (turn_index, start) in user_positions.iter().copied().enumerate() {
+        let end = user_positions
+            .get(turn_index + 1)
+            .copied()
+            .unwrap_or(nodes.len());
+        let segment = &nodes[start..end];
+        let mut items = history_to_transcript(
+            &segment
+                .iter()
+                .map(|node| node.message.clone())
+                .collect::<Vec<_>>(),
+        );
+        let has_answer = items
+            .iter()
+            .any(|item| matches!(item, TranscriptItem::Assistant { .. }));
+        if has_answer {
+            let model = segment
+                .iter()
+                .rev()
+                .find_map(|node| node.model.as_ref())
+                .map(|spec| match &spec.reasoning_effort {
+                    Some(effort) => format!("{} ({effort})", spec.label()),
+                    None => spec.label(),
+                });
+            let checkpoint = session.checkpoint_for(&nodes[start].id);
+            let usage = checkpoint.and_then(|checkpoint| checkpoint.usage.as_ref());
+            let elapsed_ms = checkpoint
+                .map(|checkpoint| checkpoint.elapsed_ms)
+                .unwrap_or(0);
+            let mut parts = Vec::new();
+            if let Some(model) = model {
+                parts.push(model);
+            }
+            if let Some(usage) = usage {
+                if elapsed_ms > 0 && usage.output_tokens > 0 {
+                    parts.push(format!(
+                        "{:.1} tok/s",
+                        usage.output_tokens as f64 / (elapsed_ms as f64 / 1000.0)
+                    ));
+                }
+                if let Some(rate) = usage.cache_hit_rate() {
+                    parts.push(format!("cache {:.0}%", rate * 100.0));
+                }
+            }
+            if !parts.is_empty() {
+                items.push(TranscriptItem::TurnFooter {
+                    text: parts.join(" \u{00b7} "),
+                });
+            }
+        }
+        out.extend(items);
+    }
+    out
+}
+
+/// Replace `Subagent` tool items whose persisted result names a child session
+/// with a nested [`TranscriptItem::Subagent`] group loaded from `store`.
+/// Children are only attached when their recorded parent is `parent_id`.
+pub fn attach_subagent_transcripts(
+    items: &mut [TranscriptItem],
+    store: &crate::session::SessionStore,
+    parent_id: &str,
+) {
+    fn parse_subagent_id(text: &str) -> Option<String> {
+        let idx = text.find("subagent id=")?;
+        let rest = &text[idx + "subagent id=".len()..];
+        rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+    for item in items.iter_mut() {
+        let preview = match item {
+            TranscriptItem::Tool { name, preview, .. } if name == "Subagent" => preview.clone(),
+            _ => continue,
+        };
+        let Some(id) = parse_subagent_id(&preview) else {
+            continue;
+        };
+        let Ok(tree) = store.open_readonly(&id) else {
+            continue;
+        };
+        if tree.meta().parent.as_deref() != Some(parent_id) {
+            continue;
+        }
+        let role = tree
+            .meta()
+            .agent
+            .as_deref()
+            .and_then(|a| a.strip_prefix("subagent:"))
+            .unwrap_or("general")
+            .to_string();
+        let model = tree.meta().model.as_ref().map(|m| m.label());
+        let reasoning_effort = tree
+            .meta()
+            .model
+            .as_ref()
+            .and_then(|m| m.reasoning_effort.clone());
+        let child_items = session_to_transcript(&tree);
+        *item = TranscriptItem::Subagent {
+            id,
+            role,
+            model,
+            reasoning_effort,
+            items: child_items,
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,14 +716,19 @@ mod tests {
     fn summarises_core_tool_calls() {
         assert_eq!(tool_summary("Read", &json!({"path": "a.rs"})), "Read(a.rs)");
         assert_eq!(
-            tool_summary("Edit", &json!({"path": "a.rs", "old_string": "x\ny", "new_string": "z"})),
+            tool_summary(
+                "Edit",
+                &json!({"path": "a.rs", "old_string": "x\ny", "new_string": "z"})
+            ),
             "Edit(a.rs) +1 \u{2212}2"
         );
         assert_eq!(
             tool_summary("Bash", &json!({"command": "cargo test"})),
             "Bash(cargo test)"
         );
-        assert!(tool_summary("Grep", &json!({"pattern": "fn main", "path": "src"})).contains("in src"));
+        assert!(
+            tool_summary("Grep", &json!({"pattern": "fn main", "path": "src"})).contains("in src")
+        );
         assert_eq!(
             tool_summary("web_search", &json!({"query": "rust reqwest"})),
             "web_search(rust reqwest)"
@@ -518,7 +741,10 @@ mod tests {
 
     #[test]
     fn previews_are_bounded() {
-        let long = (0..50).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let long = (0..50)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let preview = result_preview(&long);
         assert_eq!(preview.lines().count(), PREVIEW_LINES + 1);
         assert!(preview.ends_with('\u{2026}'));
@@ -544,7 +770,10 @@ mod tests {
 
     #[test]
     fn write_arguments_render_as_additions_and_are_capped() {
-        let content = (0..DIFF_LINES + 10).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
+        let content = (0..DIFF_LINES + 10)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         let diff = tool_diff("Write", &json!({"path": "b.rs", "content": content})).unwrap();
         assert!(diff.contains("+0"));
         assert!(diff.contains("more diff lines"));
@@ -586,6 +815,80 @@ mod tests {
     }
 
     #[test]
+    fn usage_and_done_carry_observability_fields() {
+        let value = serde_json::to_value(TurnEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 6,
+            cache_write_tokens: 2,
+            elapsed_ms: 1500,
+        })
+        .unwrap();
+        assert_eq!(value["type"], "usage");
+        assert_eq!(value["cache_read_tokens"], 6);
+        assert_eq!(value["cache_write_tokens"], 2);
+        assert_eq!(value["elapsed_ms"], 1500);
+
+        let value = serde_json::to_value(TurnEvent::Done {
+            stop_reason: "end_turn".into(),
+            model: Some("deepseek-chat".into()),
+            reasoning_effort: Some("high".into()),
+        })
+        .unwrap();
+        assert_eq!(value["model"], "deepseek-chat");
+        assert_eq!(value["reasoning_effort"], "high");
+
+        // An absent model / effort is omitted rather than serialised as null.
+        let value = serde_json::to_value(TurnEvent::Done {
+            stop_reason: "end_turn".into(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .unwrap();
+        assert!(value.get("model").is_none());
+        assert!(value.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn session_transcript_replays_model_and_usage_footer() {
+        use crate::orchestrator::ModelSpec;
+        use crate::session::{SessionTree, TurnCheckpoint};
+        use myriad_wire::Usage;
+
+        let mut tree = SessionTree::in_memory();
+        let user = tree.append(myriad_wire::Message::user("question")).unwrap();
+        tree.append_with_model(
+            myriad_wire::Message::assistant(vec![myriad_wire::ContentBlock::text("answer")]),
+            Some(ModelSpec::new("model-a").with_effort(Some("high".into()))),
+        )
+        .unwrap();
+        tree.record_checkpoint(TurnCheckpoint {
+            user_node_id: user,
+            usage: Some(Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 60,
+                cache_write_tokens: 0,
+            }),
+            elapsed_ms: 2_000,
+            ..TurnCheckpoint::default()
+        })
+        .unwrap();
+
+        let items = session_to_transcript(&tree);
+        let footer = items
+            .iter()
+            .find_map(|item| match item {
+                TranscriptItem::TurnFooter { text } => Some(text),
+                _ => None,
+            })
+            .expect("historical footer");
+        assert!(footer.contains("model-a (high)"), "{footer}");
+        assert!(footer.contains("10.0 tok/s"), "{footer}");
+        assert!(footer.contains("cache 60%"), "{footer}");
+    }
+
+    #[test]
     fn apply_patch_produces_summary_and_unified_diff() {
         let single = "\
 *** Begin Patch
@@ -600,8 +903,14 @@ mod tests {
             "apply_patch(src/lib.rs) +2 \u{2212}1"
         );
         let diff = tool_diff("apply_patch", &json!({ "patch": single })).unwrap();
-        assert!(diff.contains("--- a/src/lib.rs\n+++ b/src/lib.rs\n"), "{diff}");
-        assert!(diff.contains("-let a = 1;\n+let a = 2;\n+let b = 3;"), "{diff}");
+        assert!(
+            diff.contains("--- a/src/lib.rs\n+++ b/src/lib.rs\n"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("-let a = 1;\n+let a = 2;\n+let b = 3;"),
+            "{diff}"
+        );
 
         let multi = "\
 *** Begin Patch

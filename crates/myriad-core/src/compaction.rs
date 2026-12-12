@@ -10,6 +10,7 @@
 
 use myriad_wire::{ContentBlock, Message, Role};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// One folded message interval `[start, end]` (inclusive).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,7 +34,7 @@ pub struct CompactionStatus {
     pub projected_bytes: usize,
 }
 
-/// One search match across visible or folded history (`history_search`).
+/// One search match across visible or folded history (`context action=search`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub message_index: usize,
@@ -42,10 +43,15 @@ pub struct SearchHit {
 }
 
 /// Tracks reversible folded ranges for one conversation branch.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionIndex {
     folds: Vec<FoldedRange>,
     next_seq: u64,
+    /// Projected byte watermark at the last soft-growth fold. This lets long
+    /// windows compact incrementally instead of waiting for 80% of a 1M-token
+    /// model window.
+    #[serde(default)]
+    nudge_floor_bytes: usize,
 }
 
 impl CompactionIndex {
@@ -112,16 +118,35 @@ impl CompactionIndex {
             summary: summary.into(),
             active: true,
         });
+        self.nudge_floor_bytes = projected_bytes_of(&self.project(messages));
         Ok(id)
     }
 
     /// Reversibly restore a previously folded range (`history_unfold`).
     pub fn unfold(&mut self, fold_id: &str) -> anyhow::Result<()> {
+        let Some(target) = self.folds.iter().find(|f| f.id == fold_id).cloned() else {
+            anyhow::bail!("unknown fold `{fold_id}`");
+        };
+        if !target.active
+            && let Some(cover) = self
+                .folds
+                .iter()
+                .find(|f| f.active && f.start <= target.start && f.end >= target.end)
+        {
+            anyhow::bail!(
+                "fold `{fold_id}` ({}) is already inactive and covered by active fold `{}` ({}..={}); unfold `{}` instead",
+                format_args!("{}..={}", target.start, target.end),
+                cover.id,
+                cover.start,
+                cover.end,
+                cover.id
+            );
+        }
         let fold = self
             .folds
             .iter_mut()
             .find(|f| f.id == fold_id)
-            .ok_or_else(|| anyhow::anyhow!("unknown fold `{fold_id}`"))?;
+            .expect("fold checked above");
         fold.active = false;
         Ok(())
     }
@@ -157,13 +182,162 @@ impl CompactionIndex {
         out
     }
 
+    /// Translate a projected index (what the model sees) to a raw history index.
+    /// A fold marker maps to the first raw message it covers.
+    pub fn projected_to_raw(&self, history_len: usize, projected_idx: usize) -> Option<usize> {
+        projected_to_raw(&self.folds, history_len, projected_idx)
+    }
+
+    /// Translate a raw history index to its projected index. Raw messages
+    /// hidden inside an active fold map to that fold's marker position.
+    pub fn raw_to_projected(&self, history_len: usize, raw_idx: usize) -> Option<usize> {
+        raw_to_projected(&self.folds, history_len, raw_idx)
+    }
+
+    /// Translate an inclusive projected `[start, end]` range to raw indices.
+    /// A marker at `start` expands to its fold's first message and a marker
+    /// at `end` expands to its fold's last message.
+    pub fn projected_range_to_raw(
+        &self,
+        history_len: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, usize)> {
+        projected_range_to_raw(&self.folds, history_len, start, end)
+    }
+
+    /// Fold the oldest messages when the conversation approaches `context_limit`
+    /// tokens (estimated at four bytes per token).
+    ///
+    /// Returns the id of the newly created fold, if any. The most recent
+    /// messages are always kept verbatim, and the fold boundary is moved back
+    /// so a `tool_call` / `tool_result` pair is never split.
+    ///
+    /// The budget is measured against the *projected* history, not the raw one:
+    /// folding never shrinks the raw history, so budgeting against it would
+    /// re-fire on every tool round and mint a new fold id each time. Because
+    /// [`Self::project`] emits the fold marker as the first message, that would
+    /// mutate the request prefix and invalidate the provider prompt cache.
+    pub fn auto_fold(
+        &mut self,
+        messages: &[Message],
+        context_limit: Option<u64>,
+    ) -> Option<String> {
+        // No known context limit: auto-fold is disabled rather than guessing
+        // a window size (model-driven folds remain available).
+        let limit = context_limit? as usize;
+        if limit == 0 {
+            return None;
+        }
+        // Leave headroom for the system prompt and the model's reply, while
+        // also nudging compaction after roughly 50K new tokens. Long-window
+        // models otherwise do not compact until hundreds of thousands of
+        // tokens, which makes the context-management UI appear inert.
+        const NUDGE_GROWTH_TOKENS: usize = 50_000;
+        let budget_bytes = limit.saturating_mul(4).saturating_mul(4) / 5;
+        let nudge_bytes = NUDGE_GROWTH_TOKENS.saturating_mul(4);
+        let trigger_bytes = budget_bytes.min(self.nudge_floor_bytes.saturating_add(nudge_bytes));
+        // Project once and reuse: the projected bytes are tracked in this
+        // single variable (refreshed only after a fold is created) instead of
+        // re-projecting the whole history for every check.
+        let mut projected_bytes = projected_bytes_of(&self.project(messages));
+        if projected_bytes <= trigger_bytes {
+            return None;
+        }
+
+        const KEEP_RECENT: usize = 8;
+        const MIN_KEEP_RECENT: usize = 2;
+
+        let mut created = None;
+        // A few very large tool results can exhaust a window before there are
+        // eight messages. Try smaller tails, preserving at least the last pair.
+        for keep in (MIN_KEEP_RECENT..=KEEP_RECENT).rev().step_by(2) {
+            if messages.len() <= keep + 1 {
+                continue;
+            }
+            let mut end = messages.len() - keep - 1;
+            while end > 0
+                && has_tool_call(&messages[end])
+                && is_tool_result_turn(&messages[end + 1])
+            {
+                end -= 1;
+            }
+            if end == 0 {
+                continue;
+            }
+            // Amortize prefix rewrites: extending an existing [0, covered)
+            // fold changes the first projected message (new id + summary),
+            // which busts the provider prompt cache. Only pay that when the
+            // uncovered growth is substantial (>= covered/2, min 8 messages)
+            // or the projection is beyond 2x budget (hard overflow). Small
+            // growth between tool rounds keeps the cached prefix intact;
+            // model-driven `fold` can still supersede explicitly.
+            if let Some(covered_end) = self
+                .folds
+                .iter()
+                .filter(|f| f.active && f.start == 0)
+                .map(|f| f.end)
+                .max()
+                && end > covered_end
+            {
+                let growth = end - covered_end;
+                let threshold = (covered_end / 2).max(8);
+                // A single large result can outweigh many ordinary messages.
+                let hard_overflow = projected_bytes > budget_bytes.saturating_mul(2)
+                    && projected_bytes_of(&messages[covered_end + 1..=end]) >= budget_bytes;
+                // Intermediate projections from this pass have not reached the
+                // provider, so there is no cached prefix to protect yet.
+                if created.is_none() && growth < threshold && !hard_overflow {
+                    return created;
+                }
+            }
+            // Re-folding a range that is already covered would only mint a new
+            // id and change the request prefix, so reach further in instead.
+            if self
+                .folds
+                .iter()
+                .any(|f| f.active && f.start <= end && f.end >= end)
+            {
+                continue;
+            }
+            let summary = {
+                let s = summarize_range(messages, 0, end);
+                let n = s.chars().count();
+                // A fold must be materially cheaper than the range it replaces.
+                // Keep enough evidence for continuity without allowing rich
+                // assistant/tool snippets to make the summary larger than the
+                // tail it was meant to shield.
+                if n > 3000 {
+                    s.chars().take(3000).collect::<String>() + "…"
+                } else {
+                    s
+                }
+            };
+            let Ok(id) = self.fold(messages, 0, end, summary) else {
+                break;
+            };
+            created = Some(id);
+            // Refresh the single projection after the fold changes it.
+            projected_bytes = projected_bytes_of(&self.project(messages));
+            if projected_bytes <= budget_bytes {
+                break;
+            }
+        }
+        created
+    }
+
     /// Search across all original messages (including those hidden inside active
     /// folds), annotating hits with `fold_id` so the caller can `unfold` on demand.
+    ///
+    /// `message_index` is a *projected* index (the view the model sees):
+    /// hits inside a fold report the marker position, so indices returned
+    /// here can be fed straight back into `context action=fold`.
     pub fn search(&self, messages: &[Message], query: &str) -> Vec<SearchHit> {
         let needle = query.to_lowercase();
         if needle.is_empty() {
             return Vec::new();
         }
+        let entries = projected_entries(&self.folds, messages.len());
         let mut hits = Vec::new();
         for (index, message) in messages.iter().enumerate() {
             let text = flatten_message(message);
@@ -173,8 +347,15 @@ impl CompactionIndex {
                     .iter()
                     .find(|f| f.active && index >= f.start && index <= f.end)
                     .map(|f| f.id.clone());
+                let projected_idx = entries
+                    .iter()
+                    .position(|entry| match entry {
+                        ProjectedEntry::Raw(raw) => *raw == index,
+                        ProjectedEntry::Marker { start, end } => index >= *start && index <= *end,
+                    })
+                    .unwrap_or(index);
                 hits.push(SearchHit {
-                    message_index: index,
+                    message_index: projected_idx,
                     fold_id,
                     snippet: clip(&text, 160),
                 });
@@ -197,6 +378,85 @@ impl CompactionIndex {
             projected_bytes,
         }
     }
+}
+
+/// One entry of the projected view: a verbatim raw message or a fold marker.
+#[derive(Debug, Clone, Copy)]
+enum ProjectedEntry {
+    Raw(usize),
+    Marker { start: usize, end: usize },
+}
+
+fn projected_entries(folds: &[FoldedRange], history_len: usize) -> Vec<ProjectedEntry> {
+    let mut active: Vec<&FoldedRange> = folds.iter().filter(|f| f.active).collect();
+    active.sort_by_key(|f| f.start);
+    let mut entries = Vec::with_capacity(history_len);
+    let mut cursor = 0usize;
+    for fold in active {
+        if fold.start >= history_len {
+            break;
+        }
+        let end = fold.end.min(history_len - 1);
+        if fold.start < cursor {
+            continue;
+        }
+        entries.extend((cursor..fold.start).map(ProjectedEntry::Raw));
+        entries.push(ProjectedEntry::Marker {
+            start: fold.start,
+            end,
+        });
+        cursor = end + 1;
+    }
+    entries.extend((cursor..history_len).map(ProjectedEntry::Raw));
+    entries
+}
+
+/// Translate a projected index to a raw history index (marker → its first raw message).
+pub fn projected_to_raw(
+    folds: &[FoldedRange],
+    history_len: usize,
+    projected_idx: usize,
+) -> Option<usize> {
+    match projected_entries(folds, history_len).get(projected_idx)? {
+        ProjectedEntry::Raw(raw) => Some(*raw),
+        ProjectedEntry::Marker { start, .. } => Some(*start),
+    }
+}
+
+/// Translate a raw history index to its projected index (folded raw → marker position).
+pub fn raw_to_projected(
+    folds: &[FoldedRange],
+    history_len: usize,
+    raw_idx: usize,
+) -> Option<usize> {
+    projected_entries(folds, history_len)
+        .iter()
+        .position(|entry| match entry {
+            ProjectedEntry::Raw(raw) => *raw == raw_idx,
+            ProjectedEntry::Marker { start, end } => raw_idx >= *start && raw_idx <= *end,
+        })
+}
+
+/// Translate an inclusive projected range to raw indices, expanding markers at both ends.
+pub fn projected_range_to_raw(
+    folds: &[FoldedRange],
+    history_len: usize,
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    if start > end {
+        return None;
+    }
+    let entries = projected_entries(folds, history_len);
+    let raw_start = match entries.get(start)? {
+        ProjectedEntry::Raw(raw) => *raw,
+        ProjectedEntry::Marker { start, .. } => *start,
+    };
+    let raw_end = match entries.get(end)? {
+        ProjectedEntry::Raw(raw) => *raw,
+        ProjectedEntry::Marker { end, .. } => *end,
+    };
+    (raw_start <= raw_end).then_some((raw_start, raw_end))
 }
 
 fn has_tool_call(message: &Message) -> bool {
@@ -240,15 +500,93 @@ fn validate_atomic_tool_pairs(
     Ok(())
 }
 
+/// Build a compact, human-readable summary for an auto-folded range.
+fn summarize_range(messages: &[Message], start: usize, end: usize) -> String {
+    let slice = &messages[start..=end];
+    let user_turns = slice.iter().filter(|m| m.role == Role::User).count();
+    let mut tool_names: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
+    let mut snippets: Vec<String> = Vec::new();
+    for m in slice {
+        for b in &m.content {
+            match b {
+                ContentBlock::Text(text) if !text.trim().is_empty() => {
+                    if snippets.len() < 24 {
+                        let role = match m.role {
+                            Role::User => "user",
+                            Role::Assistant => "assistant",
+                            Role::Tool => "tool",
+                            Role::System => "system",
+                        };
+                        snippets.push(format!("{role}: {}", clip(text, 200)));
+                    }
+                }
+                ContentBlock::ToolCall(call) => {
+                    if !tool_names.contains(&call.name) {
+                        tool_names.push(call.name.clone());
+                    }
+                    for key in ["path", "file_path", "file"] {
+                        if let Some(v) = call.arguments.get(key).and_then(Value::as_str)
+                            && !paths.contains(&v.to_string())
+                        {
+                            paths.push(v.to_string());
+                        }
+                    }
+                }
+                ContentBlock::ToolResult(r) if snippets.len() < 24 => {
+                    snippets.push(format!(
+                        "{}: {}",
+                        if r.is_error { "error" } else { "result" },
+                        clip(&r.content, 160)
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    let tool_calls: usize = slice
+        .iter()
+        .map(|m| {
+            m.content
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::ToolCall(_)))
+                .count()
+        })
+        .sum();
+    let mut summary = format!(
+        "{} earlier messages compacted ({user_turns} user, {tool_calls} tool calls)",
+        slice.len()
+    );
+    if !tool_names.is_empty() {
+        summary.push_str(&format!("; tools: {}", tool_names.join(",")));
+    }
+    if !paths.is_empty() {
+        summary.push_str(&format!("; files: {}", paths.join(", ")));
+    }
+    for s in &snippets {
+        summary.push_str(&format!(
+            "
+- {s}"
+        ));
+    }
+    summary
+}
+
 fn flatten_message(message: &Message) -> String {
     let mut parts = Vec::new();
     for block in &message.content {
         match block {
+            ContentBlock::ThinkingSigned { text, signature } => {
+                parts.push(format!("{text} {signature}"))
+            }
             ContentBlock::Text(text) | ContentBlock::Thinking(text) => parts.push(text.clone()),
             ContentBlock::ToolCall(call) => {
                 parts.push(format!("tool_call:{} {}", call.name, call.arguments));
             }
             ContentBlock::ToolResult(result) => parts.push(result.content.clone()),
+            // Opaque payload: contributes to byte accounting via its data
+            // length but has no searchable plaintext.
+            ContentBlock::RedactedThinking { data } => parts.push(data.clone()),
         }
     }
     parts.join(" ")
@@ -256,6 +594,11 @@ fn flatten_message(message: &Message) -> String {
 
 fn message_bytes(message: &Message) -> usize {
     flatten_message(message).len()
+}
+
+/// Bytes the provider receives for an already-projected history.
+fn projected_bytes_of(projected: &[Message]) -> usize {
+    projected.iter().map(message_bytes).sum()
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -304,7 +647,9 @@ mod tests {
         // Starting on ToolResult (index 2) without its ToolCall (index 1) must fail.
         assert!(index.fold(&msgs, 2, 3, "bad").is_err());
         // Folding the whole atomic pair (0..=3) succeeds.
-        let id = index.fold(&msgs, 0, 3, "Inspected auth.rs; all good.").unwrap();
+        let id = index
+            .fold(&msgs, 0, 3, "Inspected auth.rs; all good.")
+            .unwrap();
         assert_eq!(id, "f0001");
     }
 
@@ -324,14 +669,248 @@ mod tests {
         assert_eq!(status.active_folds, 1);
 
         // Search finds hidden needle inside the folded range and reports fold_id.
+        // The index is projected: the whole fold is the single marker at 0.
         let hits = index.search(&msgs, "secret_needle");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].message_index, 2);
+        assert_eq!(hits[0].message_index, 0);
         assert_eq!(hits[0].fold_id.as_deref(), Some(id.as_str()));
+
+        // A visible hit after the fold is also projected (raw 4 -> projected 1).
+        let hits = index.search(&msgs, "billing");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_index, 1);
+        assert_eq!(hits[0].fold_id, None);
 
         // Unfolding restores the exact original history.
         index.unfold(&id).unwrap();
         assert_eq!(index.project(&msgs), msgs);
+        assert_eq!(index.status(&msgs).active_folds, 0);
+    }
+
+    #[test]
+    fn auto_fold_shrinks_old_context_without_splitting_tool_pairs() {
+        let mut msgs = Vec::new();
+        for i in 0..12 {
+            msgs.push(Message::user(format!("question {i} {}", "x".repeat(120))));
+            if i % 3 == 0 {
+                let id = format!("c{i}");
+                msgs.push(Message::assistant(vec![ContentBlock::ToolCall(ToolCall {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    arguments: json!({"path": "a.rs"}),
+                })]));
+                msgs.push(Message::new(
+                    Role::Tool,
+                    vec![ContentBlock::ToolResult(ToolResult {
+                        tool_call_id: id,
+                        content: "file body".into(),
+                        is_error: false,
+                    })],
+                ));
+            } else {
+                msgs.push(Message::assistant(vec![ContentBlock::text(
+                    "answer ".repeat(40),
+                )]));
+            }
+        }
+
+        let mut index = CompactionIndex::new();
+        // Unknown context limit disables auto-fold entirely (no guessed window),
+        // even for a history far beyond any plausible budget.
+        let mut oversized = msgs.clone();
+        oversized.push(Message::user("x".repeat(500_000)));
+        assert_eq!(index.auto_fold(&oversized, None), None);
+        assert!(index.folds().is_empty());
+        assert_eq!(index.auto_fold(&msgs, None), None);
+        assert_eq!(index.auto_fold(&msgs, Some(10_000)), None);
+
+        let id = index.auto_fold(&msgs, Some(200)).expect("auto fold");
+        let fold = index
+            .folds()
+            .iter()
+            .find(|f| f.id == id && f.active)
+            .expect("active fold");
+        // The cut never separates a tool call from its result.
+        if has_tool_call(&msgs[fold.end]) {
+            assert!(!is_tool_result_turn(&msgs[fold.end + 1]));
+        }
+        // Projection is what the provider receives: it must actually shrink.
+        let projected = index.project(&msgs);
+        assert!(projected.len() < msgs.len());
+        assert_eq!(index.status(&msgs).active_folds, 1);
+    }
+
+    #[test]
+    fn auto_fold_is_idempotent_so_the_request_prefix_stays_cacheable() {
+        let mut msgs = Vec::new();
+        for i in 0..12 {
+            msgs.push(Message::user(format!("question {i} {}", "x".repeat(120))));
+            msgs.push(Message::assistant(vec![ContentBlock::text(
+                "answer ".repeat(40),
+            )]));
+        }
+
+        let mut index = CompactionIndex::new();
+        let first = index.auto_fold(&msgs, Some(200)).expect("auto fold");
+        let prefix = index.project(&msgs);
+        let folds_after_first = index.folds().len();
+
+        // A later tool round with the same history must not re-fold: a new fold
+        // id would change the first projected message and bust the prompt cache.
+        assert_eq!(index.auto_fold(&msgs, Some(200)), None);
+        assert_eq!(index.folds().len(), folds_after_first);
+        assert_eq!(index.project(&msgs), prefix);
+
+        let marker = prefix.first().expect("fold marker leads the request");
+        assert!(
+            flatten_message(marker).contains(&first),
+            "fold marker must stay the same id: {}",
+            flatten_message(marker)
+        );
+    }
+
+    #[test]
+    fn auto_fold_does_not_rewrite_prefix_for_small_growth() {
+        let mut msgs = Vec::new();
+        for i in 0..12 {
+            msgs.push(Message::user(format!("question {i} {}", "x".repeat(120))));
+            msgs.push(Message::assistant(vec![ContentBlock::text(
+                "answer ".repeat(40),
+            )]));
+        }
+
+        let mut index = CompactionIndex::new();
+        let first = index.auto_fold(&msgs, Some(200)).expect("auto fold");
+        let covered = index
+            .folds()
+            .iter()
+            .find(|f| f.id == first && f.active)
+            .expect("active fold")
+            .end;
+        let prefix = index.project(&msgs);
+
+        // One more tool round (+2 messages): the candidate fold would grow
+        // by 2, far below the amortization threshold — prefix must not move.
+        msgs.push(Message::user(format!("question 12 {}", "x".repeat(120))));
+        msgs.push(Message::assistant(vec![ContentBlock::text(
+            "answer ".repeat(40),
+        )]));
+        assert_eq!(index.auto_fold(&msgs, Some(200)), None);
+        assert_eq!(index.project(&msgs).first(), prefix.first());
+
+        // Substantial growth (>= covered/2, min 8) does extend the fold.
+        for i in 13..21 {
+            msgs.push(Message::user(format!("question {i} {}", "x".repeat(120))));
+            msgs.push(Message::assistant(vec![ContentBlock::text(
+                "answer ".repeat(40),
+            )]));
+        }
+        let _ = covered;
+        assert!(
+            index.auto_fold(&msgs, Some(200)).is_some() || {
+                // Hard-overflow path may also have fired earlier; either way an
+                // active fold starting at 0 must cover the deeper range now.
+                index
+                    .folds()
+                    .iter()
+                    .any(|f| f.active && f.start == 0 && f.end > covered)
+            }
+        );
+    }
+
+    #[test]
+    fn short_oversized_history_folds_and_can_be_restored() {
+        let mut msgs = sample_conversation();
+        msgs[0] = Message::user("long question".repeat(1000));
+        msgs.push(Message::user("latest"));
+        msgs.push(Message::assistant(vec![ContentBlock::text("answer")]));
+        let mut index = CompactionIndex::new();
+        let id = index.auto_fold(&msgs, Some(1000)).expect("short history");
+        let projected = index.project(&msgs);
+        assert!(projected_bytes_of(&projected) < 4000);
+        assert!(projected.ends_with(&msgs[msgs.len() - 2..]));
+        index.unfold(&id).unwrap();
+        assert_eq!(index.project(&msgs), msgs);
+    }
+
+    #[test]
+    fn auto_fold_reaches_beyond_an_existing_marker() {
+        let mut msgs = vec![Message::user("x"); 14];
+        msgs[9] = Message::user("y".repeat(20_000));
+        let mut index = CompactionIndex::new();
+        index.fold(&msgs, 0, 8, "previous").unwrap();
+        let id = index.auto_fold(&msgs, Some(1000)).unwrap();
+        assert!(index.folds().iter().any(|f| f.id == id && f.end >= 9));
+        assert!(index.status(&msgs).projected_bytes < 4000);
+    }
+
+    #[test]
+    fn auto_fold_reaches_past_the_keep_recent_floor_for_an_oversized_tail() {
+        // Tail alone blows the budget: the first pass keeps 8 recent messages
+        // and stays over, so folding must continue deeper rather than resending.
+        let mut msgs = Vec::new();
+        for i in 0..14 {
+            msgs.push(Message::user(format!("q{i} {}", "x".repeat(400))));
+            msgs.push(Message::assistant(vec![ContentBlock::text(
+                "a".repeat(400),
+            )]));
+        }
+
+        let mut index = CompactionIndex::new();
+        index.auto_fold(&msgs, Some(300)).expect("auto fold");
+        let status = index.status(&msgs);
+        assert!(
+            status.projected_bytes < status.raw_bytes / 2,
+            "projection must shrink substantially: {status:?}"
+        );
+    }
+
+    #[test]
+    fn projected_indices_translate_to_raw_spans() {
+        let msgs: Vec<Message> = (0..6).map(|i| Message::user(format!("m{i}"))).collect();
+        let mut index = CompactionIndex::new();
+        let inner = index.fold(&msgs, 1, 2, "b-c").unwrap();
+
+        // Projected view: [m0, marker(1..=2), m3, m4, m5]
+        assert_eq!(index.project(&msgs).len(), 5);
+        assert_eq!(index.raw_to_projected(6, 0), Some(0));
+        assert_eq!(index.raw_to_projected(6, 1), Some(1));
+        assert_eq!(index.raw_to_projected(6, 2), Some(1));
+        assert_eq!(index.raw_to_projected(6, 3), Some(2));
+        assert_eq!(index.raw_to_projected(6, 5), Some(4));
+        assert_eq!(index.projected_to_raw(6, 0), Some(0));
+        assert_eq!(index.projected_to_raw(6, 1), Some(1));
+        assert_eq!(index.projected_to_raw(6, 2), Some(3));
+        assert_eq!(index.projected_to_raw(6, 5), None);
+
+        // Folding projected 1..=3 (marker..m4) must expand to raw 1..=4,
+        // superseding the inner fold.
+        assert_eq!(index.projected_range_to_raw(6, 1, 3), Some((1, 4)));
+        assert_eq!(index.projected_range_to_raw(6, 1, 1), Some((1, 2)));
+        let (_, raw_start, raw_end) = {
+            let (s, e) = index.projected_range_to_raw(6, 1, 3).unwrap();
+            ((), s, e)
+        };
+        let outer = index.fold(&msgs, raw_start, raw_end, "b-e").unwrap();
+        let outer_fold = index.folds().iter().find(|f| f.id == outer).unwrap();
+        assert_eq!((outer_fold.start, outer_fold.end), (1, 4));
+        assert_eq!(outer_fold.level, 2);
+        assert!(!index.folds().iter().find(|f| f.id == inner).unwrap().active);
+    }
+
+    #[test]
+    fn unfold_of_superseded_fold_errors_as_covered() {
+        let msgs = sample_conversation();
+        let mut index = CompactionIndex::new();
+        let inner = index.fold(&msgs, 0, 2, "Read auth.rs").unwrap();
+        let outer = index.fold(&msgs, 0, 3, "Full auth review").unwrap();
+
+        let error = index.unfold(&inner).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("covered"), "{text}");
+        assert!(text.contains(&outer), "{text}");
+
+        index.unfold(&outer).unwrap();
         assert_eq!(index.status(&msgs).active_folds, 0);
     }
 

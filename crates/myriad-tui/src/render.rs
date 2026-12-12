@@ -6,12 +6,10 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph,
-};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph};
 
 use crate::app::{
-    App, EFFORT_LEVELS, Focus, HitAction, Item, LOGIN_PROVIDERS, Modal, NoticeLevel, PickerTarget,
+    App, DEFAULT_EFFORT, Focus, HitAction, Item, LOGIN_PROVIDERS, Modal, NoticeLevel, PickerTarget,
     ScrollZone, ToolState, WorkerView,
 };
 use crate::diff::highlight_diff;
@@ -83,8 +81,9 @@ pub fn draw_with_hits(frame: &mut Frame, app: &App, hits: &mut HitMap) {
 
     let activity_height = if app.busy { 1 } else { 0 };
     let prompt_w = width_of("\u{276f} ");
-    let composer_text_w = (area.width as usize).saturating_sub(2 + prompt_w).max(4);
-    let (composer_lines, _, _) = layout_composer(&app.input.text, app.input.cursor, composer_text_w);
+    let composer_text_w = (area.width as usize).saturating_sub(2 + prompt_w).max(1);
+    let (composer_lines, _, _) =
+        layout_composer(&app.input.text, app.input.cursor, composer_text_w);
     let composer_height = (composer_lines.len().clamp(1, 6) as u16) + 2;
     let rows = Layout::vertical([
         Constraint::Min(4),
@@ -96,8 +95,8 @@ pub fn draw_with_hits(frame: &mut Frame, app: &App, hits: &mut HitMap) {
 
     let show_rail = app.rail.visible && rows[0].width > RAIL_WIDTH + 24;
     if show_rail {
-        let columns =
-            Layout::horizontal([Constraint::Min(24), Constraint::Length(RAIL_WIDTH)]).split(rows[0]);
+        let columns = Layout::horizontal([Constraint::Min(24), Constraint::Length(RAIL_WIDTH)])
+            .split(rows[0]);
         draw_transcript(frame, app, columns[0], hits);
         draw_rail(frame, app, columns[1], hits);
     } else {
@@ -181,16 +180,27 @@ fn format_tokens(tokens: u64) -> String {
 }
 
 fn draw_activity(frame: &mut Frame, app: &App, area: Rect) {
+    if app.cancel_pending() {
+        frame.render_widget(
+            Paragraph::new("  Press Esc again to interrupt").style(theme::accent()),
+            area,
+        );
+        return;
+    }
     let elapsed = (app.busy_ticks as f64 * 0.06).max(0.1);
-    let mut spans = vec![
-        Span::styled(format!("  {} ", spinner(app)), theme::accent()),
-    ];
+    let mut spans = vec![Span::styled(
+        format!("  {} ", spinner(app)),
+        theme::accent(),
+    )];
     spans.extend(theme::shimmer_spans("Working\u{2026}", app.tick));
     let mut meta = format!("  ({elapsed:.1}s");
     if app.tokens_used > 0 {
-        meta.push_str(&format!(" \u{00b7} \u{2191} {} tok", format_tokens(app.tokens_used)));
+        meta.push_str(&format!(
+            " \u{00b7} \u{2191} {} tok",
+            format_tokens(app.tokens_used)
+        ));
     }
-    meta.push_str(" \u{00b7} esc to interrupt)");
+    meta.push_str(" \u{00b7} esc esc to interrupt)");
     spans.push(Span::styled(meta, theme::dim()));
 
     frame.render_widget(
@@ -200,14 +210,20 @@ fn draw_activity(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
-    let inner = Rect {
-        x: area.x.saturating_add(2),
-        y: area.y,
-        width: area.width.saturating_sub(4).max(10),
-        height: area.height,
-    };
-    let width = (inner.width as usize).min(108).max(10);
-    let (lines, user_ranges) = if app.items.is_empty() {
+    let mut inner = area;
+    if let Some((id, _)) = &app.viewing_subagent {
+        let banner = format!("viewing subagent {id} \u{2014} /back to return");
+        let lines = wrap_lines(
+            &[Line::from(Span::styled(banner, theme::accent()))],
+            area.width as usize,
+        );
+        let height = (lines.len() as u16).min(inner.height.saturating_sub(1));
+        frame.render_widget(Paragraph::new(lines), Rect { height, ..area });
+        inner.y += height;
+        inner.height -= height;
+    }
+    let width = (inner.width as usize).max(1);
+    let (lines, user_ranges) = if app.items.is_empty() && app.viewing_subagent.is_none() {
         (wrap_lines(&welcome_lines(app, width), width), Vec::new())
     } else {
         let mut all_lines = Vec::new();
@@ -218,7 +234,7 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) 
             let start = all_lines.len();
             all_lines.extend(item_lines);
             let end = all_lines.len();
-            if matches!(item, Item::User { .. }) {
+            if app.viewing_subagent.is_none() && matches!(item, Item::User { .. }) {
                 ranges.push((start, end, user_idx));
                 user_idx += 1;
             }
@@ -249,9 +265,14 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) 
     }
 
     frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .style(Style::default().bg(theme::BG))
-            .scroll((offset as u16, 0)),
+        Paragraph::new(Text::from(
+            lines
+                .into_iter()
+                .skip(offset)
+                .take(height)
+                .collect::<Vec<_>>(),
+        ))
+        .style(Style::default().bg(theme::BG)),
         inner,
     );
 }
@@ -259,9 +280,17 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) 
 /// Build the unwrapped transcript lines for the current state.
 pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    if app.items.is_empty() {
+    if app.items.is_empty() && app.viewing_subagent.is_none() {
         lines.extend(welcome_lines(app, width));
         return lines;
+    }
+
+    if let Some((id, _)) = &app.viewing_subagent {
+        lines.push(Line::from(Span::styled(
+            format!("viewing subagent {id} \u{2014} /back to return"),
+            theme::accent(),
+        )));
+        lines.push(Line::from(""));
     }
 
     for item in &app.items {
@@ -275,72 +304,104 @@ pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 fn single_item_lines(app: &App, item: &Item) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     match item {
-            Item::User { text } => {
-                for (index, raw) in text.lines().enumerate() {
-                    let mut spans = vec![Span::styled(
-                        if index == 0 { "\u{276f} " } else { "  " }.to_string(),
-                        theme::bold(theme::accent()),
-                    )];
-                    spans.extend(crate::markdown::inline(raw, theme::bold(theme::text())));
+        Item::User { text } => {
+            for (index, raw) in text.lines().enumerate() {
+                let mut spans = vec![Span::styled(
+                    if index == 0 { "\u{276f} " } else { "  " }.to_string(),
+                    theme::bold(theme::accent()),
+                )];
+                spans.extend(crate::markdown::inline(raw, theme::bold(theme::text())));
+                lines.push(Line::from(spans));
+            }
+        }
+        Item::Assistant { text, footer } => {
+            lines.extend(crate::markdown::render(text));
+            if let Some(footer) = footer {
+                lines.push(Line::from(Span::styled(footer.clone(), theme::dim())));
+            }
+        }
+        Item::Subagent {
+            id,
+            role,
+            model,
+            items,
+        } => {
+            let label = match model {
+                Some(model) => format!("Subagent {role} \u{00b7} {model} \u{00b7} {id}"),
+                None => format!("Subagent {role} \u{00b7} {id}"),
+            };
+            lines.push(Line::from(Span::styled(label, theme::accent())));
+            for child in items {
+                for line in single_item_lines(app, child) {
+                    let mut spans = vec![Span::raw("  ".to_string())];
+                    spans.extend(line.spans);
                     lines.push(Line::from(spans));
                 }
             }
-            Item::Assistant { text } => {
-                lines.extend(crate::markdown::render(text));
-            }
-            Item::Thinking { text } => {
-                lines.extend(thinking_lines(text, app.verbose));
-            }
-            Item::Tool {
-                name,
-                summary,
-                state,
-                preview,
-                diff,
-                ..
-            } => {
-                lines.push(tool_header(app, name, summary, *state));
-                if !preview.is_empty() && (app.verbose || *state == ToolState::Err) {
-                    let limit = if app.verbose {
-                        usize::MAX
-                    } else {
-                        COMPACT_PREVIEW_LINES
-                    };
-                    for (idx, raw) in preview.lines().take(limit).enumerate() {
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                if idx == 0 { "  \u{23bf}  " } else { "     " }.to_string(),
-                                theme::dim(),
-                            ),
-                            Span::styled(raw.to_string(), theme::muted()),
-                        ]));
-                    }
-                }
-                if let Some(diff) = diff {
-                    lines.extend(diff_lines(diff, app.verbose));
-                }
-            }
-            Item::Notice { level, text } => {
-                let (marker, style) = match level {
-                    NoticeLevel::Info => ("\u{00b7} ", theme::muted()),
-                    NoticeLevel::Warn => ("! ", Style::default().fg(theme::PLAN)),
-                    NoticeLevel::Error => ("\u{2717} ", Style::default().fg(theme::FAILED)),
+        }
+        Item::Thinking {
+            text,
+            title,
+            started_ms,
+            completed_ms,
+        } => {
+            let streaming = completed_ms.is_none() && *started_ms > 0;
+            let duration_ms = match (started_ms, completed_ms) {
+                (s, Some(e)) if *s > 0 && e >= s => Some(e - s),
+                _ => None,
+            };
+            lines.extend(thinking_lines(text, title, streaming, duration_ms));
+        }
+        Item::Tool {
+            name,
+            summary,
+            state,
+            preview,
+            diff,
+            ..
+        } => {
+            lines.push(tool_header(app, name, summary, *state));
+            if !preview.is_empty() && (app.verbose || *state == ToolState::Err) {
+                let limit = if app.verbose {
+                    usize::MAX
+                } else {
+                    COMPACT_PREVIEW_LINES
                 };
-                for (index, raw) in text.lines().enumerate() {
+                for (idx, raw) in preview.lines().take(limit).enumerate() {
                     lines.push(Line::from(vec![
                         Span::styled(
-                            if index == 0 {
-                                marker.to_string()
-                            } else {
-                                "  ".to_string()
-                            },
-                            style,
+                            if idx == 0 { "  \u{23bf}  " } else { "     " }.to_string(),
+                            theme::dim(),
                         ),
-                        Span::styled(raw.to_string(), style),
+                        Span::styled(raw.to_string(), theme::muted()),
                     ]));
                 }
             }
+            if let Some(diff) = diff {
+                lines.extend(diff_lines(diff, app.verbose));
+            }
         }
+        Item::Notice { level, text } => {
+            let (marker, style) = match level {
+                NoticeLevel::Info => ("\u{00b7} ", theme::muted()),
+                NoticeLevel::Warn => ("! ", Style::default().fg(theme::PLAN)),
+                NoticeLevel::Error => ("\u{2717} ", Style::default().fg(theme::FAILED)),
+            };
+            for (index, raw) in text.lines().enumerate() {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if index == 0 {
+                            marker.to_string()
+                        } else {
+                            "  ".to_string()
+                        },
+                        style,
+                    ),
+                    Span::styled(raw.to_string(), style),
+                ]));
+            }
+        }
+    }
     lines
 }
 
@@ -375,7 +436,7 @@ fn truncate_str(s: &str, max_w: usize) -> String {
 }
 
 fn welcome_lines(app: &App, available_width: usize) -> Vec<Line<'static>> {
-    let box_w = available_width.min(92).max(36);
+    let box_w = available_width.clamp(36, 92);
     let inner_w = box_w.saturating_sub(4);
     let unconfigured = app.model.is_empty() || app.model == "unconfigured";
 
@@ -384,10 +445,7 @@ fn welcome_lines(app: &App, available_width: usize) -> Vec<Line<'static>> {
             Span::styled("\u{25c6} ", theme::bold(theme::accent())),
             Span::styled("Welcome to Myriad", theme::bold(theme::text())),
         ],
-        vec![Span::styled(
-            "coding & cyber swarm agent",
-            theme::dim(),
-        )],
+        vec![Span::styled("coding & cyber swarm agent", theme::dim())],
         vec![],
         vec![
             Span::styled("workspace  ", theme::dim()),
@@ -458,7 +516,10 @@ fn welcome_lines(app: &App, available_width: usize) -> Vec<Line<'static>> {
     lines.push(Line::from(vec![
         Span::styled("\u{256d}\u{2500}", theme::dim()),
         Span::styled(title, theme::bold(theme::accent())),
-        Span::styled(format!("{}\u{256e}", "\u{2500}".repeat(top_fill)), theme::dim()),
+        Span::styled(
+            format!("{}\u{256e}", "\u{2500}".repeat(top_fill)),
+            theme::dim(),
+        ),
     ]));
 
     let two_col = box_w >= 74;
@@ -477,7 +538,11 @@ fn welcome_lines(app: &App, available_width: usize) -> Vec<Line<'static>> {
             lines.push(Line::from(row));
         }
     } else {
-        for r in left_rows.into_iter().chain(std::iter::once(vec![])).chain(right_rows) {
+        for r in left_rows
+            .into_iter()
+            .chain(std::iter::once(vec![]))
+            .chain(right_rows)
+        {
             let mut row = vec![Span::styled("\u{2502} ", theme::dim())];
             row.extend(pad_spans_to(r, inner_w));
             row.push(Span::styled(" \u{2502}", theme::dim()));
@@ -486,41 +551,62 @@ fn welcome_lines(app: &App, available_width: usize) -> Vec<Line<'static>> {
     }
 
     lines.push(Line::from(Span::styled(
-        format!("\u{2570}{}\u{256f}", "\u{2500}".repeat(box_w.saturating_sub(2))),
+        format!(
+            "\u{2570}{}\u{256f}",
+            "\u{2500}".repeat(box_w.saturating_sub(2))
+        ),
         theme::dim(),
     )));
     lines
 }
 
-fn thinking_lines(text: &str, verbose: bool) -> Vec<Line<'static>> {
-    let all: Vec<&str> = text.lines().collect();
-    if verbose {
-        return all
-            .iter()
-            .enumerate()
-            .map(|(index, raw)| {
-                Line::from(vec![
-                    Span::styled(
-                        if index == 0 { "\u{2234} " } else { "\u{2502} " }.to_string(),
-                        theme::dim(),
-                    ),
-                    Span::styled((*raw).to_string(), theme::italic(theme::dim())),
-                ])
-            })
-            .collect();
+fn fmt_thought_duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m{}s", s / 60, s % 60)
     }
-    let first = all.first().copied().unwrap_or("");
-    let mut spans = vec![
-        Span::styled("\u{2234} ".to_string(), theme::dim()),
-        Span::styled(first.to_string(), theme::italic(theme::dim())),
-    ];
-    if all.len() > 1 {
-        spans.push(Span::styled(
-            format!("  (+{} lines \u{00b7} ctrl+o)", all.len() - 1),
-            theme::dim(),
-        ));
+}
+
+/// Keep the provider's reasoning summary visible after completion and replay.
+fn thinking_lines(
+    text: &str,
+    title: &Option<String>,
+    streaming: bool,
+    duration_ms: Option<u64>,
+) -> Vec<Line<'static>> {
+    let header = if streaming {
+        match &title {
+            Some(t) => format!("\u{2234} Thinking: {t}"),
+            None => "\u{2234} Thinking".to_string(),
+        }
+    } else {
+        let mut h = match &title {
+            Some(t) => format!("\u{2234} Thought: {t}"),
+            None => "\u{2234} Thought".to_string(),
+        };
+        if let Some(ms) = duration_ms {
+            h.push_str(&format!(" \u{00b7} {}", fmt_thought_duration(ms)));
+        }
+        h
+    };
+    let header_line = Line::from(Span::styled(
+        header,
+        if streaming {
+            theme::accent()
+        } else {
+            theme::dim()
+        },
+    ));
+    let mut lines = vec![header_line];
+    for raw in text.lines() {
+        lines.push(Line::from(vec![
+            Span::styled("\u{2502} ".to_string(), theme::dim()),
+            Span::styled(raw.to_string(), theme::italic(theme::dim())),
+        ]));
     }
-    vec![Line::from(spans)]
+    lines
 }
 
 fn tool_header(app: &App, name: &str, summary: &str, state: ToolState) -> Line<'static> {
@@ -556,10 +642,7 @@ fn tool_header(app: &App, name: &str, summary: &str, state: ToolState) -> Line<'
 }
 
 fn diff_lines(diff: &str, verbose: bool) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = highlight_diff(diff)
-        .into_iter()
-        .map(indent)
-        .collect();
+    let mut lines: Vec<Line<'static>> = highlight_diff(diff).into_iter().map(indent).collect();
     if !verbose && lines.len() > COMPACT_DIFF_LINES {
         let hidden = lines.len() - COMPACT_DIFF_LINES;
         lines.truncate(COMPACT_DIFF_LINES);
@@ -605,7 +688,7 @@ fn draw_workers(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
         .filter(|worker| worker.status == crate::app::WorkerStatus::Running)
         .count();
     let header_note = if app.rail.workers.is_empty() {
-        format!("  0 tasks")
+        "  0 tasks".to_string()
     } else {
         format!(
             "  {} tasks \u{00b7} {running} run \u{00b7} click",
@@ -862,7 +945,10 @@ fn draw_inspector(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
         hits,
     );
 
-    let mut diff_lines = vec![Line::from(Span::styled("DIFF", theme::bold(theme::muted())))];
+    let mut diff_lines = vec![Line::from(Span::styled(
+        "DIFF",
+        theme::bold(theme::muted()),
+    ))];
     if app.rail.diff.trim().is_empty() {
         diff_lines.push(Line::from(Span::styled("no changes yet", theme::dim())));
     } else {
@@ -926,6 +1012,11 @@ pub(crate) fn layout_composer(
     let mut cursor_set = false;
 
     for (idx, ch) in text.chars().enumerate() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + cw > width && col > 0 {
+            lines.push(String::new());
+            col = 0;
+        }
         if idx == cursor_char {
             cursor_row = lines.len() - 1;
             cursor_col = col;
@@ -936,16 +1027,15 @@ pub(crate) fn layout_composer(
             col = 0;
             continue;
         }
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if col + cw > width && col > 0 {
-            lines.push(String::new());
-            col = 0;
-        }
         lines.last_mut().unwrap().push(ch);
         col += cw;
     }
 
     if !cursor_set {
+        if col >= width {
+            lines.push(String::new());
+            col = 0;
+        }
         cursor_row = lines.len() - 1;
         cursor_col = col;
     }
@@ -984,10 +1074,14 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
 
     let prompt = "\u{276f} ";
     let prompt_w = width_of(prompt) as u16;
-    let text_width = (inner.width as usize).saturating_sub(prompt_w as usize).max(4);
+    let text_width = (inner.width as usize)
+        .saturating_sub(prompt_w as usize)
+        .max(1);
 
     if app.input.text.is_empty() {
-        let hint = if app.rail.steer_target().is_some() {
+        let hint = if app.viewing_subagent.is_some() {
+            "send a follow-up to this subagent"
+        } else if app.rail.steer_target().is_some() {
             "steer this worker, or /command"
         } else {
             "ask anything, / for commands, @ for files"
@@ -1029,10 +1123,7 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
             ])
         })
         .collect();
-    frame.render_widget(
-        Paragraph::new(rendered).scroll((scroll_y as u16, 0)),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(rendered).scroll((scroll_y as u16, 0)), inner);
 
     if focused {
         let vis_row = cursor_row.saturating_sub(scroll_y);
@@ -1046,10 +1137,9 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
 }
 
 fn context_capacity_badge(app: &App) -> Option<(String, Style)> {
-    if let Some(limit) = app.context_limit.filter(|&l| l > 0) {
-        let pct = ((app.context_used as f64 / limit as f64) * 100.0)
-            .round()
-            .min(100.0) as u64;
+    let (used, limit) = app.visible_context();
+    if let Some(limit) = limit.filter(|&l| l > 0) {
+        let pct = ((used as f64 / limit as f64) * 100.0).round().min(100.0) as u64;
         let style = if pct >= 85 {
             Style::default().fg(theme::FAILED)
         } else if pct >= 60 {
@@ -1060,13 +1150,13 @@ fn context_capacity_badge(app: &App) -> Option<(String, Style)> {
         Some((
             format!(
                 " ctx {}/{} ({pct}%) ",
-                format_tokens(app.context_used),
+                format_tokens(used),
                 format_tokens(limit)
             ),
             style,
         ))
-    } else if app.context_used > 0 {
-        Some((format!(" ctx {} ", format_tokens(app.context_used)), theme::dim()))
+    } else if used > 0 {
+        Some((format!(" ctx {} ", format_tokens(used)), theme::dim()))
     } else {
         None
     }
@@ -1161,10 +1251,7 @@ fn draw_palette(frame: &mut Frame, app: &App, composer: Rect, hits: &mut HitMap)
                 Style::default()
             };
             ListItem::new(Line::from(vec![
-                Span::styled(
-                    if active { "\u{25b8} " } else { "  " },
-                    theme::accent(),
-                ),
+                Span::styled(if active { "\u{25b8} " } else { "  " }, theme::accent()),
                 Span::styled(
                     format!("{:<18}", truncate_str(&item.label, 17)),
                     if active {
@@ -1254,8 +1341,8 @@ fn draw_model_picker(
     effort_index: usize,
     hits: &mut HitMap,
 ) {
-    let width = area.width.min(68).max(32);
-    let height = area.height.min(20).max(9);
+    let width = area.width.min(68);
+    let height = area.height.min(20);
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -1275,8 +1362,10 @@ fn draw_model_picker(
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
+    let levels = app.picker_effort_levels(query, selected);
+    let separate_effort = levels.len() > 1 && inner.width < 60;
     let rows = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(if separate_effort { 2 } else { 1 }),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(2),
@@ -1286,7 +1375,11 @@ fn draw_model_picker(
 
     let mut target_spans = vec![Span::styled("Target: ", theme::dim())];
     let mut tx = rows[0].x + width_of("Target: ") as u16;
-    for candidate in [PickerTarget::Active, PickerTarget::Planner, PickerTarget::Executor] {
+    for candidate in [
+        PickerTarget::Active,
+        PickerTarget::Planner,
+        PickerTarget::Executor,
+    ] {
         let label = format!(" {} ", candidate.label());
         let w = width_of(&label) as u16;
         hits.push(
@@ -1295,7 +1388,8 @@ fn draw_model_picker(
                 y: rows[0].y,
                 width: w,
                 height: 1,
-            },
+            }
+            .intersection(rows[0]),
             HitAction::SetPickerTarget(candidate),
         );
         if candidate == target {
@@ -1309,21 +1403,39 @@ fn draw_model_picker(
         target_spans.push(Span::raw(" "));
         tx += w + 1;
     }
-    let effort = EFFORT_LEVELS.get(effort_index).copied().unwrap_or("default");
-    let effort_prefix = "  Effort: ";
-    let effort_w = width_of(effort_prefix) as u16 + width_of(effort) as u16;
-    hits.push(
-        Rect {
-            x: tx,
-            y: rows[0].y,
-            width: effort_w,
-            height: 1,
-        },
-        HitAction::CycleEffort,
-    );
-    target_spans.push(Span::styled(effort_prefix, theme::dim()));
-    target_spans.push(Span::styled(effort, theme::bold(theme::text())));
-    frame.render_widget(Paragraph::new(Line::from(target_spans)), rows[0]);
+    let mut header = vec![Line::from(target_spans)];
+    // No advertised ladder for this model -> no effort row at all (the
+    // `default` sentinel alone is not a level worth displaying).
+    if levels.len() > 1 {
+        let effort = levels
+            .get(effort_index)
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_EFFORT);
+        let effort_prefix = if separate_effort {
+            "Effort: "
+        } else {
+            "  Effort: "
+        };
+        if separate_effort {
+            tx = rows[0].x;
+            header.push(Line::default());
+        }
+        let effort_w = width_of(effort_prefix) as u16 + width_of(effort) as u16;
+        hits.push(
+            Rect {
+                x: tx,
+                y: rows[0].y + u16::from(separate_effort),
+                width: effort_w,
+                height: 1,
+            }
+            .intersection(rows[0]),
+            HitAction::CycleEffort,
+        );
+        let target_spans = &mut header.last_mut().unwrap().spans;
+        target_spans.push(Span::styled(effort_prefix, theme::dim()));
+        target_spans.push(Span::styled(effort, theme::bold(theme::text())));
+    }
+    frame.render_widget(Paragraph::new(header), rows[0]);
 
     let filter_line = if query.is_empty() {
         Line::from(vec![
@@ -1374,8 +1486,10 @@ fn draw_model_picker(
                 );
                 let active = idx == selected;
                 let current = *id == app.model;
-                let is_planner = !app.orch_planner.is_empty() && slot_matches_model(&app.orch_planner, id);
-                let is_executor = !app.orch_executor.is_empty() && slot_matches_model(&app.orch_executor, id);
+                let is_planner =
+                    !app.orch_planner.is_empty() && slot_matches_model(&app.orch_planner, id);
+                let is_executor =
+                    !app.orch_executor.is_empty() && slot_matches_model(&app.orch_executor, id);
                 let mut spans = vec![
                     Span::styled(if active { "\u{25b8} " } else { "  " }, theme::accent()),
                     Span::styled(
@@ -1388,7 +1502,10 @@ fn draw_model_picker(
                     ),
                 ];
                 if current {
-                    spans.push(Span::styled("  \u{2713} active", Style::default().fg(theme::DONE)));
+                    spans.push(Span::styled(
+                        "  \u{2713} active",
+                        Style::default().fg(theme::DONE),
+                    ));
                 }
                 if is_planner {
                     spans.push(Span::styled("  [P]", Style::default().fg(theme::PLAN)));
@@ -1410,13 +1527,25 @@ fn draw_model_picker(
         frame,
         rows[4],
         &[
-            ("tab target", theme::dim(), Some(HitAction::CyclePickerTarget)),
+            (
+                "tab target",
+                theme::dim(),
+                Some(HitAction::CyclePickerTarget),
+            ),
             (" \u{00b7} ", theme::dim(), None),
-            ("\u{2190}\u{2192} effort", theme::dim(), Some(HitAction::CycleEffort)),
+            (
+                "\u{2190}\u{2192} effort",
+                theme::dim(),
+                Some(HitAction::CycleEffort),
+            ),
             (" \u{00b7} ", theme::dim(), None),
             ("\u{2191}\u{2193} select", theme::dim(), None),
             (" \u{00b7} ", theme::dim(), None),
-            ("\u{21b5} apply", theme::accent(), Some(HitAction::ConfirmModal)),
+            (
+                "\u{21b5} apply",
+                theme::accent(),
+                Some(HitAction::ConfirmModal),
+            ),
             (" \u{00b7} ", theme::dim(), None),
             ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
         ],
@@ -1459,8 +1588,8 @@ fn draw_session_picker(
     hits: &mut HitMap,
 ) {
     let matches = app.filtered_sessions();
-    let width = area.width.min(82).max(46);
-    let height = area.height.min(20).max(11);
+    let width = area.width.clamp(46, 82);
+    let height = area.height.clamp(11, 20);
     let rect = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -1509,7 +1638,7 @@ fn draw_session_picker(
     if matches.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
-                "  (no saved sessions in .myriad/sessions — press ^N to start one)",
+                "  (no saved sessions in ~/.myriad/sessions — press ^N to start one)",
                 theme::dim(),
             )])),
             rows[2],
@@ -1549,14 +1678,24 @@ fn draw_session_picker(
                         },
                     ),
                 ];
+                if let Some(workspace) = &s.workspace {
+                    spans.push(Span::styled(format!("  {workspace}"), theme::dim()));
+                }
                 if s.orch_enabled {
                     spans.push(Span::styled(" [ORCH]", Style::default().fg(theme::PLAN)));
                 }
                 if s.swarm_active {
-                    spans.push(Span::styled(" [SWARM]", Style::default().fg(theme::RUNNING)));
+                    spans.push(Span::styled(
+                        " [SWARM]",
+                        Style::default().fg(theme::RUNNING),
+                    ));
                 }
                 spans.push(Span::styled(
-                    format!("  {}m \u{00b7} {}", s.message_count, format_relative_age(s.updated_at_ms)),
+                    format!(
+                        "  {}m \u{00b7} {}",
+                        s.message_count,
+                        format_relative_age(s.updated_at_ms)
+                    ),
                     theme::dim(),
                 ));
                 ListItem::new(Line::from(spans)).style(if active {
@@ -1573,11 +1712,19 @@ fn draw_session_picker(
         frame,
         rows[3],
         &[
-            ("\u{21b5} resume", theme::accent(), Some(HitAction::ConfirmModal)),
+            (
+                "\u{21b5} resume",
+                theme::accent(),
+                Some(HitAction::ConfirmModal),
+            ),
             (" \u{00b7} ", theme::dim(), None),
             ("^N new", theme::dim(), Some(HitAction::NewSessionAction)),
             (" \u{00b7} ", theme::dim(), None),
-            ("^D delete", theme::dim(), Some(HitAction::DeleteSelectedSession)),
+            (
+                "^D delete",
+                theme::dim(),
+                Some(HitAction::DeleteSelectedSession),
+            ),
             (" \u{00b7} ", theme::dim(), None),
             ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
         ],
@@ -1601,8 +1748,8 @@ fn draw_turn_picker(
     hits: &mut HitMap,
 ) {
     let matches = app.filtered_turns();
-    let width = area.width.min(82).max(46);
-    let height = area.height.min(20).max(11);
+    let width = area.width.clamp(46, 82);
+    let height = area.height.clamp(11, 20);
     let rect = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -1717,9 +1864,17 @@ fn draw_turn_picker(
             frame,
             rows[3],
             &[
-                ("\u{21b5} fork turn", theme::accent(), Some(HitAction::ConfirmModal)),
+                (
+                    "\u{21b5} fork turn",
+                    theme::accent(),
+                    Some(HitAction::ConfirmModal),
+                ),
                 (" \u{00b7} ", theme::dim(), None),
-                ("^F fork current", theme::dim(), Some(HitAction::ForkCurrentLeaf)),
+                (
+                    "^F fork current",
+                    theme::dim(),
+                    Some(HitAction::ForkCurrentLeaf),
+                ),
                 (" \u{00b7} ", theme::dim(), None),
                 ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
             ],
@@ -1729,7 +1884,11 @@ fn draw_turn_picker(
             frame,
             rows[3],
             &[
-                ("\u{21b5} revert before turn", theme::accent(), Some(HitAction::ConfirmModal)),
+                (
+                    "\u{21b5} revert before turn",
+                    theme::accent(),
+                    Some(HitAction::ConfirmModal),
+                ),
                 (" \u{00b7} ", theme::dim(), None),
                 ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
             ],
@@ -1752,8 +1911,8 @@ fn draw_message_actions(
     selected: usize,
     hits: &mut HitMap,
 ) {
-    let width = area.width.min(62).max(40);
-    let height = area.height.min(9).max(8);
+    let width = area.width.clamp(40, 62);
+    let height = area.height.clamp(8, 9);
     let rect = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -1823,8 +1982,14 @@ fn draw_message_actions(
     );
 
     let options = [
-        ("Fork from this turn", "clone into a new independent session"),
-        ("Revert before this turn", "rewind chat & restore workspace files"),
+        (
+            "Fork from this turn",
+            "clone into a new independent session",
+        ),
+        (
+            "Revert before this turn",
+            "rewind chat & restore workspace files",
+        ),
     ];
     let items: Vec<ListItem<'_>> = options
         .iter()
@@ -1865,7 +2030,11 @@ fn draw_message_actions(
         frame,
         rows[3],
         &[
-            ("\u{21b5} select", theme::accent(), Some(HitAction::ConfirmModal)),
+            (
+                "\u{21b5} select",
+                theme::accent(),
+                Some(HitAction::ConfirmModal),
+            ),
             (" \u{00b7} ", theme::dim(), None),
             ("\u{2191}\u{2193} move", theme::dim(), None),
             (" \u{00b7} ", theme::dim(), None),
@@ -1902,10 +2071,18 @@ fn render_hint_row(
     frame.render_widget(Paragraph::new(Line::from(spans)), row);
 }
 
-fn slot_matches_model(slot_label: &str, model_id: &str) -> bool {
-    let base = slot_label.split(':').next().unwrap_or(slot_label);
-    let base = base.rsplit('/').next().unwrap_or(base);
-    base == model_id
+fn slot_matches_model(slot_model: &str, model_id: &str) -> bool {
+    let base = slot_model
+        .rsplit_once(" (")
+        .map(|(head, tail)| {
+            if tail.ends_with(')') {
+                head
+            } else {
+                slot_model
+            }
+        })
+        .unwrap_or(slot_model);
+    model_id == base || model_id.rsplit('/').next() == Some(base)
 }
 
 fn draw_login_modal(
@@ -1915,8 +2092,8 @@ fn draw_login_modal(
     key: &str,
     hits: &mut HitMap,
 ) {
-    let width = area.width.min(60).max(30);
-    let height = area.height.min(11).max(8);
+    let width = area.width.clamp(30, 60);
+    let height = area.height.clamp(8, 11);
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -1930,7 +2107,10 @@ fn draw_login_modal(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::ACCENT))
-        .title(Span::styled(" Encrypted Key Vault ", theme::bold(theme::accent())))
+        .title(Span::styled(
+            " Encrypted Key Vault ",
+            theme::bold(theme::accent()),
+        ))
         .style(Style::default().bg(theme::MODAL_BG))
         .padding(Padding::horizontal(1));
     let inner = block.inner(popup);
@@ -2001,9 +2181,17 @@ fn draw_login_modal(
                 height: 1,
             },
             &[
-                ("tab provider", theme::dim(), Some(HitAction::CycleLoginProvider)),
+                (
+                    "tab provider",
+                    theme::dim(),
+                    Some(HitAction::CycleLoginProvider),
+                ),
                 (" \u{00b7} ", theme::dim(), None),
-                ("\u{21b5} save & connect", theme::accent(), Some(HitAction::ConfirmModal)),
+                (
+                    "\u{21b5} save & connect",
+                    theme::accent(),
+                    Some(HitAction::ConfirmModal),
+                ),
                 (" \u{00b7} ", theme::dim(), None),
                 ("esc close", theme::dim(), Some(HitAction::CloseOverlay)),
             ],
@@ -2045,15 +2233,6 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     if orch_on {
         let orch_label = " ORCH ";
         let orch_w = width_of(orch_label) as u16;
-        hits.push(
-            Rect {
-                x,
-                y: area.y,
-                width: orch_w,
-                height: 1,
-            },
-            HitAction::OpenModelPicker(default_target),
-        );
         x += orch_w;
         spans.push(Span::styled(
             orch_label,
@@ -2101,72 +2280,34 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
         },
         HitAction::CycleAgent,
     );
-    x += agent_w;
     spans.push(Span::styled(agent_label, theme::bold(theme::accent())));
 
-    // Clickable Model / [ORCH] slots
-    if orch_on {
+    // Model/slot labels are informational only (no click target): switching
+    // happens through the explicit ^M model button, Ctrl+M, or /model.
+    if let Some((id, _)) = &app.viewing_subagent {
+        spans.push(Span::styled(format!("  ·  child {id}"), theme::accent()));
+        if let Some(label) = app.child_model_label(id) {
+            spans.push(Span::styled(format!("  ·  {label}"), theme::muted()));
+        }
+    } else if orch_on {
         if let Some(summary) = &app.orch_summary {
-            let prefix = "  \u{00b7}  ";
-            x += width_of(prefix) as u16;
-            spans.push(Span::styled(prefix, theme::dim()));
-            if let Some((plan_part, exec_part)) = summary.split_once(" | ") {
-                let plan_w = width_of(plan_part) as u16;
-                hits.push(
-                    Rect {
-                        x,
-                        y: area.y,
-                        width: plan_w,
-                        height: 1,
-                    },
-                    HitAction::OpenModelPicker(PickerTarget::Planner),
-                );
-                x += plan_w + 3; // " | "
-                let exec_w = width_of(exec_part) as u16;
-                hits.push(
-                    Rect {
-                        x,
-                        y: area.y,
-                        width: exec_w,
-                        height: 1,
-                    },
-                    HitAction::OpenModelPicker(PickerTarget::Executor),
-                );
-            } else {
-                hits.push(
-                    Rect {
-                        x,
-                        y: area.y,
-                        width: width_of(summary) as u16,
-                        height: 1,
-                    },
-                    HitAction::OpenModelPicker(default_target),
-                );
-            }
+            spans.push(Span::styled("  \u{00b7}  ", theme::dim()));
             spans.push(Span::styled(summary.clone(), theme::muted()));
         }
     } else {
-        let model_start_x = x;
+        // The model name is informational only: switching happens through the
+        // explicit ORCH/Planner/Executor pills or the keyboard shortcut, so a
+        // stray click on the label never opens the picker.
         if !app.model.is_empty() && app.model != "unconfigured" {
-            let s = format!("  \u{00b7}  {}", app.model);
-            x += width_of(&s) as u16;
+            let s = match &app.effort {
+                Some(effort) => format!("  \u{00b7}  {} ({effort})", app.model),
+                None => format!("  \u{00b7}  {}", app.model),
+            };
             spans.push(Span::styled(s, theme::muted()));
         }
         if !app.provider.is_empty() {
             let s = format!(" ({})", app.provider);
-            x += width_of(&s) as u16;
             spans.push(Span::styled(s, theme::dim()));
-        }
-        if x > model_start_x {
-            hits.push(
-                Rect {
-                    x: model_start_x,
-                    y: area.y,
-                    width: x - model_start_x,
-                    height: 1,
-                },
-                HitAction::OpenModelPicker(PickerTarget::Active),
-            );
         }
     }
 
@@ -2180,14 +2321,21 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
         ));
     } else if let Some((level, msg, _)) = &app.toast {
         let style = match level {
-            NoticeLevel::Info => Style::default().fg(theme::DONE).add_modifier(Modifier::BOLD),
-            NoticeLevel::Warn => Style::default().fg(theme::PLAN).add_modifier(Modifier::BOLD),
-            NoticeLevel::Error => Style::default().fg(theme::FAILED).add_modifier(Modifier::BOLD),
+            NoticeLevel::Info => Style::default()
+                .fg(theme::DONE)
+                .add_modifier(Modifier::BOLD),
+            NoticeLevel::Warn => Style::default()
+                .fg(theme::PLAN)
+                .add_modifier(Modifier::BOLD),
+            NoticeLevel::Error => Style::default()
+                .fg(theme::FAILED)
+                .add_modifier(Modifier::BOLD),
         };
         right_segments.push((format!("{msg}  "), style, None));
     } else if app.focus == Focus::Rail {
         right_segments.push((
-            "j/k select \u{00b7} \u{21b5} inspect \u{00b7} s/p/m/v/x \u{00b7} esc back  ".to_string(),
+            "j/k select \u{00b7} \u{21b5} inspect \u{00b7} s/p/m/v/x \u{00b7} esc back  "
+                .to_string(),
             theme::dim(),
             None,
         ));
@@ -2282,8 +2430,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
 }
 
 fn draw_help(frame: &mut Frame, area: Rect, hits: &mut HitMap) {
-    let width = area.width.min(72).max(20);
-    let height = area.height.min(25).max(8);
+    let width = area.width.clamp(20, 72);
+    let height = area.height.clamp(8, 25);
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -2297,39 +2445,54 @@ fn draw_help(frame: &mut Frame, area: Rect, hits: &mut HitMap) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::ACCENT))
-        .title(Span::styled(" Myriad Shortcuts ", theme::bold(theme::accent())))
+        .title(Span::styled(
+            " Myriad Shortcuts ",
+            theme::bold(theme::accent()),
+        ))
         .style(Style::default().bg(theme::MODAL_BG))
         .padding(Padding::horizontal(1));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
     let mut lines = vec![
-        Line::from(Span::styled("composer & navigation", theme::bold(theme::muted()))),
+        Line::from(Span::styled(
+            "composer & navigation",
+            theme::bold(theme::muted()),
+        )),
         help_row("\u{21b5} / \u{21e7}\u{21b5}", "send \u{00b7} newline"),
-        help_row("tab / \u{21e7}tab", "switch agent (A/B) \u{00b7} Plan \u{2194} Execute"),
+        help_row(
+            "tab / \u{21e7}tab",
+            "switch agent (A/B) \u{00b7} Plan \u{2194} Execute",
+        ),
         help_row("ctrl+m", "switch model / orch Planner & Executor"),
         help_row("/login", "encrypted Vault login modal"),
         help_row("@file", "attach workspace file path"),
         help_row("\u{2191} / \u{2193}", "history \u{00b7} popup selection"),
         help_row("wheel / pgup", "scroll transcript"),
-        help_row("esc", "interrupt turn \u{00b7} close popup"),
-        help_row("ctrl+c (\u{00d7}2)", "clear/cancel \u{00b7} press twice to quit"),
+        help_row("esc", "close popup \u{00b7} press twice to interrupt"),
+        help_row(
+            "ctrl+c (\u{00d7}2)",
+            "clear/cancel \u{00b7} press twice to quit",
+        ),
         Line::from(""),
         Line::from(Span::styled("swarm rail", theme::bold(theme::muted()))),
         help_row("ctrl+b / F2", "toggle swarm rail"),
         help_row("tab", "focus rail / composer"),
-        help_row("j / k \u{00b7} \u{21b5}", "select task \u{00b7} inspect diff & stream"),
-        help_row("s / p / m", "steer \u{00b7} pause/resume \u{00b7} cycle model"),
+        help_row(
+            "j / k \u{00b7} \u{21b5}",
+            "select task \u{00b7} inspect diff & stream",
+        ),
+        help_row(
+            "s / p / m",
+            "steer \u{00b7} pause/resume \u{00b7} cycle model",
+        ),
         help_row("v / x / n", "verify+merge \u{00b7} kill \u{00b7} new task"),
         Line::from(""),
         Line::from(Span::styled("view", theme::bold(theme::muted()))),
         help_row("ctrl+o / F1", "verbose diffs \u{00b7} this help"),
     ];
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "press esc to close",
-        theme::dim(),
-    )));
+    lines.push(Line::from(Span::styled("press esc to close", theme::dim())));
 
     let width = inner.width as usize;
     let wrapped_help = wrap_lines(&lines, width);
@@ -2381,6 +2544,83 @@ mod tests {
     }
 
     #[test]
+    fn resize_reflows_full_width_and_drops_shortcuts_over_model_labels() {
+        let mut app = App::new("/ws", "m");
+        app.orch_summary = Some("planner-one | executor-two".into());
+        app.push_item(Item::Assistant {
+            text: "x".repeat(124),
+            footer: None,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(140, 18)).unwrap();
+        let mut hits = HitMap::default();
+        for width in [140, 40, 140] {
+            terminal.backend_mut().resize(width, 18);
+            terminal
+                .draw(|frame| draw_with_hits(frame, &app, &mut hits))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(width.min(124) - 1, 0)].symbol(), "x");
+            assert_eq!(buffer[(0, 1)].symbol(), if width == 40 { "x" } else { " " });
+            for col in 24..width.min(49) {
+                assert_eq!(hits.hit(col, 17), None);
+            }
+            assert_eq!(
+                hits.hit(135, 17),
+                (width == 140).then_some(HitAction::ToggleHelp)
+            );
+        }
+        assert_eq!(
+            layout_composer("abcd", 4, 4),
+            (vec!["abcd".into(), "".into()], 1, 0)
+        );
+        assert_eq!(
+            layout_composer("abc界", 3, 4),
+            (vec!["abc".into(), "界".into()], 1, 0)
+        );
+    }
+
+    #[test]
+    fn reasoning_body_survives_completion_and_replay_without_verbose() {
+        use crate::UiEvent;
+        use myriad_core::stream::{TranscriptItem, TurnEvent};
+        let mut app = App::new("/ws", "m");
+        let text = "**Checking**\n\nfirst line\nsecond line[REDACTED]";
+        app.ingest(UiEvent::Turn(TurnEvent::Thinking { text: text.into() }));
+        assert!(buffer_text(&app, 80, 20).contains("second line"));
+        app.ingest(UiEvent::Turn(TurnEvent::Text {
+            text: "done".into(),
+        }));
+        for replay in [false, true] {
+            if replay {
+                app.ingest(UiEvent::SessionLoaded {
+                    id: "c".into(),
+                    title: String::new(),
+                    parent_id: Some("p".into()),
+                    items: vec![TranscriptItem::Thinking { text: text.into() }],
+                });
+            }
+            let screen = buffer_text(&app, 80, 20);
+            assert!(screen.contains("Thought: Checking") && screen.contains("second line"));
+            assert!(!screen.contains("[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn narrow_picker_shows_effort_and_cancel_confirmation_is_visible() {
+        let mut app = App::new("/ws", "m");
+        app.set_model_catalog(vec![
+            myriad_core::ModelInfo::new("m").with_reasoning_efforts(["3"]),
+        ]);
+        app.open_model_picker();
+        app.handle_key(crate::UiKey::Right);
+        assert!(buffer_text(&app, 40, 16).contains("Effort: 3"));
+        app.handle_key(crate::UiKey::Esc);
+        app.busy = true;
+        app.handle_key(crate::UiKey::Esc);
+        assert!(buffer_text(&app, 40, 16).contains("Press Esc again"));
+    }
+
+    #[test]
     fn welcome_state_lists_the_workspace_and_commands() {
         let app = App::new("/workspace/myriad", "deepseek-chat");
         let text = buffer_text(&app, 96, 24);
@@ -2388,6 +2628,48 @@ mod tests {
         assert!(text.contains("/workspace/myriad"), "{text}");
         assert!(text.contains("/plan <goal>"), "{text}");
         assert!(text.contains("ask anything"), "{text}");
+    }
+
+    #[test]
+    fn slot_label_matches_bare_or_provider_prefixed_model_id() {
+        assert!(slot_matches_model("deepseek-v4", "deepseek-v4"));
+        assert!(slot_matches_model("deepseek-v4", "opencode-go/deepseek-v4"));
+        assert!(slot_matches_model(
+            "opencode-go/deepseek-v4",
+            "opencode-go/deepseek-v4"
+        ));
+        assert!(slot_matches_model("grok-4.7:xhigh", "grok-4.7:xhigh"));
+        assert!(slot_matches_model(
+            "grok-4.7:xhigh (high)",
+            "grok-4.7:xhigh"
+        ));
+        assert!(!slot_matches_model("grok-4.7:xhigh", "grok-4.7"));
+        assert!(!slot_matches_model(
+            "deepseek-v4",
+            "anthropic/claude-sonnet-4-5"
+        ));
+        assert!(!slot_matches_model(
+            "deepseek-v4",
+            "opencode-go/deepseek-v3"
+        ));
+    }
+
+    #[test]
+    fn viewing_subagent_banner_shows_back_hint() {
+        let mut app = App::new("/ws", "m");
+        app.session_id = "parent-1".into();
+        app.ingest(crate::app::UiEvent::SessionLoaded {
+            id: "sub-7".into(),
+            title: "child".into(),
+            items: vec![myriad_core::stream::TranscriptItem::Assistant {
+                text: "child output".into(),
+            }],
+            parent_id: Some("parent-1".into()),
+        });
+        let text = buffer_text(&app, 90, 24);
+        assert!(text.contains("viewing subagent sub-7"), "{text}");
+        assert!(text.contains("/back to return"), "{text}");
+        assert_eq!(app.session_id, "parent-1");
     }
 
     #[test]
@@ -2406,6 +2688,7 @@ mod tests {
         });
         app.push_item(Item::Assistant {
             text: "## Done\n\nFixed it.".into(),
+            footer: None,
         });
         app.push_item(Item::Notice {
             level: NoticeLevel::Error,
@@ -2478,7 +2761,10 @@ mod tests {
         assert!(busy_text.contains("esc to interrupt"), "{busy_text}");
 
         app.busy = false;
-        app.set_model_catalog(vec!["deepseek-chat".into(), "claude-sonnet-4-5".into()]);
+        app.set_model_catalog(vec![
+            myriad_core::ModelInfo::new("deepseek-chat"),
+            myriad_core::ModelInfo::new("claude-sonnet-4-5"),
+        ]);
         app.open_model_picker();
         let model_text = buffer_text(&app, 100, 24);
         assert!(model_text.contains("Switch Model"), "{model_text}");
@@ -2538,7 +2824,10 @@ mod tests {
     fn mouse_hits_cover_footer_pills_model_shortcuts_and_modals() {
         let mut app = App::new("/ws", "deepseek-chat");
         app.provider = "deepseek".into();
-        app.set_model_catalog(vec!["deepseek-chat".into(), "claude-sonnet-4-5".into()]);
+        app.set_model_catalog(vec![
+            myriad_core::ModelInfo::new("deepseek-chat"),
+            myriad_core::ModelInfo::new("claude-sonnet-4-5"),
+        ]);
         let mut hits = HitMap::default();
         let backend = TestBackend::new(110, 24);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2550,16 +2839,13 @@ mod tests {
         // " EXEC·RW " (cols 1..10), " Agent:build" (cols 10..22), "  ·  deepseek-chat (deepseek)"
         assert_eq!(hits.hit(2, 23), Some(HitAction::ToggleMode));
         assert_eq!(hits.hit(12, 23), Some(HitAction::CycleAgent));
-        assert_eq!(
-            hits.hit(30, 23),
-            Some(HitAction::OpenModelPicker(PickerTarget::Active))
-        );
+        // The model label itself is inert; switching is an explicit action.
+        assert_eq!(hits.hit(30, 23), None);
         // Right side F1 help (last ~9 cols)
         assert_eq!(hits.hit(104, 23), Some(HitAction::ToggleHelp));
 
-        // Clicking model opens modal and clicking second row selects claude-sonnet-4-5
-        let eff = app.handle_hit(hits.hit(30, 23).unwrap());
-        assert_eq!(eff, None);
+        // Opening the picker and clicking the second row selects claude-sonnet-4-5
+        app.open_model_picker_for(PickerTarget::Active);
         assert!(matches!(app.modal, Some(Modal::ModelPicker { .. })));
 
         terminal
@@ -2567,14 +2853,19 @@ mod tests {
             .unwrap();
         // Find the second model row hit target
         let row2_hit = (0..24)
-            .find_map(|y| (0..110).find_map(|x| match hits.hit(x, y) {
-                Some(HitAction::SelectModelItem(1)) => Some((x, y)),
-                _ => None,
-            }))
+            .find_map(|y| {
+                (0..110).find_map(|x| match hits.hit(x, y) {
+                    Some(HitAction::SelectModelItem(1)) => Some((x, y)),
+                    _ => None,
+                })
+            })
             .expect("model row 1 hit target");
         assert_eq!(
             app.handle_hit(hits.hit(row2_hit.0, row2_hit.1).unwrap()),
-            Some(crate::Effect::SelectModel("claude-sonnet-4-5".into()))
+            Some(crate::Effect::SelectModel {
+                model: "claude-sonnet-4-5".into(),
+                effort: None,
+            })
         );
 
         // Login modal: clicking "↵ save & connect" submits Effect::Login, clicking "esc close" closes it
@@ -2585,10 +2876,18 @@ mod tests {
             .draw(|f| draw_with_hits(f, &app, &mut hits))
             .unwrap();
         let save_pos = (0..24)
-            .find_map(|y| (0..110).find_map(|x| matches!(hits.hit(x, y), Some(HitAction::ConfirmModal)).then_some((x, y))))
+            .find_map(|y| {
+                (0..110).find_map(|x| {
+                    matches!(hits.hit(x, y), Some(HitAction::ConfirmModal)).then_some((x, y))
+                })
+            })
             .expect("save & connect hit target");
         let esc_pos = (0..24)
-            .find_map(|y| (0..110).find_map(|x| matches!(hits.hit(x, y), Some(HitAction::CloseOverlay)).then_some((x, y))))
+            .find_map(|y| {
+                (0..110).find_map(|x| {
+                    matches!(hits.hit(x, y), Some(HitAction::CloseOverlay)).then_some((x, y))
+                })
+            })
             .expect("esc close hit target");
         assert_eq!(
             app.handle_hit(hits.hit(save_pos.0, save_pos.1).unwrap()),
@@ -2615,6 +2914,7 @@ mod tests {
                 worktree: Some("in-place".into()),
                 paused: false,
                 log: vec!["line 1".into(), "line 2".into(), "line 3".into()],
+                log_cursor: 3,
                 diff: String::new(),
             }],
             board: vec![
@@ -2682,7 +2982,10 @@ mod tests {
         terminal
             .draw(|f| draw_with_hits(f, &app, &mut hits))
             .unwrap();
-        assert!((0..28).any(|y| (0..120).any(|x| hits.scroll_zone(x, y) == Some(ScrollZone::RailBoard))));
+        assert!(
+            (0..28)
+                .any(|y| (0..120).any(|x| hits.scroll_zone(x, y) == Some(ScrollZone::RailBoard)))
+        );
 
         // In /orch mode, footer shows ORCH pill and omits manual PLAN·RO / EXEC·RW permission pills
         app.orch_summary = Some("Plan:deepseek-reasoner | Exec:deepseek-chat".into());
@@ -2699,25 +3002,24 @@ mod tests {
 
         let mut app = App::new("/ws", "deepseek-chat");
         app.session_id = "s-1".into();
-        app.ingest(crate::UiEvent::Sessions(vec![
-            SessionSummary {
-                id: "s-1".into(),
-                path: "/ws/.myriad/sessions/s-1.jsonl".into(),
-                title: "Refactor session store".into(),
-                preview: "Done".into(),
-                created_at_ms: 1000,
-                updated_at_ms: 2000,
-                message_count: 6,
-                node_count: 6,
-                agent: Some("build".into()),
-                model: Some("deepseek-chat".into()),
-                orch_enabled: true,
-                planner: None,
-                executor: None,
-                mode: Some("plan".into()),
-                swarm_active: true,
-            },
-        ]));
+        app.ingest(crate::UiEvent::Sessions(vec![SessionSummary {
+            id: "s-1".into(),
+            path: "/ws/.myriad/sessions/s-1.jsonl".into(),
+            title: "Refactor session store".into(),
+            preview: "Done".into(),
+            created_at_ms: 1000,
+            updated_at_ms: 2000,
+            message_count: 6,
+            node_count: 6,
+            agent: Some("build".into()),
+            model: Some(myriad_core::orchestrator::ModelSpec::new("deepseek-chat")),
+            orch_enabled: true,
+            planner: None,
+            executor: None,
+            mode: Some("plan".into()),
+            swarm_active: true,
+            workspace: None,
+        }]));
         app.open_session_picker();
 
         let mut hits = HitMap::default();
@@ -2732,8 +3034,13 @@ mod tests {
         assert!(text.contains("[ORCH]"), "{text}");
         assert!(text.contains("[SWARM]"), "{text}");
 
-        assert!((0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectSessionItem(0)))));
-        assert!((0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::NewSessionAction))));
+        assert!(
+            (0..26)
+                .any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectSessionItem(0))))
+        );
+        assert!(
+            (0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::NewSessionAction)))
+        );
         assert!((0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::DeleteSelectedSession))));
         assert!((0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::CloseOverlay))));
     }
@@ -2768,7 +3075,9 @@ mod tests {
         let text = buffer_text(&app, 100, 26);
         assert!(text.contains("Refactor auth"), "{text}");
         assert!(text.contains("[2 files]"), "{text}");
-        assert!((0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectTurnItem(0)))));
+        assert!(
+            (0..26).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectTurnItem(0))))
+        );
     }
 
     #[test]
@@ -2781,6 +3090,7 @@ mod tests {
         });
         app.push_item(Item::Assistant {
             text: "Looks clean.".into(),
+            footer: None,
         });
         app.ingest(crate::UiEvent::Turns {
             mode: None,
@@ -2806,14 +3116,18 @@ mod tests {
         let msg_pos = (0..24)
             .find_map(|y| {
                 (0..100).find_map(|x| {
-                    matches!(hits.hit(x, y), Some(HitAction::OpenMessageActions(0))).then_some((x, y))
+                    matches!(hits.hit(x, y), Some(HitAction::OpenMessageActions(0)))
+                        .then_some((x, y))
                 })
             })
             .expect("user message click target");
         app.handle_hit(hits.hit(msg_pos.0, msg_pos.1).unwrap());
         assert!(matches!(
             app.modal,
-            Some(Modal::MessageActions { turn_index: 0, selected: 0 })
+            Some(Modal::MessageActions {
+                turn_index: 0,
+                selected: 0
+            })
         ));
 
         terminal
@@ -2822,7 +3136,15 @@ mod tests {
         let text = buffer_text(&app, 100, 24);
         assert!(text.contains("Fork from this turn"), "{text}");
         assert!(text.contains("Revert before this turn"), "{text}");
-        assert!((0..24).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectMessageAction(0)))));
-        assert!((0..24).any(|y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectMessageAction(1)))));
+        assert!(
+            (0..24).any(
+                |y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectMessageAction(0)))
+            )
+        );
+        assert!(
+            (0..24).any(
+                |y| (0..100).any(|x| hits.hit(x, y) == Some(HitAction::SelectMessageAction(1)))
+            )
+        );
     }
 }

@@ -22,8 +22,18 @@ pub struct WorktreePool {
 impl WorktreePool {
     pub fn new(repo: impl Into<PathBuf>) -> Self {
         let repo = repo.into();
-        let root = repo.join(".myriad/worktrees");
+        let root = Self::root_for(&repo);
         Self { repo, root }
+    }
+
+    pub fn root_for(repo: &Path) -> PathBuf {
+        let path = repo.canonicalize().unwrap_or_else(|_| repo.to_owned());
+        myriad_core::session::default_home()
+            .join("worktrees")
+            .join(format!(
+                "{:016x}",
+                path_hash(path.as_os_str().as_encoded_bytes())
+            ))
     }
 
     pub fn repo(&self) -> &Path {
@@ -34,24 +44,17 @@ impl WorktreePool {
     pub fn create(&self, branch: &str, base: &str) -> anyhow::Result<Worktree> {
         std::fs::create_dir_all(&self.root)?;
         let path = self.root.join(sanitize(branch));
+        let path_str = path
+            .to_str()
+            .with_context(|| format!("worktree path `{}` is not valid UTF-8", path.display()))?;
         if path.exists() {
-            let _ = self.git_in(
-                &self.repo,
-                &["worktree", "remove", "--force", path.to_str().unwrap()],
-            );
+            let _ = self.git_in(&self.repo, &["worktree", "remove", "--force", path_str]);
             let _ = std::fs::remove_dir_all(&path);
             let _ = self.git_in(&self.repo, &["branch", "-D", branch]);
         }
         self.git_in(
             &self.repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                branch,
-                path.to_str().unwrap(),
-                base,
-            ],
+            &["worktree", "add", "-b", branch, path_str, base],
         )
         .with_context(|| format!("creating worktree `{branch}`"))?;
         Ok(Worktree {
@@ -112,7 +115,16 @@ impl WorktreePool {
         if force {
             args.push("--force");
         }
-        let path = worktree.path.to_str().unwrap().to_string();
+        let path = worktree
+            .path
+            .to_str()
+            .with_context(|| {
+                format!(
+                    "worktree path `{}` is not valid UTF-8",
+                    worktree.path.display()
+                )
+            })?
+            .to_string();
         args.push(&path);
         self.git_in(&self.repo, &args)?;
         Ok(())
@@ -137,10 +149,25 @@ impl WorktreePool {
 }
 
 fn sanitize(branch: &str) -> String {
-    branch
+    // Flatten separators for the filesystem, then suffix a short FNV-1a
+    // hash of the *original* branch: the flattening alone is many-to-one
+    // (`worker/a/b` and `worker/a-b` collide), and a collision would make
+    // the second create force-delete the first worker's live worktree.
+    let mut out: String = branch
         .chars()
         .map(|c| if c == '/' { '-' } else { c })
-        .collect()
+        .collect();
+    out.push_str(&format!("-{:08x}", path_hash(branch.as_bytes()) as u32));
+    out
+}
+
+fn path_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 #[cfg(test)]
@@ -174,6 +201,12 @@ mod tests {
         let pool = WorktreePool::new(dir.path());
 
         let worktree = pool.create("worker/one", "HEAD").unwrap();
+        assert!(
+            worktree
+                .path
+                .starts_with(myriad_core::session::default_home())
+        );
+        assert!(!dir.path().join(".myriad").exists());
         std::fs::write(worktree.path.join("feature.txt"), "feature\n").unwrap();
         let diff = pool.diff(&worktree).unwrap();
         assert!(diff.contains("feature.txt"), "{diff}");

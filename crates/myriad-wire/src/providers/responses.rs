@@ -86,43 +86,45 @@ impl Provider for Responses {
             })
             .await?;
 
-        let mut bytes = response.bytes_stream();
-        let stream = async_stream::try_stream! {
-            let mut decoder = SseDecoder::new();
-            let mut state = ResponsesState::default();
-            while let Some(chunk) = bytes.next().await {
-                let chunk = chunk?;
-                for event in decoder.feed(&chunk) {
-                    let value: Value = serde_json::from_str(&event.data)?;
-                    match value.get("type").and_then(Value::as_str) {
-                        Some("error") | Some("response.failed") => {
-                            Err(WireError::Provider(value.to_string()))?;
-                        }
-                        Some("response.completed") => {
-                            for ev in state.handle(&value) {
-                                yield ev;
-                            }
-                            return;
-                        }
-                        _ => {
-                            for ev in state.handle(&value) {
-                                yield ev;
-                            }
-                        }
-                    }
+        Ok(decode_stream(
+            response.bytes_stream(),
+            self.resilience.clone(),
+        ))
+    }
+}
+
+fn decode_stream(
+    mut bytes: impl futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + Unpin + 'static,
+    resilience: Resilience,
+) -> EventStream {
+    Box::pin(async_stream::try_stream! {
+        let mut decoder = SseDecoder::new();
+        let mut state = ResponsesState::default();
+        'stream: while let Some(chunk) = bytes.next().await {
+            let chunk = chunk?;
+            for event in decoder.feed(&chunk) {
+                if event.data.trim() == "[DONE]" {
+                    break 'stream;
+                }
+                let value: Value = serde_json::from_str(&event.data)?;
+                let kind = value.get("type").and_then(Value::as_str);
+                if matches!(kind, Some("error" | "response.failed")) {
+                    Err(WireError::Provider(value.to_string()))?;
+                }
+                for ev in state.handle(&value) {
+                    yield ev;
+                }
+                if matches!(kind, Some("response.completed" | "response.incomplete")) {
+                    break 'stream;
                 }
             }
-            yield state.finish();
-        };
-        let resilience = self.resilience.clone();
-        let stream = stream.map(move |event| {
-            if let Ok(StreamEvent::Done { usage, .. }) = &event {
-                resilience.record_usage(usage);
-            }
-            event
-        });
-        Ok(Box::pin(stream))
-    }
+        }
+        if let Some(event) = super::complete_thinking(&mut state.thinking) {
+            yield event;
+        }
+        resilience.record_usage(&state.usage);
+        yield state.finish();
+    })
 }
 
 /// Build the Responses API request body.
@@ -184,10 +186,13 @@ pub fn build_body(request: &ChatRequest) -> Value {
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
     }
-    if let Some(effort) = &request.reasoning_effort
-        && !effort.eq_ignore_ascii_case("off")
-    {
-        body["reasoning"] = json!({ "effort": effort });
+    if let Some(effort) = &request.reasoning_effort {
+        let effort = effort.trim().to_ascii_lowercase();
+        // Only `off` (and empty/normalize-fail) omits the field; a
+        // catalog-advertised `none` passes through verbatim.
+        if effort != "off" && crate::normalize_reasoning_effort(&effort).is_some() {
+            body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
+        }
     }
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(
@@ -242,6 +247,8 @@ fn tool_results(content: &[ContentBlock]) -> Vec<&crate::protocol::ToolResult> {
 pub struct ResponsesState {
     call_ids: HashMap<String, String>,
     usage: Usage,
+    thinking: String,
+    incomplete: Option<StopReason>,
     saw_tool: bool,
 }
 
@@ -258,10 +265,20 @@ impl ResponsesState {
             }
             Some("response.reasoning_summary_text.delta")
             | Some("response.reasoning_text.delta") => {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.thinking.push_str(delta);
                     events.push(StreamEvent::ThinkingDelta {
                         text: delta.to_string(),
                     });
+                }
+            }
+            Some("response.output_item.done") => {
+                if value["item"]["type"] == "reasoning"
+                    && let Some(event) = super::complete_thinking(&mut self.thinking)
+                {
+                    events.push(event);
                 }
             }
             Some("response.output_item.added") => {
@@ -301,7 +318,17 @@ impl ResponsesState {
                     });
                 }
             }
-            Some("response.completed") => {
+            Some("response.completed" | "response.incomplete") => {
+                if value["type"] == "response.incomplete" {
+                    let reason = value
+                        .pointer("/response/incomplete_details/reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("incomplete");
+                    self.incomplete = Some(match reason {
+                        "max_output_tokens" => StopReason::MaxTokens,
+                        other => StopReason::Other(other.to_string()),
+                    });
+                }
                 if let Some(response) = value.get("response") {
                     if let Some(usage) = response.get("usage") {
                         if let Some(tokens) = usage.get("input_tokens").and_then(Value::as_u64) {
@@ -309,6 +336,12 @@ impl ResponsesState {
                         }
                         if let Some(tokens) = usage.get("output_tokens").and_then(Value::as_u64) {
                             self.usage.output_tokens = tokens;
+                        }
+                        if let Some(tokens) = usage
+                            .pointer("/input_tokens_details/cached_tokens")
+                            .and_then(Value::as_u64)
+                        {
+                            self.usage.cache_read_tokens = tokens;
                         }
                     }
                     if let Some(output) = response.get("output").and_then(Value::as_array)
@@ -327,11 +360,11 @@ impl ResponsesState {
 
     pub fn finish(&mut self) -> StreamEvent {
         StreamEvent::Done {
-            stop_reason: if self.saw_tool {
+            stop_reason: self.incomplete.take().unwrap_or(if self.saw_tool {
                 StopReason::ToolUse
             } else {
                 StopReason::EndTurn
-            },
+            }),
             usage: std::mem::take(&mut self.usage),
         }
     }
@@ -381,6 +414,48 @@ mod tests {
         assert_eq!(body["input"][2]["output"], "hello");
         assert_eq!(body["tools"][0]["name"], "Read");
         assert_eq!(body["reasoning"]["effort"], "medium");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert!(body.get("include").is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_sse_delivers_thinking_usage_and_budget_once() {
+        for (kind, reason) in [
+            ("response.completed", StopReason::EndTurn),
+            ("response.incomplete", StopReason::MaxTokens),
+        ] {
+            let resilience = Resilience::new().with_budget(crate::Budget::new(50));
+            let terminal = json!({"type": kind, "response": {
+                "incomplete_details": {"reason":"max_output_tokens"},
+                "usage":{"input_tokens":12, "output_tokens":3, "input_tokens_details":{"cached_tokens":7}}
+            }});
+            let data = format!(
+                "data: {{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan\"}}\n\n\
+                 data: {terminal}\n\ndata: [DONE]\n\n"
+            );
+            let chunks = futures_util::stream::iter([Ok(bytes::Bytes::from(data))]);
+            let mut stream = decode_stream(chunks, resilience.clone());
+            assert!(
+                matches!(stream.next().await, Some(Ok(StreamEvent::ThinkingDelta { text })) if text == "plan")
+            );
+            assert!(
+                matches!(stream.next().await, Some(Ok(StreamEvent::ThinkingBlockComplete { text, .. })) if text == "plan")
+            );
+            assert_eq!(
+                stream.next().await.unwrap().unwrap(),
+                StreamEvent::Done {
+                    stop_reason: reason,
+                    usage: Usage {
+                        input_tokens: 12,
+                        output_tokens: 3,
+                        cache_read_tokens: 7,
+                        cache_write_tokens: 0,
+                    },
+                }
+            );
+            assert!(stream.next().await.is_none());
+            assert_eq!(resilience.budget.unwrap().lock().unwrap().spent(), 15);
+        }
     }
 
     #[test]
@@ -391,7 +466,7 @@ mod tests {
             json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"path\":"}),
             json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\"a\"}"}),
             json!({"type":"response.output_text.delta","delta":"done"}),
-            json!({"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":3},"output":[{"type":"function_call"}]}}),
+            json!({"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":3,"input_tokens_details":{"cached_tokens":6}},"output":[{"type":"function_call"}]}}),
         ];
         let mut out = Vec::new();
         for event in &events {
@@ -408,8 +483,33 @@ mod tests {
             StreamEvent::Done { stop_reason, usage } => {
                 assert_eq!(stop_reason, StopReason::ToolUse);
                 assert_eq!(usage.total(), 13);
+                assert_eq!(usage.cache_read_tokens, 6);
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn omits_only_disabled_and_malformed_efforts() {
+        for effort in ["off", "", "not a level", "low;drop"] {
+            let request = ChatRequest {
+                reasoning_effort: Some(effort.into()),
+                ..ChatRequest::default()
+            };
+            let body = build_body(&request);
+            assert!(
+                body.get("reasoning").is_none(),
+                "effort `{effort}` must not be sent: {body}"
+            );
+        }
+        // Catalog-advertised `none` is a real level here, not a sentinel.
+        let request = ChatRequest {
+            reasoning_effort: Some("none".into()),
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert_eq!(body["reasoning"]["effort"], "none");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert!(body.get("include").is_none());
     }
 }

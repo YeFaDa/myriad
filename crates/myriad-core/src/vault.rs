@@ -42,7 +42,7 @@ impl CredentialVault {
         crate::config::Config::default_path()
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(".myriad"))
+            .unwrap_or_else(crate::session::default_home)
     }
 
     pub fn open_default() -> Self {
@@ -98,7 +98,11 @@ impl CredentialVault {
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("reading vault `{}`", path.display()))?;
         let blob: SealedBlob = serde_json::from_str(&raw).context("parsing vault envelope")?;
-        anyhow::ensure!(blob.version == 1, "unsupported vault version {}", blob.version);
+        anyhow::ensure!(
+            blob.version == 1,
+            "unsupported vault version {}",
+            blob.version
+        );
 
         let key_bytes = self.load_or_create_master_key()?;
         let nonce_bytes = B64.decode(&blob.nonce).context("decoding vault nonce")?;

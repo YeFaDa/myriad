@@ -18,54 +18,140 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use myriad_wire::Provider;
-use serde::{Deserialize, Serialize};
+use myriad_wire::{ModelInfo, Provider};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::agent::{Agent, AgentEvent, TurnOutcome};
 use crate::control::{ENTER_PLAN_MODE, EXIT_PLAN_MODE, EnterPlanMode, ExitPlanMode};
 
-/// Parsed model specification: `model`, `model:effort`, `provider/model`, or `provider/model:effort`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn deserialize_normalized_effort<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.and_then(|s| myriad_wire::normalize_reasoning_effort(&s)))
+}
+
+/// Structured model selection: provider + model id + optional thinking effort.
+///
+/// There is deliberately no `model:effort` string syntax: effort always
+/// travels as its own field so no information is lost between layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     pub model: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_normalized_effort"
+    )]
     pub reasoning_effort: Option<String>,
 }
 
 impl ModelSpec {
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            provider: None,
+            model: model.into(),
+            reasoning_effort: None,
+        }
+    }
+
+    /// Parse only the `provider/model` prefix form; a `:` is part of the
+    /// model id, never an effort separator.
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let trimmed = raw.trim();
         anyhow::ensure!(!trimmed.is_empty(), "model specification cannot be empty");
 
-        let (provider, rest) = match trimmed.split_once('/') {
+        let (provider, model) = match trimmed.split_once('/') {
             Some((p, r)) if !p.trim().is_empty() && !r.trim().is_empty() => {
                 (Some(p.trim().to_string()), r.trim())
             }
-            Some(_) => anyhow::bail!(
-                "invalid model spec `{raw}` (expected `model[:effort]` or `provider/model[:effort]`)"
-            ),
-            None => (None, trimmed),
-        };
-
-        let (model, reasoning_effort) = match rest.rsplit_once(':') {
-            Some((m, eff))
-                if !m.trim().is_empty()
-                    && matches!(
-                        eff.trim().to_ascii_lowercase().as_str(),
-                        "off" | "low" | "medium" | "high" | "max"
-                    ) =>
-            {
-                (m.trim().to_string(), Some(eff.trim().to_ascii_lowercase()))
+            Some(_) => {
+                anyhow::bail!("invalid model spec `{raw}` (expected `model` or `provider/model`)")
             }
-            _ => (rest.to_string(), None),
+            None => (None, trimmed),
         };
 
         anyhow::ensure!(!model.is_empty(), "model id cannot be empty in `{raw}`");
         Ok(Self {
             provider,
-            model,
-            reasoning_effort,
+            model: model.to_string(),
+            reasoning_effort: None,
         })
+    }
+
+    pub fn with_provider(mut self, provider: Option<String>) -> Self {
+        self.provider = provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        self
+    }
+
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort =
+            effort.and_then(|effort| myriad_wire::normalize_reasoning_effort(&effort));
+        self
+    }
+
+    /// Normalize `provider`, `model`, and `reasoning_effort`, rejecting blank models.
+    pub fn normalized(mut self) -> anyhow::Result<Self> {
+        self.model = self.model.trim().to_string();
+        anyhow::ensure!(!self.model.is_empty(), "model id cannot be empty");
+        self.provider = self
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        self.reasoning_effort = self
+            .reasoning_effort
+            .as_deref()
+            .and_then(myriad_wire::normalize_reasoning_effort);
+        Ok(self)
+    }
+
+    /// Read a model selection from JSON: a structured
+    /// `{provider?, model, reasoning_effort?}` object or a plain model id.
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        match value {
+            serde_json::Value::String(raw) => Self::parse(raw).ok(),
+            serde_json::Value::Object(_) => serde_json::from_value::<Self>(value.clone())
+                .ok()
+                .and_then(|spec| spec.normalized().ok()),
+            _ => None,
+        }
+    }
+
+    /// Human label: `provider/model`, never including the effort.
+    pub fn label(&self) -> String {
+        match &self.provider {
+            Some(provider) => format!("{provider}/{}", self.model),
+            None => self.model.clone(),
+        }
+    }
+
+    /// Validate `reasoning_effort` against an optional catalog effort ladder:
+    /// - `advertised == None` (catalog missing or model unlisted): retain normalized effort.
+    /// - `advertised == Some(levels)`: keep only exact advertised levels (including empty
+    ///   `[]`, which drops any effort to `None`).
+    pub fn validate_effort(&mut self, advertised: Option<&[String]>) {
+        self.reasoning_effort = myriad_wire::validate_effort_against_levels(
+            self.reasoning_effort.as_deref(),
+            advertised,
+        );
+    }
+
+    /// Validate `reasoning_effort` against the target model in `catalog`.
+    pub fn validate_in_catalog(&mut self, catalog: &[ModelInfo]) {
+        self.reasoning_effort = myriad_wire::validate_reasoning_effort(
+            self.reasoning_effort.as_deref(),
+            catalog,
+            &self.model,
+        );
     }
 }
 
@@ -74,11 +160,7 @@ impl fmt::Display for ModelSpec {
         if let Some(provider) = &self.provider {
             write!(f, "{provider}/")?;
         }
-        write!(f, "{}", self.model)?;
-        if let Some(effort) = &self.reasoning_effort {
-            write!(f, ":{effort}")?;
-        }
-        Ok(())
+        write!(f, "{}", self.model)
     }
 }
 
@@ -87,8 +169,8 @@ impl fmt::Display for ModelSpec {
 #[serde(default)]
 pub struct SavedOrchConfig {
     pub enabled: bool,
-    pub planner: Option<String>,
-    pub executor: Option<String>,
+    pub planner: Option<ModelSpec>,
+    pub executor: Option<ModelSpec>,
 }
 
 impl SavedOrchConfig {
@@ -96,7 +178,7 @@ impl SavedOrchConfig {
         crate::config::Config::default_path()
             .parent()
             .map(|dir| dir.join("orchestrator.json"))
-            .unwrap_or_else(|| PathBuf::from(".myriad/orchestrator.json"))
+            .unwrap_or_else(|| crate::session::default_home().join("orchestrator.json"))
     }
 
     pub fn load_default() -> Self {
@@ -144,29 +226,57 @@ impl fmt::Display for Mode {
 #[derive(Clone)]
 pub struct ModelSlot {
     pub provider: Arc<dyn Provider>,
+    /// Config-level provider key this slot was resolved against (e.g.
+    /// `opencode-go`), if known. Used when recording/restoring sessions so we
+    /// never persist the wire-protocol name (`openai`/`anthropic`/`responses`)
+    /// which is not a resolvable config key.
+    pub provider_name: Option<String>,
     pub model: String,
     pub reasoning_effort: Option<String>,
+    /// Context window from the live catalog, when known. Workers and subagents
+    /// inherit this so their compaction is not silently disabled.
+    pub context_limit: Option<u64>,
 }
 
 impl ModelSlot {
     pub fn new(provider: Arc<dyn Provider>, model: impl Into<String>) -> Self {
         Self {
             provider,
+            provider_name: None,
             model: model.into(),
             reasoning_effort: None,
+            context_limit: None,
         }
     }
 
     pub fn with_effort(mut self, effort: Option<String>) -> Self {
-        self.reasoning_effort = effort;
+        self.reasoning_effort =
+            effort.and_then(|effort| myriad_wire::normalize_reasoning_effort(&effort));
+        self
+    }
+
+    pub fn with_provider_name(mut self, provider_name: Option<String>) -> Self {
+        self.provider_name = provider_name;
+        self
+    }
+
+    pub fn with_context_limit(mut self, context_limit: Option<u64>) -> Self {
+        self.context_limit = context_limit;
         self
     }
 
     pub fn display_label(&self) -> String {
         match &self.reasoning_effort {
-            Some(eff) => format!("{}:{eff}", self.model),
+            Some(eff) => format!("{} ({eff})", self.model),
             None => self.model.clone(),
         }
+    }
+
+    /// Lossless structured form of this slot (provider + model + effort).
+    pub fn spec(&self) -> ModelSpec {
+        ModelSpec::new(self.model.clone())
+            .with_provider(self.provider_name.clone())
+            .with_effort(self.reasoning_effort.clone())
     }
 }
 
@@ -194,6 +304,7 @@ impl Default for Guardrails {
                 "web_fetch".into(),
                 "Subagent".into(),
                 "Swarm".into(),
+                "context".into(),
             ],
         }
     }
@@ -208,6 +319,18 @@ pub enum OrchestratorError {
     FailureLimit { failures: usize, last: String },
     #[error(transparent)]
     Agent(#[from] anyhow::Error),
+}
+
+/// Whether a finished turn outcome is a user interrupt rather than a
+/// completed (or failed) turn.
+fn is_interrupted_outcome(outcome: &TurnOutcome) -> bool {
+    matches!(&outcome.stop_reason, myriad_wire::StopReason::Other(reason) if reason == "interrupted")
+}
+
+/// Whether a tool result is the synthetic interrupt placeholder emitted by
+/// the agent loop when the user cancels mid-tool.
+fn is_interrupted_tool_result(result: &myriad_tools::registry::ToolResult) -> bool {
+    result.is_error && result.content.trim() == "interrupted by user"
 }
 
 /// Drives an [`Agent`] through normal single-model mode or Plan <-> Execute dual-model phases.
@@ -226,6 +349,8 @@ pub struct Orchestrator {
     pending_review_note: Option<String>,
     last_handoff: Option<Mode>,
     plan_mode_flag: Arc<AtomicBool>,
+    free_mode: bool,
+    free_mode_flag: Arc<AtomicBool>,
     active_slot: Arc<RwLock<ModelSlot>>,
 }
 
@@ -251,6 +376,8 @@ impl Orchestrator {
             pending_review_note: None,
             last_handoff: None,
             plan_mode_flag: Arc::new(AtomicBool::new(false)),
+            free_mode: false,
+            free_mode_flag: Arc::new(AtomicBool::new(false)),
             active_slot,
         };
         orchestrator.apply_mode();
@@ -261,6 +388,26 @@ impl Orchestrator {
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self.apply_mode();
+        self
+    }
+
+    /// Annotate the initial single-model roles with their config-level
+    /// provider key before any model switch. Without this, bare model ids can
+    /// be resumed against whichever provider happens to be selected later.
+    pub fn with_provider_name(mut self, provider_name: impl Into<String>) -> Self {
+        let provider_name = provider_name.into();
+        if self.planner.provider_name.is_none() && self.planner.model == self.agent.model() {
+            self.planner.provider_name = Some(provider_name.clone());
+        }
+        if self.executor.provider_name.is_none() && self.executor.model == self.agent.model() {
+            self.executor.provider_name = Some(provider_name.clone());
+        }
+        if let Ok(mut active) = self.active_slot.write()
+            && active.model == self.agent.model()
+            && active.provider_name.is_none()
+        {
+            active.provider_name = Some(provider_name);
+        }
         self
     }
 
@@ -280,6 +427,51 @@ impl Orchestrator {
     /// Shared flag indicating whether read-only Plan mode is currently enforced.
     pub fn plan_mode_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.plan_mode_flag)
+    }
+
+    /// Free (shell-first) harness mode: the tool policy is decoupled from the
+    /// Plan/Execute model slots. The active slot's model/effort still apply,
+    /// but no planner/executor script or handoff tools are imposed — the
+    /// model decides its own workflow (Freehand-style). Best for frontier
+    /// models; preset Plan/Execute remains the guardrail for weaker ones.
+    pub fn set_free_mode(&mut self, free: bool) {
+        self.free_mode = free;
+        if free {
+            // Free mode is the writable, shell-first policy. Keep the mode
+            // label aligned with the actual tool policy instead of leaving a
+            // stale Plan badge on a turn that can edit files.
+            self.mode = Mode::Execute;
+        }
+        // Toggling free mode (either way) drops any stale plan-review
+        // state so a plan recorded under the other regime cannot leak in.
+        self.pending_review_reason = None;
+        self.pending_review_note = None;
+        self.last_plan = None;
+        self.apply_mode();
+    }
+
+    /// Force a return to Plan mode after a guardrail limit fired. Exits
+    /// free mode for real (not just the `mode` field) so the Plan tool
+    /// policy applies and `plan_mode_flag` reads true; stale plan/review
+    /// state from free mode is cleared before the fresh review is recorded.
+    fn force_return_to_plan(&mut self, reason: &str, note: String) {
+        let was_free = self.free_mode;
+        self.free_mode = false;
+        self.free_mode_flag.store(false, Ordering::SeqCst);
+        if was_free {
+            self.last_plan = None;
+        }
+        self.pending_review_reason = Some(reason.to_string());
+        self.pending_review_note = Some(note);
+        self.set_mode(Mode::Plan);
+    }
+
+    pub fn is_free_mode(&self) -> bool {
+        self.free_mode
+    }
+
+    pub fn free_mode_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.free_mode_flag)
     }
 
     /// Shared handle to the currently active [`ModelSlot`] (tracks model switches
@@ -303,6 +495,7 @@ impl Orchestrator {
             self.agent.set_model(slot.model.clone());
             self.agent
                 .set_reasoning_effort(slot.reasoning_effort.clone());
+            self.agent.set_context_limit(slot.context_limit);
             *self.active_slot.write().unwrap() = slot;
         }
     }
@@ -375,9 +568,7 @@ impl Orchestrator {
         let meta = session.meta().clone();
         self.agent.replace_session(session);
         self.enabled = meta.orch_enabled;
-        self.mode = if self.enabled {
-            Mode::Plan
-        } else if meta.mode.as_deref() == Some("plan") {
+        self.mode = if self.enabled || meta.mode.as_deref() == Some("plan") {
             Mode::Plan
         } else {
             Mode::Execute
@@ -388,10 +579,18 @@ impl Orchestrator {
         self.steps = 0;
         self.consecutive_failures = 0;
         self.last_handoff = None;
+        self.free_mode = false;
         self.apply_mode();
         if !self.enabled {
+            let prev_provider = self
+                .active_slot
+                .read()
+                .ok()
+                .filter(|s| s.model == self.agent.model())
+                .and_then(|s| s.provider_name.clone());
             let slot = ModelSlot::new(self.agent.provider().clone(), self.agent.model())
-                .with_effort(self.agent.reasoning_effort().map(str::to_string));
+                .with_effort(self.agent.reasoning_effort().map(str::to_string))
+                .with_provider_name(prev_provider);
             *self.active_slot.write().unwrap() = slot;
         }
     }
@@ -403,9 +602,18 @@ impl Orchestrator {
         swarm_active: Option<bool>,
     ) -> anyhow::Result<()> {
         let orch_enabled = self.enabled;
-        let planner = Some(self.planner.display_label());
-        let executor = Some(self.executor.display_label());
-        let model = Some(self.agent.model().to_string());
+        let planner = Some(self.planner.spec());
+        let executor = Some(self.executor.spec());
+        let active_provider_name = self
+            .active_slot
+            .read()
+            .ok()
+            .and_then(|slot| slot.provider_name.clone());
+        let model = Some(
+            ModelSpec::new(self.agent.model())
+                .with_provider(active_provider_name)
+                .with_effort(self.agent.reasoning_effort().map(str::to_string)),
+        );
         let mode = Some(self.mode.to_string());
         let agent_owned = agent_name.map(str::to_string);
         self.agent.session_mut().update_meta(|meta| {
@@ -456,6 +664,49 @@ impl Orchestrator {
     }
 
     fn apply_mode(&mut self) {
+        self.free_mode_flag.store(self.free_mode, Ordering::SeqCst);
+        if self.free_mode {
+            self.plan_mode_flag.store(false, Ordering::SeqCst);
+            // Model/effort follow the active slot; only the *tool policy*
+            // and instructions differ from preset modes.
+            let slot = self.active_slot.read().unwrap().clone();
+            self.agent.set_provider(slot.provider.clone());
+            self.agent.set_model(slot.model.clone());
+            self.agent
+                .set_reasoning_effort(slot.reasoning_effort.clone());
+            self.agent.set_context_limit(slot.context_limit);
+            *self.active_slot.write().unwrap() = slot;
+            self.agent.set_allowlist(Some(
+                [
+                    "Bash",
+                    "Read",
+                    "Grep",
+                    "Glob",
+                    "Edit",
+                    "Write",
+                    "apply_patch",
+                    "web_search",
+                    "web_fetch",
+                    "context",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ));
+            self.agent.set_denylist(Some(vec![
+                ENTER_PLAN_MODE.to_string(),
+                EXIT_PLAN_MODE.to_string(),
+                "Subagent".to_string(),
+                "Swarm".to_string(),
+            ]));
+            self.agent.set_turn_suffix(Some(
+                "<free_mode>\n\
+                 Shell-first mode: decide your own workflow and tool choices; no planner/executor script is imposed. Prefer Bash for exploration and verification, file tools for precise edits. Manage your own context with the context meta-tool and scratchpad notes when a session gets long. Verify results with real commands before claiming done.\n\
+                 </free_mode>"
+                    .to_string(),
+            ));
+            return;
+        }
         if !self.enabled {
             match self.mode {
                 Mode::Plan => {
@@ -485,6 +736,7 @@ impl Orchestrator {
                 self.agent.set_model(self.planner.model.clone());
                 self.agent
                     .set_reasoning_effort(self.planner.reasoning_effort.clone());
+                self.agent.set_context_limit(self.planner.context_limit);
                 *self.active_slot.write().unwrap() = self.planner.clone();
                 self.agent.set_allowlist(Some(allowed));
                 self.agent.set_denylist(None);
@@ -518,14 +770,14 @@ impl Orchestrator {
                 self.agent.set_model(self.executor.model.clone());
                 self.agent
                     .set_reasoning_effort(self.executor.reasoning_effort.clone());
+                self.agent.set_context_limit(self.executor.context_limit);
                 *self.active_slot.write().unwrap() = self.executor.clone();
                 self.agent.set_allowlist(None);
                 self.agent
                     .set_denylist(Some(vec![EXIT_PLAN_MODE.to_string()]));
-                let plan = self
-                    .last_plan
-                    .as_deref()
-                    .unwrap_or("(No explicit plan recorded; carry out the user request carefully.)");
+                let plan = self.last_plan.as_deref().unwrap_or(
+                    "(No explicit plan recorded; carry out the user request carefully.)",
+                );
                 let suffix = format!(
                     "<orchestrator_execute_mode planner=\"{}\">\n\
                      Plan mode is off: you are the execution model. Carry out the plan below in order, verify each check it specifies, and report exact observed outputs. You may use `Swarm` in full worktree mode for parallel implementation/verification when warranted.\n\n\
@@ -560,13 +812,19 @@ impl Orchestrator {
                 .map_err(OrchestratorError::Agent);
         }
 
-        if self.mode == Mode::Execute && self.steps >= self.guardrails.max_steps {
-            self.pending_review_reason = Some("step_limit".into());
-            self.pending_review_note = Some(format!(
-                "Execute step budget ({}) exhausted.",
-                self.guardrails.max_steps
-            ));
-            self.set_mode(Mode::Plan);
+        // Guardrails also bind in free mode: `begin_user_turn` parks the
+        // mode at Plan every turn, but the free-mode tool policy is not a
+        // plan — without this condition the step budget could never fire
+        // there (the handoff tools that would leave Plan are denylisted).
+        let guardrails_active = self.mode == Mode::Execute || self.free_mode;
+        if guardrails_active && self.steps >= self.guardrails.max_steps {
+            self.force_return_to_plan(
+                "step_limit",
+                format!(
+                    "Execute step budget ({}) exhausted.",
+                    self.guardrails.max_steps
+                ),
+            );
             return Err(OrchestratorError::StepLimit {
                 max: self.guardrails.max_steps,
             });
@@ -574,6 +832,7 @@ impl Orchestrator {
 
         let mut tool_steps = 0usize;
         let mut tool_failures = 0usize;
+        let mut interrupted_tool = false;
         let mut pending_mode: Option<Mode> = None;
         let mut pending_plan: Option<String> = None;
         let mut pending_reason: Option<String> = None;
@@ -584,15 +843,22 @@ impl Orchestrator {
                 .run_turn(input, |event| {
                     if let AgentEvent::ToolCallFinished { name, result, .. } = &event {
                         tool_steps += 1;
-                        if result.is_error {
+                        if is_interrupted_tool_result(result) {
+                            // Synthetic interrupt result: never a tool failure.
+                            interrupted_tool = true;
+                        } else if result.is_error {
                             tool_failures += 1;
                         } else {
                             tool_failures = 0;
                         }
-                        if name == EXIT_PLAN_MODE {
+                        // Only a successful handoff switches modes: a denied
+                        // `exit_plan_mode` (e.g. denylisted in Execute/free)
+                        // must not adopt its error text as the plan or reset
+                        // the step budget.
+                        if !result.is_error && name == EXIT_PLAN_MODE {
                             pending_mode = Some(Mode::Execute);
                             pending_plan = Some(result.content.clone());
-                        } else if name == ENTER_PLAN_MODE {
+                        } else if !result.is_error && name == ENTER_PLAN_MODE {
                             pending_mode = Some(Mode::Plan);
                             pending_reason = Some(result.content.clone());
                         }
@@ -602,7 +868,7 @@ impl Orchestrator {
                 .await
         };
 
-        if self.mode == Mode::Execute {
+        if guardrails_active {
             self.steps += tool_steps.max(1);
         } else {
             // Consumed any pending review on this Plan turn.
@@ -628,15 +894,22 @@ impl Orchestrator {
 
         match result {
             Ok(outcome) => {
+                if interrupted_tool || is_interrupted_outcome(&outcome) {
+                    // A user interrupt is not a failure: it must neither
+                    // count toward the failure limit nor be converted into
+                    // a FailureLimit error.
+                    return Ok(outcome);
+                }
                 if tool_failures >= self.guardrails.max_consecutive_failures
-                    && self.mode == Mode::Execute
+                    && (self.mode == Mode::Execute || self.free_mode)
                 {
                     self.consecutive_failures = tool_failures;
-                    self.pending_review_reason = Some("consecutive_failures".into());
-                    self.pending_review_note = Some(format!(
-                        "{tool_failures} consecutive tool failures occurred during execution."
-                    ));
-                    self.set_mode(Mode::Plan);
+                    self.force_return_to_plan(
+                        "consecutive_failures",
+                        format!(
+                            "{tool_failures} consecutive tool failures occurred during execution."
+                        ),
+                    );
                     return Err(OrchestratorError::FailureLimit {
                         failures: tool_failures,
                         last: "consecutive tool failures".to_string(),
@@ -648,12 +921,11 @@ impl Orchestrator {
             Err(error) => {
                 self.consecutive_failures += 1;
                 if self.consecutive_failures >= self.guardrails.max_consecutive_failures {
-                    self.pending_review_reason = Some("consecutive_failures".into());
-                    self.pending_review_note = Some(error.to_string());
-                    self.set_mode(Mode::Plan);
+                    let last = error.to_string();
+                    self.force_return_to_plan("consecutive_failures", last.clone());
                     Err(OrchestratorError::FailureLimit {
                         failures: self.consecutive_failures,
-                        last: error.to_string(),
+                        last,
                     })
                 } else {
                     Err(OrchestratorError::Agent(error))
@@ -685,6 +957,9 @@ impl Orchestrator {
     /// clearing any stale `<plan_review>` except an immediate post-interrupt review.
     pub fn begin_user_turn(&mut self) {
         if !self.enabled {
+            return;
+        }
+        if self.free_mode {
             return;
         }
         if self.pending_review_reason.as_deref() != Some("user_interrupt") {
@@ -725,6 +1000,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
+    use futures_util::StreamExt;
     use myriad_tools::{ToolContext, ToolRegistry};
     use myriad_wire::{
         ChatRequest, EventStream, Provider, Result as WireResult, StopReason, StreamEvent, Usage,
@@ -975,17 +1251,81 @@ mod tests {
     }
 
     #[test]
+    fn clamp_is_pure_catalog_exact_match_only() {
+        // Advertised future level kept verbatim.
+        let mut spec = ModelSpec::new("m").with_effort(Some("ultra".into()));
+        spec.validate_effort(Some(&["low".into(), "ultra".into(), "max".into()]));
+        assert_eq!(spec.reasoning_effort.as_deref(), Some("ultra"));
+        // Nonsense tokens are opaque labels: exact match kept, no semantics.
+        let mut spec = ModelSpec::new("m").with_effort(Some("agron".into()));
+        spec.validate_effort(Some(&["hydrogen".into(), "agron".into(), "carbon".into()]));
+        assert_eq!(spec.reasoning_effort.as_deref(), Some("agron"));
+        // Anything not advertised is recorded as nothing (auto/default).
+        for (want, ladder) in [
+            ("mega", vec!["low", "high"]),
+            ("max", vec!["low", "medium", "high"]),
+            ("high", vec!["hydrogen", "agron", "carbon"]),
+            ("5", vec!["1", "2", "3"]),
+        ] {
+            let mut spec = ModelSpec::new("m").with_effort(Some(want.into()));
+            let levels: Vec<String> = ladder.iter().map(|s| s.to_string()).collect();
+            spec.validate_effort(Some(&levels));
+            assert_eq!(
+                spec.reasoning_effort, None,
+                "{want} must not be recorded for {ladder:?}"
+            );
+        }
+        // Numeric exact match kept.
+        let mut spec = ModelSpec::new("m").with_effort(Some("2".into()));
+        spec.validate_effort(Some(&["1".into(), "2".into(), "3".into()]));
+        assert_eq!(spec.reasoning_effort.as_deref(), Some("2"));
+        // Listed model with empty ladder (no reasoning support): effort is dropped.
+        let mut spec = ModelSpec::new("m").with_effort(Some("high".into()));
+        spec.validate_effort(Some(&[]));
+        assert_eq!(spec.reasoning_effort, None);
+        // Unlisted model / missing catalog: normalized selection is retained.
+        let mut spec = ModelSpec::new("m").with_effort(Some(" HIGH ".into()));
+        spec.validate_effort(None);
+        assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
     fn parses_model_specs_with_provider_and_effort() {
-        let a = ModelSpec::parse("deepseek-reasoner:high").unwrap();
+        let a = ModelSpec::parse("deepseek-reasoner")
+            .unwrap()
+            .with_effort(Some("high".into()));
         assert_eq!(a.provider, None);
         assert_eq!(a.model, "deepseek-reasoner");
         assert_eq!(a.reasoning_effort.as_deref(), Some("high"));
-        assert_eq!(a.to_string(), "deepseek-reasoner:high");
+        assert_eq!(a.to_string(), "deepseek-reasoner");
 
-        let b = ModelSpec::parse("opencode-go/claude-sonnet-4-5:medium").unwrap();
+        let b = ModelSpec::parse("opencode-go/claude-sonnet-4-5").unwrap();
         assert_eq!(b.provider.as_deref(), Some("opencode-go"));
         assert_eq!(b.model, "claude-sonnet-4-5");
-        assert_eq!(b.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(b.reasoning_effort, None);
+
+        // A colon is part of the model id, never an effort separator.
+        let alias = ModelSpec::parse("grok-4.7:xhigh").unwrap();
+        assert_eq!(alias.model, "grok-4.7:xhigh");
+        assert_eq!(alias.reasoning_effort, None);
+
+        // An unsupported level drops to provider default.
+        let mut clamped = ModelSpec::new("gpt-6-luna").with_effort(Some("max".into()));
+        clamped.validate_effort(Some(&["low".into(), "medium".into(), "high".into()]));
+        assert_eq!(
+            clamped.reasoning_effort, None,
+            "unadvertised name -> provider default"
+        );
+        let mut kept = ModelSpec::new("gpt-6-luna").with_effort(Some("max".into()));
+        kept.validate_effort(Some(&["high".into(), "max".into()]));
+        assert_eq!(kept.reasoning_effort.as_deref(), Some("max"));
+        // Listed non-reasoning model drops effort; unlisted model retains it.
+        let mut non_reasoning = ModelSpec::new("plain-chat").with_effort(Some("high".into()));
+        non_reasoning.validate_effort(Some(&[]));
+        assert_eq!(non_reasoning.reasoning_effort, None);
+        let mut unlisted = ModelSpec::new("custom-chat").with_effort(Some("high".into()));
+        unlisted.validate_effort(None);
+        assert_eq!(unlisted.reasoning_effort.as_deref(), Some("high"));
     }
 
     #[test]
@@ -994,8 +1334,16 @@ mod tests {
         let path = dir.path().join("orchestrator.json");
         let cfg = SavedOrchConfig {
             enabled: true,
-            planner: Some("deepseek/deepseek-reasoner:high".into()),
-            executor: Some("opencode-go/deepseek-v4.1-flash:low".into()),
+            planner: Some(
+                ModelSpec::parse("deepseek/deepseek-reasoner")
+                    .unwrap()
+                    .with_effort(Some("high".into())),
+            ),
+            executor: Some(
+                ModelSpec::parse("opencode-go/deepseek-v4.1-flash")
+                    .unwrap()
+                    .with_effort(Some("low".into())),
+            ),
         };
         cfg.save(&path).unwrap();
         assert_eq!(SavedOrchConfig::load(&path), cfg);
@@ -1069,10 +1417,15 @@ mod tests {
         let live = orch.active_slot();
         assert_eq!(live.read().unwrap().model, "m0");
 
-        orch.set_active_slot(ModelSlot::new(p_alt.clone(), "m-single").with_effort(Some("high".into())));
+        orch.set_active_slot(
+            ModelSlot::new(p_alt.clone(), "m-single").with_effort(Some("high".into())),
+        );
         assert_eq!(orch.agent().model(), "m-single");
         assert_eq!(live.read().unwrap().model, "m-single");
-        assert_eq!(live.read().unwrap().reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            live.read().unwrap().reasoning_effort.as_deref(),
+            Some("high")
+        );
 
         orch.set_enabled(true);
         orch.set_planner(ModelSlot::new(p_init.clone(), "planner-a"));
@@ -1080,7 +1433,9 @@ mod tests {
         orch.set_mode(Mode::Plan);
         assert_eq!(live.read().unwrap().model, "planner-a");
 
-        orch.set_active_slot(ModelSlot::new(p_alt.clone(), "planner-b").with_effort(Some("medium".into())));
+        orch.set_active_slot(
+            ModelSlot::new(p_alt.clone(), "planner-b").with_effort(Some("medium".into())),
+        );
         assert_eq!(orch.planner_slot().model, "planner-b");
         assert_eq!(live.read().unwrap().model, "planner-b");
 
@@ -1149,7 +1504,9 @@ mod tests {
         assert_eq!(orch.agent().model(), "planner-m");
 
         orch.begin_user_turn();
-        orch.turn("stop and check tests instead", |_| {}).await.unwrap();
+        orch.turn("stop and check tests instead", |_| {})
+            .await
+            .unwrap();
         {
             let reqs = planner_prov.requests.lock().unwrap();
             let sys = reqs.last().unwrap().system.as_deref().unwrap();
@@ -1164,5 +1521,253 @@ mod tests {
             let sys = reqs.last().unwrap().system.as_deref().unwrap();
             assert!(!sys.contains("<plan_review"), "{sys}");
         }
+    }
+
+    #[tokio::test]
+    async fn free_mode_limit_exits_free_mode_into_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![
+                vec![
+                    tool_round("c1", "Bash", "{\"command\":\"exit 1\"}"),
+                    tool_round("c2", "Bash", "{\"command\":\"exit 1\"}"),
+                    text_round("done"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            ],
+        ));
+        let guardrails = Guardrails {
+            max_steps: 10,
+            ..Guardrails::default()
+        };
+        let mut orchestrator = orchestrator_with(provider, dir.path(), guardrails);
+        assert_eq!(orchestrator.mode(), Mode::Execute);
+        orchestrator.set_free_mode(true);
+        assert!(orchestrator.is_free_mode());
+        assert!(!orchestrator.plan_mode_flag().load(Ordering::SeqCst));
+        orchestrator.last_plan = Some("stale plan".into());
+
+        let error = orchestrator
+            .turn("run failing tools", |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OrchestratorError::FailureLimit { failures: 2, .. }
+        ));
+        // The error text claims a return to plan mode: it must be real.
+        assert!(!orchestrator.is_free_mode());
+        assert!(!orchestrator.free_mode_flag().load(Ordering::SeqCst));
+        assert_eq!(orchestrator.mode(), Mode::Plan);
+        assert!(orchestrator.plan_mode_flag().load(Ordering::SeqCst));
+        assert_eq!(orchestrator.last_plan(), None);
+    }
+
+    #[tokio::test]
+    async fn free_mode_guardrails_survive_begin_user_turn() {
+        // Real drivers call `begin_user_turn` before every turn, which parks
+        // the mode at Plan. Free-mode guardrails must still bind there.
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![
+                vec![
+                    tool_round("c1", "Bash", "{\"command\":\"exit 1\"}"),
+                    tool_round("c2", "Bash", "{\"command\":\"exit 1\"}"),
+                    text_round("done"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            ],
+        ));
+        let guardrails = Guardrails {
+            max_steps: 10,
+            ..Guardrails::default()
+        };
+        let mut orchestrator = orchestrator_with(provider, dir.path(), guardrails);
+        orchestrator.set_free_mode(true);
+        orchestrator.begin_user_turn();
+        assert_eq!(orchestrator.mode(), Mode::Execute);
+
+        let error = orchestrator
+            .turn("run failing tools", |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OrchestratorError::FailureLimit { failures: 2, .. }
+        ));
+        assert!(!orchestrator.is_free_mode());
+        assert_eq!(orchestrator.mode(), Mode::Plan);
+    }
+
+    #[tokio::test]
+    async fn denied_handoff_does_not_switch_mode() {
+        // In Execute the exit-plan tool is denylisted; its error result must
+        // not be adopted as a plan or reset the step budget.
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(
+            "scripted",
+            vec![
+                vec![tool_round("h1", EXIT_PLAN_MODE, "{}"), text_round("done")]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            ],
+        ));
+        let mut orchestrator = orchestrator_with(provider, dir.path(), Guardrails::default());
+        orchestrator.set_mode(Mode::Execute);
+        orchestrator.steps = 7;
+
+        orchestrator.turn("try to re-plan", |_| {}).await.unwrap();
+        assert_eq!(orchestrator.mode(), Mode::Execute);
+        assert_eq!(orchestrator.take_last_handoff(), None);
+        assert_eq!(orchestrator.last_plan(), None);
+        assert_eq!(orchestrator.steps, 8);
+    }
+
+    #[test]
+    fn toggling_free_mode_clears_stale_plan_review_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
+        let mut orchestrator = orchestrator_with(provider, dir.path(), Guardrails::default());
+
+        orchestrator.last_plan = Some("plan".into());
+        orchestrator.pending_review_reason = Some("step_limit".into());
+        orchestrator.pending_review_note = Some("note".into());
+        orchestrator.set_free_mode(true);
+        assert_eq!(orchestrator.last_plan(), None);
+        assert_eq!(orchestrator.pending_review_reason, None);
+        assert_eq!(orchestrator.pending_review_note, None);
+
+        orchestrator.last_plan = Some("plan".into());
+        orchestrator.pending_review_reason = Some("consecutive_failures".into());
+        orchestrator.set_free_mode(false);
+        assert_eq!(orchestrator.last_plan(), None);
+        assert_eq!(orchestrator.pending_review_reason, None);
+        assert_eq!(orchestrator.pending_review_note, None);
+    }
+
+    /// Provider whose second round hangs until the shared cancel signal fires,
+    /// mirroring the agent-level interrupt harness.
+    struct InterruptingAfterToolsProvider {
+        round: std::sync::atomic::AtomicUsize,
+        cancel: tokio::sync::watch::Sender<u64>,
+    }
+
+    #[async_trait]
+    impl Provider for InterruptingAfterToolsProvider {
+        fn name(&self) -> &str {
+            "interrupting"
+        }
+
+        async fn stream(&self, _request: ChatRequest) -> WireResult<EventStream> {
+            let round = self.round.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if round == 0 {
+                let events: Vec<StreamEvent> = [
+                    tool_round("c1", "Bash", "{\"command\":\"exit 1\"}"),
+                    tool_round("c2", "Bash", "{\"command\":\"exit 1\"}"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                return Ok(Box::pin(futures_util::stream::iter(
+                    events.into_iter().map(Ok),
+                )));
+            }
+            let head: Vec<WireResult<StreamEvent>> = vec![Ok(StreamEvent::TextDelta {
+                text: "partial".into(),
+            })];
+            let cancel = self.cancel.clone();
+            let tail = futures_util::stream::poll_fn(move |_| {
+                let next = cancel.borrow().wrapping_add(1);
+                let _ = cancel.send(next);
+                std::task::Poll::Pending
+            });
+            Ok(Box::pin(futures_util::stream::iter(head).chain(tail)))
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_does_not_count_toward_failure_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
+        let provider = Arc::new(InterruptingAfterToolsProvider {
+            round: std::sync::atomic::AtomicUsize::new(0),
+            cancel: cancel_tx,
+        });
+        let mut orchestrator = orchestrator_with(provider, dir.path(), Guardrails::default());
+        orchestrator.agent_mut().set_cancel(Some(cancel_rx));
+        assert_eq!(orchestrator.mode(), Mode::Execute);
+
+        // Two failing tools would normally trip the limit, but the turn ends
+        // in a user interrupt, so it must surface as an interrupted outcome.
+        let outcome = orchestrator.turn("go", |_| {}).await.unwrap();
+        assert!(is_interrupted_outcome(&outcome), "{outcome:?}");
+        assert_eq!(orchestrator.consecutive_failures(), 0);
+        assert_eq!(orchestrator.mode(), Mode::Execute);
+    }
+
+    #[test]
+    fn switching_slots_does_not_wipe_new_effort_with_stale_ladder() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new("p", vec![]));
+        let mut orch = orchestrator_with(provider.clone(), dir.path(), Guardrails::default());
+
+        // Simulate Turn 1 installing model A's ladder (`low`/`high`).
+        orch.set_active_slot(
+            ModelSlot::new(provider.clone(), "model-a").with_effort(Some("high".into())),
+        );
+        orch.agent_mut()
+            .set_effort_levels(Some(vec!["low".into(), "high".into()]));
+        assert_eq!(orch.agent().reasoning_effort(), Some("high"));
+
+        // Switch to model B (`xhigh` not in model A's ladder) -> must keep `xhigh`.
+        orch.set_active_slot(
+            ModelSlot::new(provider.clone(), "model-b")
+                .with_effort(Some("xhigh".into()))
+                .with_provider_name(Some("opencode-go".into())),
+        );
+        assert_eq!(orch.agent().model(), "model-b");
+        assert_eq!(orch.agent().reasoning_effort(), Some("xhigh"));
+
+        // Same for dual-model Plan <-> Execute handoffs.
+        orch.set_enabled(true);
+        orch.set_planner(
+            ModelSlot::new(provider.clone(), "model-a").with_effort(Some("low".into())),
+        );
+        orch.set_executor(
+            ModelSlot::new(provider.clone(), "model-b").with_effort(Some("xhigh".into())),
+        );
+        orch.set_mode(Mode::Plan);
+        orch.agent_mut()
+            .set_effort_levels(Some(vec!["low".into(), "high".into()]));
+        orch.set_mode(Mode::Execute);
+        assert_eq!(orch.agent().model(), "model-b");
+        assert_eq!(orch.agent().reasoning_effort(), Some("xhigh"));
+    }
+
+    #[test]
+    fn free_mode_in_single_mode_preserves_active_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new("p", vec![]));
+        let mut orch = orchestrator_with(provider.clone(), dir.path(), Guardrails::default())
+            .with_enabled(false);
+        orch.set_active_slot(
+            ModelSlot::new(provider, "custom-m")
+                .with_effort(Some("xhigh".into()))
+                .with_provider_name(Some("custom-p".into())),
+        );
+        orch.set_free_mode(true);
+        assert_eq!(orch.agent().model(), "custom-m");
+        assert_eq!(orch.agent().reasoning_effort(), Some("xhigh"));
+        assert_eq!(
+            orch.active_slot().read().unwrap().provider_name.as_deref(),
+            Some("custom-p")
+        );
     }
 }

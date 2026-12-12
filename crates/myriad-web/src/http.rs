@@ -332,7 +332,11 @@ mod tests {
         let frame = sse_frame(&serde_json::json!({"type": "text", "text": "a\nb"}));
         assert!(frame.starts_with("data: {"));
         assert!(frame.ends_with("\n\n"));
-        assert_eq!(frame.matches('\n').count(), 2, "payload must stay on one line");
+        assert_eq!(
+            frame.matches('\n').count(),
+            2,
+            "payload must stay on one line"
+        );
     }
 
     #[tokio::test]

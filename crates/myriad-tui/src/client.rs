@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 pub struct WorkerLogUpdate {
     #[serde(default)]
     pub lines: Vec<String>,
+    /// Seq cursor to pass back as `since` on the next poll.
+    #[serde(default)]
+    pub cursor: u64,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
@@ -57,10 +60,7 @@ impl DaemonClient {
     /// List workspace sessions known to the daemon (`session.list`).
     pub fn list_sessions(&mut self) -> anyhow::Result<Vec<myriad_core::session::SessionSummary>> {
         let value = self.request("session.list", json!({}))?;
-        let sessions = value
-            .get("sessions")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
+        let sessions = value.get("sessions").cloned().unwrap_or_else(|| json!([]));
         Ok(serde_json::from_value(sessions)?)
     }
 
@@ -146,7 +146,7 @@ impl DaemonClient {
     }
 
     /// Per-worker streamed log after `since`.
-    pub fn worker_log(&mut self, worker: &str, since: usize) -> anyhow::Result<WorkerLogUpdate> {
+    pub fn worker_log(&mut self, worker: &str, since: u64) -> anyhow::Result<WorkerLogUpdate> {
         let task_id = worker.strip_prefix("worker-").unwrap_or(worker);
         let value = self.request("swarm.log", json!({ "task_id": task_id, "since": since }))?;
         Ok(serde_json::from_value(value)?)

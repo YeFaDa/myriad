@@ -1,9 +1,10 @@
-use myriad_tools::{ToolContext, ToolRegistry};
+use myriad_tools::{CheckpointStore, ToolContext, ToolRegistry};
 use serde_json::json;
 
 fn setup() -> (tempfile::TempDir, ToolContext, ToolRegistry) {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = ToolContext::new(dir.path());
+    let ctx = ToolContext::new(dir.path())
+        .with_checkpoints(CheckpointStore::new(dir.path().join("checkpoints")));
     let registry = ToolRegistry::core();
     (dir, ctx, registry)
 }
@@ -146,6 +147,22 @@ async fn read_rejects_escaping_path() {
 }
 
 #[tokio::test]
+async fn read_rejects_files_over_the_size_cap() {
+    let (dir, ctx, registry) = setup();
+    std::fs::write(
+        dir.path().join("huge.txt"),
+        vec![b'x'; 16 * 1024 * 1024 + 1],
+    )
+    .unwrap();
+    let result = registry
+        .execute(&ctx, "Read", json!({"path": "huge.txt"}))
+        .await;
+    assert!(result.is_error, "{}", result.content);
+    assert!(result.content.contains("16 MiB"), "{}", result.content);
+    assert!(result.content.contains("huge.txt"), "{}", result.content);
+}
+
+#[tokio::test]
 async fn unknown_tool_is_an_error() {
     let (_dir, ctx, registry) = setup();
     let result = registry.execute(&ctx, "Nope", json!({})).await;
@@ -223,6 +240,32 @@ async fn apply_patch_add_update_move_delete_and_atomic_validation() {
     assert!(!ctx.root().join("obsolete.txt").exists());
     let updated = std::fs::read_to_string(ctx.root().join("src/new.rs")).unwrap();
     assert_eq!(updated, "fn alpha() {\n    let x = 42;\n}\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn apply_patch_preserves_executable_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, ctx, registry) = setup();
+    let script = dir.path().join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\necho old\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let result = registry
+        .execute(
+            &ctx,
+            "apply_patch",
+            json!({
+                "patch": "*** Begin Patch\n*** Update File: run.sh\n@@\n-#!/bin/sh\n-echo old\n+#!/bin/sh\n+echo new\n*** End Patch"
+            }),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(
+        std::fs::metadata(script).unwrap().permissions().mode() & 0o111,
+        0o111
+    );
 }
 
 #[tokio::test]

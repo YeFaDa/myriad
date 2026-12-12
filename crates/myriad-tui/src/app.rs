@@ -4,11 +4,20 @@
 //! [`UiEvent`]s coming from the session driver and the swarm daemon; nothing
 //! here talks to a model or a socket, so every rule is unit-testable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use myriad_core::ModelInfo;
 use myriad_core::session::{SessionSummary, TurnView};
 use myriad_core::stream::{TranscriptItem, TurnEvent};
 use myriad_swarm::{BoardEvent, SwarmSnapshot, Task, TaskStatus};
+use myriad_wire::Usage;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// Transcript entries kept before the oldest are dropped.
 pub const MAX_ITEMS: usize = 400;
@@ -17,26 +26,158 @@ pub const MAX_BOARD: usize = 200;
 /// Worker log lines kept for the inspector.
 pub const MAX_LOG: usize = 1000;
 
+/// One-time thinking preprocessing (at ingest/finalize, never per frame):
+/// strip `[REDACTED]` markers and split off a leading bolded title block
+/// (`"**Inspecting PR workflow**\n\n<body>"`, Responses-summary style).
+/// Returns `(title, body)`.
+fn process_thinking_text(text: &str) -> (Option<String>, String) {
+    let cleaned = text.replace("[REDACTED]", "");
+    let trimmed = cleaned.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("**")
+        && let Some(end) = rest.find("**")
+    {
+        let after = &rest[end + 2..];
+        if after.starts_with("\n\n") || after.starts_with('\n') || after.trim().is_empty() {
+            return (
+                Some(rest[..end].trim().to_string()),
+                after.trim_start().to_string(),
+            );
+        }
+    }
+    (None, cleaned)
+}
+
+/// History thinking item with title/`[REDACTED]` processing already applied.
+fn thinking_from_history(text: String) -> Item {
+    let (title, body) = process_thinking_text(&text);
+    Item::Thinking {
+        text: body,
+        title,
+        started_ms: 0,
+        completed_ms: None,
+    }
+}
+
+fn model_label(model: &str, effort: Option<&str>) -> String {
+    match effort {
+        Some(effort) => format!("{model} ({effort})"),
+        None => model.to_owned(),
+    }
+}
+
+fn history_items(items: Vec<TranscriptItem>) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    for item in items {
+        match item {
+            TranscriptItem::TurnFooter { text } => {
+                if let Some(Item::Assistant { footer, .. }) = out
+                    .iter_mut()
+                    .rev()
+                    .take_while(|item| !matches!(item, Item::User { .. }))
+                    .find(|item| matches!(item, Item::Assistant { .. }))
+                    && footer.is_none()
+                {
+                    *footer = Some(text);
+                }
+            }
+            TranscriptItem::User { text } => out.push(Item::User { text }),
+            TranscriptItem::Notification { text } => out.push(Item::Notice {
+                level: NoticeLevel::Info,
+                text,
+            }),
+            TranscriptItem::Thinking { text } => out.push(thinking_from_history(text)),
+            TranscriptItem::Assistant { text } => out.push(Item::Assistant { text, footer: None }),
+            TranscriptItem::Tool {
+                id,
+                name,
+                summary,
+                is_error,
+                preview,
+                diff,
+                ..
+            } => out.push(Item::Tool {
+                id,
+                name,
+                summary,
+                state: if is_error {
+                    ToolState::Err
+                } else {
+                    ToolState::Ok
+                },
+                preview,
+                diff,
+            }),
+            TranscriptItem::Subagent {
+                id,
+                role,
+                model,
+                reasoning_effort,
+                items,
+            } => out.push(Item::Subagent {
+                id,
+                role,
+                model: model.map(|m| model_label(&m, reasoning_effort.as_deref())),
+                items: history_items(items),
+            }),
+        }
+    }
+    out
+}
+
 /// Slash commands offered by the composer palette.
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/resume", "browse and switch saved sessions (Ctrl+R)"),
     ("/new", "start a fresh session"),
-    ("/fork", "clone conversation up to any turn into a new session"),
+    (
+        "/fork",
+        "clone conversation up to any turn into a new session",
+    ),
     ("/revert", "undo turns and restore workspace files"),
     ("/unrevert", "restore the most recent /revert"),
     ("/rename", "rename current session: /rename <title>"),
-    ("/agent", "switch primary agent (A/B prompts): /agent [name]"),
-    ("/orch", "dual-model orchestrator: /orch on|off|planner|executor|status|<goal>"),
-    ("/swarm", "launch swarm: /swarm <goal> or /swarm audit <goal>"),
-    ("/swarm-audit", "authorized security Hunt -> Refute -> Verify swarm"),
+    (
+        "/agent",
+        "switch primary agent (A/B prompts): /agent [name]",
+    ),
+    (
+        "/orch",
+        "dual-model orchestrator: /orch on|off|planner|executor|status|<goal>",
+    ),
+    (
+        "/swarm",
+        "launch swarm: /swarm <goal> or /swarm audit <goal>",
+    ),
+    (
+        "/swarm-audit",
+        "authorized security Hunt -> Refute -> Verify swarm",
+    ),
     ("/plan", "read-only investigation: /plan <goal>"),
     ("/execute", "approve the plan, switch to Execute"),
     ("/model", "hot-swap model: /model <id>"),
     ("/models", "list the live model catalog"),
     ("/login", "save an encrypted key: /login <provider> <key>"),
     ("/mode", "show mode and guardrail counters"),
-    ("/refine-prompt", "propose evidence-backed prompt refinements"),
+    (
+        "/refine-prompt",
+        "propose evidence-backed prompt refinements",
+    ),
     ("/compact", "show reversible compaction status"),
+    (
+        "/free",
+        "toggle shell-first free mode (tool policy decoupled from model slots)",
+    ),
+    (
+        "/subagents",
+        "list/inspect child subagent sessions of this session",
+    ),
+    (
+        "/subagent",
+        "view or continue a child: /subagent <id> [prompt]",
+    ),
+    (
+        "/back",
+        "return from a viewed subagent to the parent session",
+    ),
     ("/clear", "reset the conversation"),
     ("/help", "show help"),
     ("/exit", "quit"),
@@ -64,9 +205,18 @@ pub enum Item {
     },
     Assistant {
         text: String,
+        /// Dim metadata line under the answer: model, tokens/sec, cache hit.
+        footer: Option<String>,
     },
     Thinking {
+        /// Body text, already stripped of `[REDACTED]` markers; the bold
+        /// title block (when present) lives in `title`, extracted once at
+        /// ingest/finalize so rendering never reprocesses the text.
         text: String,
+        title: Option<String>,
+        /// Wall-clock start (epoch ms); 0 for replayed history of unknown age.
+        started_ms: u64,
+        completed_ms: Option<u64>,
     },
     Tool {
         id: String,
@@ -75,6 +225,13 @@ pub enum Item {
         state: ToolState,
         preview: String,
         diff: Option<String>,
+    },
+    /// Persisted child subagent conversation, grouped under its parent turn.
+    Subagent {
+        id: String,
+        role: String,
+        model: Option<String>,
+        items: Vec<Item>,
     },
     Notice {
         level: NoticeLevel,
@@ -213,11 +370,16 @@ pub enum Effect {
     /// Cycle primary agent prompt (`build` <-> custom `.md` agents).
     CycleAgent,
     /// Hot-swap the active model from the picker.
-    SelectModel(String),
-    /// Set Planner or Executor model (`role` = "planner" | "executor", `spec` = `model[:effort]`).
+    SelectModel {
+        model: String,
+        effort: Option<String>,
+    },
+    /// Set Planner or Executor model; effort travels separately, never as a
+    /// `model:effort` string.
     SelectOrchModel {
         role: String,
-        spec: String,
+        model: String,
+        effort: Option<String>,
     },
     /// Save an encrypted provider key without echoing it to the transcript.
     Login {
@@ -271,6 +433,10 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiEvent {
     Turn(TurnEvent),
+    BackgroundTurn {
+        parent: String,
+        event: TurnEvent,
+    },
     Notice {
         level: NoticeLevel,
         text: String,
@@ -278,6 +444,7 @@ pub enum UiEvent {
     Status {
         mode: Option<String>,
         model: Option<String>,
+        effort: Option<Option<String>>,
         provider: Option<String>,
         busy: Option<bool>,
     },
@@ -286,7 +453,7 @@ pub enum UiEvent {
         budget: Option<u64>,
     },
     Catalog {
-        models: Vec<String>,
+        models: Vec<ModelInfo>,
     },
     ContextLimits {
         limits: HashMap<String, u64>,
@@ -295,7 +462,9 @@ pub enum UiEvent {
     OrchSummary(Option<String>),
     OrchSlots {
         planner: String,
+        planner_effort: Option<String>,
         executor: String,
+        executor_effort: Option<String>,
     },
     SwarmSnapshot(SwarmSnapshot),
     Agent {
@@ -307,6 +476,10 @@ pub enum UiEvent {
         id: String,
         title: String,
         items: Vec<TranscriptItem>,
+        /// `Some(parent_id)` when `id` is a subagent session being *viewed*
+        /// with follow-ups routed via `/subagent`. The driver's active
+        /// session remains the parent. `None` for a real session load.
+        parent_id: Option<String>,
     },
     Turns {
         mode: Option<TurnPickerMode>,
@@ -378,9 +551,9 @@ impl Input {
     }
 
     pub fn move_home(&mut self) {
-        self.cursor = self.text[..self.byte_index()].rfind('\n').map_or(0, |i| {
-            self.text[..i].chars().count() + 1
-        });
+        self.cursor = self.text[..self.byte_index()]
+            .rfind('\n')
+            .map_or(0, |i| self.text[..i].chars().count() + 1);
     }
 
     pub fn move_end(&mut self) {
@@ -424,17 +597,33 @@ pub struct FilePicker {
 /// Built-in provider presets offered in the encrypted Vault login modal.
 pub const LOGIN_PROVIDERS: &[&str] = &["opencode-go", "deepseek", "anthropic"];
 
-/// Reasoning effort levels selectable in the interactive model picker.
-pub const EFFORT_LEVELS: &[&str] = &["default", "low", "medium", "high"];
+/// Sentinel meaning "send no effort suffix" in the interactive model picker.
+pub const DEFAULT_EFFORT: &str = "default";
 
 /// Subcommands offered after typing `/orch `.
 pub const ORCH_SUBCOMMANDS: &[(&str, &str, bool)] = &[
-    ("on", "enable dual-model orchestrator (Plan ↔ Execute)", true),
+    (
+        "on",
+        "enable dual-model orchestrator (Plan ↔ Execute)",
+        true,
+    ),
     ("off", "disable orchestrator (single-model mode)", true),
     ("status", "show Planner / Executor slots & guardrails", true),
-    ("planner", "pick or set Planner model (Enter opens picker)", true),
-    ("executor", "pick or set Executor model (Enter opens picker)", true),
-    ("models", "set both: /orch models <planner> <executor>", false),
+    (
+        "planner",
+        "pick or set Planner model (Enter opens picker)",
+        true,
+    ),
+    (
+        "executor",
+        "pick or set Executor model (Enter opens picker)",
+        true,
+    ),
+    (
+        "models",
+        "set both: /orch models <planner> <executor>",
+        false,
+    ),
     ("plan", "enable & enter Plan mode", true),
     ("exec", "approve plan & enter Execute mode", true),
 ];
@@ -566,10 +755,14 @@ pub struct Rail {
     pub board_cursor: u64,
     pub board_scroll: usize,
     pub log: Vec<String>,
-    pub log_cursor: usize,
+    /// Seq cursor (daemon-side) for the selected worker's log.
+    pub log_cursor: u64,
     pub log_scroll: usize,
     pub diff: String,
     pub worker_logs: HashMap<String, Vec<String>>,
+    /// Per-worker seq cursors so switching the inspector preserves each
+    /// worker's stream position.
+    pub log_cursors: HashMap<String, u64>,
     pub worker_diffs: HashMap<String, String>,
 }
 
@@ -603,9 +796,7 @@ impl Rail {
                     existing.worktree = worker.worktree;
                 }
             }
-            None => self
-                .workers
-                .push(worker.with_models(self.models.clone())),
+            None => self.workers.push(worker.with_models(self.models.clone())),
         }
     }
 
@@ -633,7 +824,7 @@ impl Rail {
         self.log_scroll = 0;
         let id = self.workers[index].id.clone();
         self.log = self.worker_logs.get(&id).cloned().unwrap_or_default();
-        self.log_cursor = self.log.len();
+        self.log_cursor = self.log_cursors.get(&id).copied().unwrap_or(0);
         self.diff = self.worker_diffs.get(&id).cloned().unwrap_or_default();
     }
 
@@ -689,8 +880,8 @@ impl Rail {
                     }
                 }
                 None => {
-                    let mut view = WorkerView::new(id.clone(), w.title)
-                        .with_models(self.models.clone());
+                    let mut view =
+                        WorkerView::new(id.clone(), w.title).with_models(self.models.clone());
                     view.status = WorkerStatus::from_task(w.status);
                     view.model = w.model;
                     view.paused = w.paused;
@@ -699,11 +890,10 @@ impl Rail {
                 }
             }
 
-            if self.inspector
-                && self.selected_worker().is_some_and(|sel| sel.id == id)
-            {
+            self.log_cursors.insert(id.clone(), w.log_cursor);
+            if self.inspector && self.selected_worker().is_some_and(|sel| sel.id == id) {
                 self.log = w.log;
-                self.log_cursor = self.log.len();
+                self.log_cursor = w.log_cursor;
                 self.diff = w.diff;
             }
         }
@@ -714,13 +904,21 @@ impl Rail {
                 let excess = self.board.len() - MAX_BOARD;
                 self.board.drain(..excess);
             }
-            self.board_cursor = self.board.last().map(|e| e.seq).unwrap_or(self.board_cursor);
+            self.board_cursor = self
+                .board
+                .last()
+                .map(|e| e.seq)
+                .unwrap_or(self.board_cursor);
         }
     }
 
-    /// Merge an incremental worker log snapshot.
-    pub fn ingest_log(&mut self, lines: Vec<String>, model: &str, paused: bool) {
-        self.log_cursor += lines.len();
+    /// Merge an incremental worker log snapshot. `cursor` is the daemon's
+    /// seq cursor after these lines — the next poll's `since`.
+    pub fn ingest_log(&mut self, lines: Vec<String>, cursor: u64, model: &str, paused: bool) {
+        self.log_cursor = cursor;
+        if let Some(id) = self.selected_worker().map(|w| w.id.clone()) {
+            self.log_cursors.insert(id, cursor);
+        }
         self.log.extend(lines);
         if self.log.len() > MAX_LOG {
             let excess = self.log.len() - MAX_LOG;
@@ -774,30 +972,108 @@ impl Rail {
     }
 }
 
+/// Per-stream counters. The kernel reports cumulative snapshots, including a
+/// final snapshot which can repeat the last tool round on interruption.
+#[derive(Debug, Default)]
+struct TurnProgress {
+    usage: Usage,
+    elapsed_ms: u64,
+    pending: usize,
+    // One entry per assistant block produced by this turn, never history.
+    metrics: Vec<Option<String>>,
+}
+
+impl TurnProgress {
+    fn measure(&mut self, usage: Usage, elapsed_ms: u64) -> Usage {
+        let delta = Usage {
+            input_tokens: usage.input_tokens.saturating_sub(self.usage.input_tokens),
+            output_tokens: usage.output_tokens.saturating_sub(self.usage.output_tokens),
+            cache_read_tokens: usage
+                .cache_read_tokens
+                .saturating_sub(self.usage.cache_read_tokens),
+            cache_write_tokens: usage
+                .cache_write_tokens
+                .saturating_sub(self.usage.cache_write_tokens),
+        };
+        let ms = elapsed_ms.saturating_sub(self.elapsed_ms);
+        self.usage = usage;
+        self.elapsed_ms = elapsed_ms;
+        let mut parts = Vec::new();
+        if ms > 0 && delta.output_tokens > 0 {
+            parts.push(format!(
+                "{:.1} tok/s",
+                delta.output_tokens as f64 * 1000.0 / ms as f64
+            ));
+        }
+        if let Some(rate) = delta.cache_hit_rate() {
+            parts.push(format!("cache {:.0}%", rate * 100.0));
+        }
+        let metrics = (!parts.is_empty()).then(|| parts.join(" · "));
+        self.metrics
+            .extend(std::iter::repeat_n(metrics, self.pending));
+        self.pending = 0;
+        delta
+    }
+
+    fn label(&self, items: &mut [Item], model: Option<&str>, count: usize) {
+        let answers = items.iter_mut().rev().filter_map(|item| match item {
+            Item::Assistant { footer, .. } => Some(footer),
+            _ => None,
+        });
+        for (slot, metrics) in answers.zip(self.metrics.iter().rev()).take(count) {
+            *slot = match (model, metrics) {
+                (Some(m), Some(stats)) => Some(format!("{m} · {stats}")),
+                (Some(m), None) => Some(m.to_owned()),
+                (None, stats) => stats.clone(),
+            };
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ChildProgress {
+    turn: TurnProgress,
+    context_used: u64,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
 /// TUI application state.
 #[derive(Debug, Default)]
 pub struct App {
     pub workspace: String,
     pub session_id: String,
     pub session_title: String,
+    /// `(viewed subagent id, parent session id)` while the transcript shows a
+    /// child conversation; `session_id` remains the parent throughout.
+    pub viewing_subagent: Option<(String, String)>,
     pub sessions: Vec<SessionSummary>,
     pub turns: Vec<TurnView>,
     pub provider: String,
     pub model: String,
+    pub effort: Option<String>,
     pub mode: String,
     pub agent_name: String,
     pub agents: Vec<String>,
     pub orch_summary: Option<String>,
     pub orch_planner: String,
+    pub orch_planner_effort: Option<String>,
     pub orch_executor: String,
+    pub orch_executor_effort: Option<String>,
     pub toast: Option<(NoticeLevel, String, usize)>,
     pub busy: bool,
     pub tokens_used: u64,
+    turn: TurnProgress,
+    children: HashMap<String, ChildProgress>,
+    pub(crate) cancel_deadline: Option<std::time::Instant>,
     pub token_budget: Option<u64>,
     pub context_used: u64,
     pub context_limit: Option<u64>,
     pub model_context_limits: HashMap<String, u64>,
+    pub model_efforts: HashMap<String, Vec<String>>,
     pub items: Vec<Item>,
+    /// Child subagent ids already announced in the transcript.
+    pub subagents_seen: HashSet<String>,
     pub scroll: usize,
     pub verbose: bool,
     pub input: Input,
@@ -839,6 +1115,35 @@ impl App {
             .or_else(|| default_context_limit(model))
     }
 
+    pub(crate) fn child_model_label(&self, id: &str) -> Option<String> {
+        let child = self.children.get(id)?;
+        Some(model_label(
+            child.model.as_deref()?,
+            child.effort.as_deref(),
+        ))
+    }
+
+    pub(crate) fn visible_context(&self) -> (u64, Option<u64>) {
+        if let Some((id, _)) = &self.viewing_subagent {
+            let Some(child) = self.children.get(id) else {
+                return (0, None);
+            };
+            return (
+                child.context_used,
+                child
+                    .model
+                    .as_deref()
+                    .and_then(|m| self.resolve_context_limit(m)),
+            );
+        }
+        (self.context_used, self.context_limit)
+    }
+
+    pub(crate) fn cancel_pending(&self) -> bool {
+        self.cancel_deadline
+            .is_some_and(|end| std::time::Instant::now() < end)
+    }
+
     /// Fraction of the token budget consumed, clamped to `[0, 1]`.
     pub fn budget_ratio(&self) -> f64 {
         match self.token_budget {
@@ -848,11 +1153,8 @@ impl App {
     }
 
     pub fn push_item(&mut self, item: Item) {
-        self.items.push(item);
-        if self.items.len() > MAX_ITEMS {
-            let excess = self.items.len() - MAX_ITEMS;
-            self.items.drain(..excess);
-        }
+        Self::finalize_thinking(&mut self.items);
+        Self::push_scoped(&mut self.items, item);
     }
 
     pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
@@ -871,10 +1173,16 @@ impl App {
     pub fn ingest(&mut self, event: UiEvent) {
         match event {
             UiEvent::Turn(turn) => self.ingest_turn(turn),
+            UiEvent::BackgroundTurn { parent, event } => {
+                if self.session_id == parent {
+                    self.ingest_turn(event);
+                }
+            }
             UiEvent::Notice { level, text } => self.push_notice(level, text),
             UiEvent::Status {
                 mode,
                 model,
+                effort,
                 provider,
                 busy,
             } => {
@@ -901,10 +1209,16 @@ impl App {
                     self.model = model;
                     self.context_limit = self.resolve_context_limit(&self.model);
                 }
+                if let Some(effort) = effort {
+                    self.effort = effort;
+                }
                 if let Some(provider) = provider {
                     self.provider = provider;
                 }
                 if let Some(busy) = busy {
+                    if !busy {
+                        self.cancel_deadline = None;
+                    }
                     self.busy = busy;
                 }
             }
@@ -920,12 +1234,23 @@ impl App {
                 self.context_limit = self.resolve_context_limit(&self.model);
             }
             UiEvent::ContextUsed(used) => {
-                self.context_used = used;
+                if let Some((id, _)) = &self.viewing_subagent {
+                    self.children.entry(id.clone()).or_default().context_used = used;
+                } else {
+                    self.context_used = used;
+                }
             }
             UiEvent::OrchSummary(summary) => self.orch_summary = summary,
-            UiEvent::OrchSlots { planner, executor } => {
+            UiEvent::OrchSlots {
+                planner,
+                planner_effort,
+                executor,
+                executor_effort,
+            } => {
                 self.orch_planner = planner;
+                self.orch_planner_effort = planner_effort;
                 self.orch_executor = executor;
+                self.orch_executor_effort = executor_effort;
             }
             UiEvent::SwarmSnapshot(snap) => self.rail.ingest_snapshot(snap),
             UiEvent::Agent { name, agents } => {
@@ -956,12 +1281,33 @@ impl App {
                     }
                 }
             }
-            UiEvent::SessionLoaded { id, title, items } => {
-                self.session_id = id;
-                self.session_title = title.clone();
+            UiEvent::SessionLoaded {
+                id,
+                title,
+                items,
+                parent_id,
+            } => {
+                self.cancel_deadline = None;
+                self.turn = TurnProgress::default();
+                match parent_id {
+                    Some(parent) => {
+                        self.children.entry(id.clone()).or_default().turn = TurnProgress::default();
+                        self.viewing_subagent = Some((id, parent.clone()));
+                        self.session_id = parent;
+                    }
+                    None => {
+                        if self.viewing_subagent.is_none() || self.session_id != id {
+                            self.context_used = 0;
+                            self.children.clear();
+                        }
+                        self.viewing_subagent = None;
+                        self.session_id = id;
+                        self.session_title = title.clone();
+                    }
+                }
                 self.items.clear();
+                self.subagents_seen.clear();
                 self.scroll = 0;
-                self.context_used = 0;
                 self.rail.workers.clear();
                 self.rail.board.clear();
                 self.rail.board_cursor = 0;
@@ -969,29 +1315,8 @@ impl App {
                 self.rail.worker_logs.clear();
                 self.rail.worker_diffs.clear();
                 self.rail.inspector = false;
-                for item in items {
-                    let mapped = match item {
-                        TranscriptItem::User { text } => Item::User { text },
-                        TranscriptItem::Thinking { text } => Item::Thinking { text },
-                        TranscriptItem::Assistant { text } => Item::Assistant { text },
-                        TranscriptItem::Tool {
-                            id,
-                            name,
-                            summary,
-                            is_error,
-                            preview,
-                            diff,
-                            ..
-                        } => Item::Tool {
-                            id,
-                            name,
-                            summary,
-                            state: if is_error { ToolState::Err } else { ToolState::Ok },
-                            preview,
-                            diff,
-                        },
-                    };
-                    self.push_item(mapped);
+                for item in history_items(items) {
+                    self.push_item(item);
                 }
                 let label = if title.is_empty() {
                     self.session_id.as_str()
@@ -1002,7 +1327,10 @@ impl App {
             }
             UiEvent::Turns { mode: _, turns } => {
                 self.turns = turns;
-                if let Some(Modal::TurnPicker { query, selected, .. }) = &mut self.modal {
+                if let Some(Modal::TurnPicker {
+                    query, selected, ..
+                }) = &mut self.modal
+                {
                     let q = query.to_lowercase();
                     let count = self
                         .turns
@@ -1030,25 +1358,120 @@ impl App {
         }
     }
 
+    /// Close out the trailing thinking item in `items`: stamp completion and
+    /// run the one-time title/`[REDACTED]` processing over its full text.
+    fn finalize_thinking(items: &mut [Item]) {
+        if let Some(Item::Thinking {
+            text,
+            title,
+            started_ms,
+            completed_ms,
+        }) = items.last_mut()
+            && *started_ms > 0
+            && completed_ms.is_none()
+        {
+            *completed_ms = Some(now_ms());
+            let (extracted, body) = process_thinking_text(text);
+            *title = extracted;
+            *text = body;
+        }
+    }
+
+    fn push_scoped(items: &mut Vec<Item>, item: Item) {
+        items.push(item);
+        if items.len() > MAX_ITEMS {
+            let excess = items.len() - MAX_ITEMS;
+            items.drain(..excess);
+        }
+    }
+
     fn ingest_turn(&mut self, turn: TurnEvent) {
+        let mut items = std::mem::take(&mut self.items);
+        if let Some((viewed, _)) = &self.viewing_subagent {
+            match turn {
+                TurnEvent::Subagent { id, event, .. } if id == *viewed => {
+                    self.ingest_turn_into(*event, &mut items, Some(&id));
+                }
+                TurnEvent::Done { .. } | TurnEvent::Error { .. } => self.finish_turn(),
+                // Parent and sibling text belongs to the parent transcript,
+                // which the driver reloads on /back.
+                _ => {}
+            }
+        } else {
+            self.ingest_turn_into(turn, &mut items, None);
+        }
+        self.items = items;
+    }
+
+    fn finish_turn(&mut self) {
+        self.busy = false;
+        self.busy_ticks = 0;
+        self.cancel_deadline = None;
+        self.turn = TurnProgress::default();
+    }
+
+    fn progress(&mut self, scope: Option<&str>) -> &mut TurnProgress {
+        match scope {
+            Some(id) => &mut self.children.entry(id.to_owned()).or_default().turn,
+            None => &mut self.turn,
+        }
+    }
+
+    fn ingest_turn_into(&mut self, turn: TurnEvent, items: &mut Vec<Item>, scope: Option<&str>) {
+        if !matches!(
+            turn,
+            TurnEvent::Thinking { .. } | TurnEvent::Subagent { .. }
+        ) {
+            Self::finalize_thinking(items);
+        }
         match turn {
-            TurnEvent::Thinking { text } => match self.items.last_mut() {
-                Some(Item::Thinking { text: existing }) => existing.push_str(&text),
-                _ => self.push_item(Item::Thinking { text }),
-            },
-            TurnEvent::Text { text } => match self.items.last_mut() {
-                Some(Item::Assistant { text: existing }) => existing.push_str(&text),
-                _ => self.push_item(Item::Assistant { text }),
-            },
-            TurnEvent::ToolStarted { id, name, summary, .. } => {
-                self.push_item(Item::Tool {
-                    id,
-                    name,
-                    summary,
-                    state: ToolState::Running,
-                    preview: String::new(),
-                    diff: None,
-                });
+            TurnEvent::Thinking { text } => {
+                // Strip per chunk here; finalize re-strips the joined text so
+                // markers split across deltas are caught too.
+                let text = text.replace("[REDACTED]", "");
+                match items.last_mut() {
+                    Some(Item::Thinking {
+                        text: existing,
+                        started_ms,
+                        completed_ms: None,
+                        ..
+                    }) if *started_ms != 0 => existing.push_str(&text),
+                    _ => Self::push_scoped(
+                        items,
+                        Item::Thinking {
+                            text,
+                            title: None,
+                            started_ms: now_ms(),
+                            completed_ms: None,
+                        },
+                    ),
+                }
+            }
+            TurnEvent::Text { text } => {
+                let progress = self.progress(scope);
+                if progress.pending > 0
+                    && let Some(Item::Assistant { text: existing, .. }) = items.last_mut()
+                {
+                    existing.push_str(&text);
+                } else if !text.is_empty() {
+                    progress.pending += 1;
+                    Self::push_scoped(items, Item::Assistant { text, footer: None });
+                }
+            }
+            TurnEvent::ToolStarted {
+                id, name, summary, ..
+            } => {
+                Self::push_scoped(
+                    items,
+                    Item::Tool {
+                        id,
+                        name,
+                        summary,
+                        state: ToolState::Running,
+                        preview: String::new(),
+                        diff: None,
+                    },
+                );
             }
             TurnEvent::ToolFinished {
                 id,
@@ -1059,11 +1482,17 @@ impl App {
                 diff,
                 ..
             } => {
-                let state = if is_error { ToolState::Err } else { ToolState::Ok };
-                let index = self.items.iter().position(|item| {
-                    matches!(item, Item::Tool { id: item_id, .. } if *item_id == id)
-                });
-                match index.and_then(|index| self.items.get_mut(index)) {
+                let state = if is_error {
+                    ToolState::Err
+                } else {
+                    ToolState::Ok
+                };
+                // Scoped to the current group only: a parent tool with the
+                // same id must never absorb a subagent's finish (or vice versa).
+                let index = items.iter().rposition(
+                    |item| matches!(item, Item::Tool { id: item_id, state: ToolState::Running, .. } if *item_id == id),
+                );
+                match index.and_then(|index| items.get_mut(index)) {
                     Some(Item::Tool {
                         state: item_state,
                         preview: item_preview,
@@ -1076,39 +1505,150 @@ impl App {
                         *item_diff = diff;
                         *item_summary = summary;
                     }
-                    _ => self.push_item(Item::Tool {
-                        id,
-                        name,
-                        summary,
-                        state,
-                        preview,
-                        diff,
-                    }),
+                    _ => Self::push_scoped(
+                        items,
+                        Item::Tool {
+                            id,
+                            name,
+                            summary,
+                            state,
+                            preview,
+                            diff,
+                        },
+                    ),
                 }
             }
-            TurnEvent::Mode { mode } => self.ingest(UiEvent::Status {
-                mode: Some(mode),
-                model: None,
-                provider: None,
-                busy: None,
-            }),
+            TurnEvent::Subagent { id, role, event } => {
+                self.subagents_seen.insert(id.clone());
+                // Live events land in a nested group (same shape the history
+                // path builds), never flattened into the parent items.
+                let group_idx = match items
+                    .iter()
+                    .rposition(|item| matches!(item, Item::Subagent { id: gid, .. } if *gid == id))
+                {
+                    Some(idx) => idx,
+                    None => {
+                        Self::push_scoped(
+                            items,
+                            Item::Subagent {
+                                id: id.clone(),
+                                role,
+                                model: None,
+                                items: Vec::new(),
+                            },
+                        );
+                        items.len() - 1
+                    }
+                };
+                if let Item::Subagent {
+                    items: child,
+                    model,
+                    ..
+                } = &mut items[group_idx]
+                {
+                    if let TurnEvent::Done {
+                        model: Some(m),
+                        reasoning_effort,
+                        ..
+                    } = &*event
+                    {
+                        *model = Some(model_label(m, reasoning_effort.as_deref()));
+                    }
+                    self.ingest_turn_into(*event, child, Some(&id));
+                }
+            }
+            TurnEvent::Mode { .. } if scope.is_some() => {}
+            TurnEvent::Mode { mode } => {
+                if mode != self.mode {
+                    let label = if mode == "plan" {
+                        "Permission \u{2192} PLAN (read-only)"
+                    } else {
+                        "Permission \u{2192} EXECUTE (full write)"
+                    };
+                    self.set_toast(
+                        if mode == "plan" {
+                            NoticeLevel::Warn
+                        } else {
+                            NoticeLevel::Info
+                        },
+                        label,
+                    );
+                    Self::push_scoped(
+                        items,
+                        Item::Notice {
+                            level: NoticeLevel::Info,
+                            text: format!("mode \u{2192} {mode}"),
+                        },
+                    );
+                    self.mode = mode;
+                }
+            }
             TurnEvent::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                elapsed_ms,
             } => {
-                self.tokens_used = self.tokens_used.saturating_add(input_tokens + output_tokens);
-                if input_tokens > 0 {
-                    self.context_used = input_tokens;
+                let usage = Usage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                };
+                let label = match scope {
+                    Some(id) => self.child_model_label(id),
+                    None => Some(model_label(&self.model, self.effort.as_deref())),
+                };
+                let progress = self.progress(scope);
+                let count = progress.pending;
+                let delta = progress.measure(usage, elapsed_ms);
+                progress.label(items, label.as_deref(), count);
+                self.tokens_used = self.tokens_used.saturating_add(delta.total());
+                if delta.input_tokens > 0 {
+                    match scope {
+                        Some(id) => {
+                            self.children.get_mut(id).unwrap().context_used = delta.input_tokens
+                        }
+                        None => self.context_used = delta.input_tokens,
+                    }
                 }
             }
-            TurnEvent::Done { .. } => {
-                self.busy = false;
-                self.busy_ticks = 0;
+            TurnEvent::Done {
+                model,
+                reasoning_effort,
+                ..
+            } => {
+                let mut progress = std::mem::take(self.progress(scope));
+                if let Some(m) = &model {
+                    let label = model_label(m, reasoning_effort.as_deref());
+                    progress
+                        .metrics
+                        .extend(std::iter::repeat_n(None, progress.pending));
+                    progress.label(items, Some(&label), progress.metrics.len());
+                    if let Some(id) = scope {
+                        let child = self.children.get_mut(id).unwrap();
+                        child.model = model;
+                        child.effort = reasoning_effort;
+                    }
+                }
+                if scope.is_none() {
+                    self.finish_turn();
+                }
             }
             TurnEvent::Error { message } => {
-                self.busy = false;
-                self.busy_ticks = 0;
-                self.push_notice(NoticeLevel::Error, message);
+                if scope.is_none() {
+                    self.finish_turn();
+                } else {
+                    *self.progress(scope) = TurnProgress::default();
+                }
+                Self::push_scoped(
+                    items,
+                    Item::Notice {
+                        level: NoticeLevel::Error,
+                        text: message,
+                    },
+                );
             }
         }
     }
@@ -1153,15 +1693,55 @@ impl App {
         self.open_model_picker_for(default_target)
     }
 
+    /// Current `(model, effort)` recorded for `target`.
+    fn target_slot_selection(&self, target: PickerTarget) -> (&str, Option<&str>) {
+        match target {
+            PickerTarget::Active => (self.model.as_str(), self.effort.as_deref()),
+            PickerTarget::Planner => (
+                self.orch_planner.as_str(),
+                self.orch_planner_effort.as_deref(),
+            ),
+            PickerTarget::Executor => (
+                self.orch_executor.as_str(),
+                self.orch_executor_effort.as_deref(),
+            ),
+        }
+    }
+
+    /// Resolve initial `(selected, effort_index)` for `target` against `query`.
+    fn picker_selection_for(
+        &self,
+        target: PickerTarget,
+        query: &str,
+        fallback_selected: usize,
+    ) -> (usize, usize) {
+        let (slot_model, slot_effort) = self.target_slot_selection(target);
+        let matches = self.model_picker_matches_for(query);
+        let Some(selected) = matches.iter().position(|id| id == slot_model).or_else(|| {
+            matches.iter().position(|id| {
+                id.rsplit_once('/')
+                    .is_some_and(|(_, name)| name == slot_model)
+            })
+        }) else {
+            return (fallback_selected.min(matches.len().saturating_sub(1)), 0);
+        };
+        let levels = self.picker_effort_levels(query, selected);
+        let effort_index = slot_effort
+            .and_then(|eff| levels.iter().position(|level| level == eff))
+            .unwrap_or(0);
+        (selected, effort_index)
+    }
+
     /// Open the interactive model picker modal pre-targeted at `Active`, `Planner`, or `Executor`.
     pub fn open_model_picker_for(&mut self, target: PickerTarget) -> Option<Effect> {
         self.palette = None;
         self.file_picker = None;
+        let (selected, effort_index) = self.picker_selection_for(target, "", 0);
         self.modal = Some(Modal::ModelPicker {
             query: String::new(),
-            selected: 0,
+            selected,
             target,
-            effort_index: 0,
+            effort_index,
         });
         self.rail.models.is_empty().then_some(Effect::RequestModels)
     }
@@ -1240,9 +1820,15 @@ impl App {
     /// Models matching the active `Modal::ModelPicker` query.
     pub fn model_picker_matches(&self) -> Vec<String> {
         let query = match &self.modal {
-            Some(Modal::ModelPicker { query, .. }) => query.to_lowercase(),
+            Some(Modal::ModelPicker { query, .. }) => query.clone(),
             _ => return Vec::new(),
         };
+        self.model_picker_matches_for(&query)
+    }
+
+    /// Models matching an explicit picker query.
+    pub fn model_picker_matches_for(&self, query: &str) -> Vec<String> {
+        let query = query.to_lowercase();
         let mut list = self.rail.models.clone();
         if !self.model.is_empty()
             && self.model != "unconfigured"
@@ -1277,13 +1863,121 @@ impl App {
     }
 
     /// Publish the models a worker may be hot-swapped to.
-    pub fn set_model_catalog(&mut self, models: Vec<String>) {
+    pub fn set_model_catalog(&mut self, models: Vec<ModelInfo>) {
+        let first_load = self.rail.models.is_empty();
+        let previous = match &self.modal {
+            Some(Modal::ModelPicker {
+                query,
+                target,
+                selected,
+                effort_index,
+            }) => {
+                let id = self.model_picker_matches_for(query).get(*selected).cloned();
+                let levels = self.picker_effort_levels(query, *selected);
+                Some((query.clone(), *target, id, levels, *effort_index))
+            }
+            _ => None,
+        };
+        self.model_efforts = models
+            .iter()
+            .map(|model| (model.id.clone(), model.normalized_reasoning_efforts()))
+            .collect();
+        let ids: Vec<String> = models.into_iter().map(|model| model.id).collect();
         for worker in &mut self.rail.workers {
             if worker.models.is_empty() {
-                worker.models = models.clone();
+                worker.models = ids.clone();
             }
         }
-        self.rail.models = models;
+        self.rail.models = ids;
+        if let Some((query, target, id, levels, old_index)) = previous {
+            let matches = self.model_picker_matches_for(&query);
+            let (selected, effort_index) = match matches.iter().position(|m| Some(m) == id.as_ref())
+            {
+                Some(i)
+                    if !first_load
+                        && (levels.len() > 1
+                            || id.as_deref() != Some(self.target_slot_selection(target).0)) =>
+                {
+                    (
+                        i,
+                        self.reconcile_picker_effort(&query, i, old_index, &levels),
+                    )
+                }
+                _ => self.picker_selection_for(target, &query, 0),
+            };
+            self.modal = Some(Modal::ModelPicker {
+                query,
+                target,
+                selected,
+                effort_index,
+            });
+        }
+    }
+
+    /// Canonical effort levels advertised by `model` (empty when it has no
+    /// reasoning capability).
+    pub fn efforts_for_model(&self, model: &str) -> Vec<String> {
+        self.model_efforts.get(model).cloned().unwrap_or_default()
+    }
+
+    /// Levels offered by the picker for the currently selected model:
+    /// the no-suffix sentinel first, then the model's advertised levels.
+    pub fn picker_effort_levels(&self, query: &str, selected: usize) -> Vec<String> {
+        let mut levels = vec![DEFAULT_EFFORT.to_string()];
+        if let Some(model) = self.model_picker_matches_for(query).get(selected) {
+            levels.extend(self.efforts_for_model(model));
+        }
+        levels
+    }
+
+    /// Keep the highlighted effort when the newly selected model supports it,
+    /// otherwise fall back to "default".
+    fn reconcile_picker_effort(
+        &self,
+        query: &str,
+        selected: usize,
+        effort_index: usize,
+        previous_levels: &[String],
+    ) -> usize {
+        let current = previous_levels
+            .get(effort_index)
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_EFFORT.to_string());
+        self.picker_effort_levels(query, selected)
+            .iter()
+            .position(|level| *level == current)
+            .unwrap_or(0)
+    }
+
+    /// Paste into the model picker query, reconciling the highlighted effort
+    /// for the new selection exactly like typed/backspace edits do.
+    /// Returns `false` when no model picker is open.
+    pub fn paste_into_picker(&mut self, text: &str) -> bool {
+        let (query_snapshot, selected_snapshot, effort_snapshot) = match &self.modal {
+            Some(Modal::ModelPicker {
+                query,
+                selected,
+                effort_index,
+                ..
+            }) => (query.clone(), *selected, *effort_index),
+            _ => return false,
+        };
+        let previous_levels = self.picker_effort_levels(&query_snapshot, selected_snapshot);
+        let new_query = format!("{query_snapshot}{text}");
+        let reconciled =
+            self.reconcile_picker_effort(&new_query, 0, effort_snapshot, &previous_levels);
+        if let Some(Modal::ModelPicker {
+            query,
+            selected,
+            effort_index,
+            ..
+        }) = &mut self.modal
+        {
+            query.push_str(text);
+            *selected = 0;
+            *effort_index = reconciled;
+        }
+        true
     }
 
     pub(crate) fn refresh_palette(&mut self) {
@@ -1291,10 +1985,7 @@ impl App {
         if text.starts_with('/') && !text.contains('\n') && !self.palette_dismissed {
             let matches = self.palette_matches_for(text);
             if !matches.is_empty() {
-                let changed = self
-                    .palette
-                    .as_ref()
-                    .is_none_or(|p| p.query != text);
+                let changed = self.palette.as_ref().is_none_or(|p| p.query != text);
                 let selected = if changed {
                     0
                 } else {
@@ -1382,7 +2073,15 @@ impl App {
                 .map(|(name, desc)| {
                     let needs_arg = matches!(
                         *name,
-                        "/orch" | "/agent" | "/swarm" | "/swarm-audit" | "/plan" | "/model" | "/login" | "/rename"
+                        "/orch"
+                            | "/agent"
+                            | "/swarm"
+                            | "/swarm-audit"
+                            | "/plan"
+                            | "/model"
+                            | "/login"
+                            | "/subagent"
+                            | "/rename"
                     );
                     PaletteItem {
                         label: (*name).to_string(),
@@ -1627,7 +2326,8 @@ impl App {
         if trimmed == "/orch executor" {
             return self.open_model_picker_for(PickerTarget::Executor);
         }
-        if let Some(worker) = self.rail.steer_target()
+        if self.viewing_subagent.is_none()
+            && let Some(worker) = self.rail.steer_target()
             && !line.starts_with('/')
         {
             return Some(Effect::Steer {
@@ -1668,6 +2368,7 @@ impl App {
 
     /// Handle a mouse click hit target.
     pub fn handle_hit(&mut self, action: HitAction) -> Option<Effect> {
+        self.cancel_deadline = None;
         match action {
             HitAction::ToggleMode => {
                 if self.orch_summary.is_some() {
@@ -1713,7 +2414,7 @@ impl App {
                 Some(Effect::ForkClone(None))
             }
             HitAction::OpenMessageActions(turn_index) => {
-                if self.busy || self.modal.is_some() {
+                if self.busy || self.modal.is_some() || self.viewing_subagent.is_some() {
                     return None;
                 }
                 self.modal = Some(Modal::MessageActions {
@@ -1754,26 +2455,68 @@ impl App {
                 None
             }
             HitAction::SelectModelItem(idx) => {
-                if let Some(Modal::ModelPicker { selected, .. }) = &mut self.modal {
+                // Mouse selection follows the same effort reconciliation as
+                // the keyboard path before confirming.
+                let reconciled = match &self.modal {
+                    Some(Modal::ModelPicker {
+                        query,
+                        selected,
+                        effort_index,
+                        ..
+                    }) => {
+                        let previous_levels = self.picker_effort_levels(query, *selected);
+                        Some(self.reconcile_picker_effort(
+                            query,
+                            idx,
+                            *effort_index,
+                            &previous_levels,
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(Modal::ModelPicker {
+                    selected,
+                    effort_index,
+                    ..
+                }) = &mut self.modal
+                {
                     *selected = idx;
+                    if let Some(reconciled) = reconciled {
+                        *effort_index = reconciled;
+                    }
                 }
                 self.handle_modal_key(UiKey::Enter)
             }
             HitAction::SetPickerTarget(new_target) => {
-                if let Some(Modal::ModelPicker { target, .. }) = &mut self.modal {
-                    *target = new_target;
+                if let Some(Modal::ModelPicker {
+                    target,
+                    query,
+                    selected,
+                    ..
+                }) = &self.modal
+                    && *target != new_target
+                {
+                    let (selected, effort_index) =
+                        self.picker_selection_for(new_target, query, *selected);
+                    self.modal = Some(Modal::ModelPicker {
+                        query: query.clone(),
+                        selected,
+                        target: new_target,
+                        effort_index,
+                    });
                 }
                 None
             }
-            HitAction::CyclePickerTarget => {
-                if let Some(Modal::ModelPicker { target, .. }) = &mut self.modal {
-                    *target = target.next();
-                }
-                None
-            }
+            HitAction::CyclePickerTarget => self.handle_modal_key(UiKey::Tab),
             HitAction::CycleEffort => {
+                let levels = match &self.modal {
+                    Some(Modal::ModelPicker {
+                        query, selected, ..
+                    }) => self.picker_effort_levels(query, *selected),
+                    _ => return None,
+                };
                 if let Some(Modal::ModelPicker { effort_index, .. }) = &mut self.modal {
-                    *effort_index = (*effort_index + 1) % EFFORT_LEVELS.len();
+                    *effort_index = (*effort_index + 1) % levels.len().max(1);
                 }
                 None
             }
@@ -1824,13 +2567,15 @@ impl App {
 
     /// Handle a key; returns the side effect the runner must dispatch.
     pub fn handle_key(&mut self, key: UiKey) -> Option<Effect> {
+        let confirm_cancel = self.cancel_pending();
+        self.cancel_deadline = None;
         if key == UiKey::CtrlC {
             if self.modal.take().is_some() {
                 return None;
             }
             if self.busy {
-                self.busy = false;
-                self.busy_ticks = 0;
+                // Busy clears on the driver's terminal Done/Error/Status,
+                // never optimistically here.
                 return Some(Effect::Cancel);
             }
             if self.ctrl_c_ticks > 0 {
@@ -1847,6 +2592,33 @@ impl App {
         }
         self.ctrl_c_ticks = 0;
 
+        if key == UiKey::Esc {
+            // First priority: an open modal/help/picker is closed by Esc
+            // alone — it must not also cancel a running turn.
+            if self.modal.is_some() {
+                return self.handle_modal_key(key);
+            }
+            if self.help {
+                self.help = false;
+                return None;
+            }
+            if self.palette.take().is_some() {
+                self.palette_dismissed = true;
+                return None;
+            }
+            if self.file_picker.take().is_some() {
+                return None;
+            }
+            if self.busy {
+                if confirm_cancel {
+                    return Some(Effect::Cancel);
+                }
+                self.cancel_deadline =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                return None;
+            }
+            // Otherwise fall through (rail/composer Esc handling below).
+        }
         if self.modal.is_some() {
             return self.handle_modal_key(key);
         }
@@ -1924,9 +2696,7 @@ impl App {
     }
 
     fn handle_modal_key(&mut self, key: UiKey) -> Option<Effect> {
-        let Some(modal) = self.modal.take() else {
-            return None;
-        };
+        let modal = self.modal.take()?;
         match modal {
             Modal::ModelPicker {
                 mut query,
@@ -1937,16 +2707,20 @@ impl App {
                 UiKey::Esc => None,
                 UiKey::Tab => {
                     target = target.next();
+                    let (next_selected, next_effort) =
+                        self.picker_selection_for(target, &query, selected);
                     self.modal = Some(Modal::ModelPicker {
                         query,
-                        selected,
+                        selected: next_selected,
                         target,
-                        effort_index,
+                        effort_index: next_effort,
                     });
                     None
                 }
                 UiKey::Right => {
-                    effort_index = (effort_index + 1) % EFFORT_LEVELS.len();
+                    let levels = self.picker_effort_levels(&query, selected);
+                    let len = levels.len().max(1);
+                    effort_index = (effort_index.min(len - 1) + 1) % len;
                     self.modal = Some(Modal::ModelPicker {
                         query,
                         selected,
@@ -1956,7 +2730,9 @@ impl App {
                     None
                 }
                 UiKey::Left => {
-                    effort_index = (effort_index + EFFORT_LEVELS.len() - 1) % EFFORT_LEVELS.len();
+                    let levels = self.picker_effort_levels(&query, selected);
+                    let len = levels.len().max(1);
+                    effort_index = (effort_index.min(len - 1) + len - 1) % len;
                     self.modal = Some(Modal::ModelPicker {
                         query,
                         selected,
@@ -1974,38 +2750,41 @@ impl App {
                     });
                     let matches = self.model_picker_matches();
                     let picked = matches.get(selected).cloned();
+                    let effort = self
+                        .picker_effort_levels(&query, selected)
+                        .get(effort_index)
+                        .cloned()
+                        .unwrap_or_else(|| DEFAULT_EFFORT.to_string());
                     self.modal = None;
                     picked.map(|id| {
-                        let effort = EFFORT_LEVELS[effort_index];
-                        let spec = if effort == "default" {
-                            id
-                        } else {
-                            format!("{id}:{effort}")
-                        };
+                        let effort = (effort != DEFAULT_EFFORT).then_some(effort);
                         match target {
-                            PickerTarget::Active => Effect::SelectModel(spec),
+                            PickerTarget::Active => Effect::SelectModel { model: id, effort },
                             PickerTarget::Planner => Effect::SelectOrchModel {
                                 role: "planner".into(),
-                                spec,
+                                model: id,
+                                effort,
                             },
                             PickerTarget::Executor => Effect::SelectOrchModel {
                                 role: "executor".into(),
-                                spec,
+                                model: id,
+                                effort,
                             },
                         }
                     })
                 }
                 UiKey::Up | UiKey::ScrollUp => {
-                    self.modal = Some(Modal::ModelPicker {
-                        query: query.clone(),
-                        selected,
-                        target,
-                        effort_index,
-                    });
-                    let len = self.model_picker_matches().len();
+                    let previous_levels = self.picker_effort_levels(&query, selected);
+                    let len = self.model_picker_matches_for(&query).len();
                     if len > 0 {
                         selected = (selected as isize - 1).rem_euclid(len as isize) as usize;
                     }
+                    effort_index = self.reconcile_picker_effort(
+                        &query,
+                        selected,
+                        effort_index,
+                        &previous_levels,
+                    );
                     self.modal = Some(Modal::ModelPicker {
                         query,
                         selected,
@@ -2015,16 +2794,17 @@ impl App {
                     None
                 }
                 UiKey::Down | UiKey::ScrollDown => {
-                    self.modal = Some(Modal::ModelPicker {
-                        query: query.clone(),
-                        selected,
-                        target,
-                        effort_index,
-                    });
-                    let len = self.model_picker_matches().len();
+                    let previous_levels = self.picker_effort_levels(&query, selected);
+                    let len = self.model_picker_matches_for(&query).len();
                     if len > 0 {
                         selected = (selected + 1) % len;
                     }
+                    effort_index = self.reconcile_picker_effort(
+                        &query,
+                        selected,
+                        effort_index,
+                        &previous_levels,
+                    );
                     self.modal = Some(Modal::ModelPicker {
                         query,
                         selected,
@@ -2034,29 +2814,54 @@ impl App {
                     None
                 }
                 UiKey::Backspace => {
+                    let previous_levels = self.picker_effort_levels(&query, selected);
                     query.pop();
+                    selected = 0;
+                    effort_index = self.reconcile_picker_effort(
+                        &query,
+                        selected,
+                        effort_index,
+                        &previous_levels,
+                    );
                     self.modal = Some(Modal::ModelPicker {
                         query,
-                        selected: 0,
+                        selected,
                         target,
                         effort_index,
                     });
                     None
                 }
                 UiKey::CtrlU => {
+                    let previous_levels = self.picker_effort_levels(&query, selected);
+                    query = String::new();
+                    selected = 0;
+                    effort_index = self.reconcile_picker_effort(
+                        &query,
+                        selected,
+                        effort_index,
+                        &previous_levels,
+                    );
                     self.modal = Some(Modal::ModelPicker {
-                        query: String::new(),
-                        selected: 0,
+                        query,
+                        selected,
                         target,
                         effort_index,
                     });
                     None
                 }
                 UiKey::Char(ch) => {
+                    let previous_levels = self.picker_effort_levels(&query, selected);
                     query.push(ch);
+                    selected = 0;
+                    effort_index = self.reconcile_picker_effort(
+                        &query,
+                        selected,
+                        effort_index,
+                        &previous_levels,
+                    );
                     self.modal = Some(Modal::ModelPicker {
                         query,
-                        selected: 0,
+                        selected,
                         target,
                         effort_index,
                     });
@@ -2086,7 +2891,8 @@ impl App {
                     None
                 }
                 UiKey::Left | UiKey::Up | UiKey::ScrollUp => {
-                    provider_index = (provider_index + LOGIN_PROVIDERS.len() - 1) % LOGIN_PROVIDERS.len();
+                    provider_index =
+                        (provider_index + LOGIN_PROVIDERS.len() - 1) % LOGIN_PROVIDERS.len();
                     self.modal = Some(Modal::Login {
                         provider_index,
                         key: api_key,
@@ -2149,10 +2955,7 @@ impl App {
                         query: query.clone(),
                         selected,
                     });
-                    let picked = self
-                        .filtered_sessions()
-                        .get(selected)
-                        .map(|s| s.id.clone());
+                    let picked = self.filtered_sessions().get(selected).map(|s| s.id.clone());
                     self.modal = None;
                     picked.map(Effect::ResumeSession)
                 }
@@ -2447,17 +3250,6 @@ impl App {
                     Some(Effect::CycleAgent)
                 }
             }
-            UiKey::Esc => {
-                if self.palette.take().is_some() {
-                    self.palette_dismissed = true;
-                } else if self.file_picker.take().is_some() {
-                } else if self.busy {
-                    self.busy = false;
-                    self.busy_ticks = 0;
-                    return Some(Effect::Cancel);
-                }
-                None
-            }
             UiKey::PageUp => {
                 self.scroll = self.scroll.saturating_add(10);
                 None
@@ -2645,6 +3437,243 @@ mod tests {
         App::new("/tmp/ws", "model-a")
     }
 
+    fn snapshot(input: u64, output: u64, elapsed_ms: u64) -> TurnEvent {
+        TurnEvent::Usage {
+            input_tokens: input,
+            output_tokens: output,
+            elapsed_ms,
+            cache_read_tokens: input / 2,
+            cache_write_tokens: 0,
+        }
+    }
+
+    fn done(model: &str) -> TurnEvent {
+        TurnEvent::Done {
+            stop_reason: "end_turn".into(),
+            model: Some(model.into()),
+            reasoning_effort: Some("3".into()),
+        }
+    }
+
+    fn child(id: &str, event: TurnEvent) -> UiEvent {
+        UiEvent::Turn(TurnEvent::Subagent {
+            id: id.into(),
+            role: "scout".into(),
+            event: Box::new(event),
+        })
+    }
+
+    #[test]
+    fn cumulative_rounds_label_only_new_text_and_count_deltas() {
+        let mut app = app();
+        app.ingest(UiEvent::Turn(TurnEvent::Text {
+            text: "first".into(),
+        }));
+        app.ingest(UiEvent::Turn(snapshot(20, 6, 2000)));
+        assert!(
+            matches!(&app.items[0], Item::Assistant { footer: Some(f), .. }
+            if f == "model-a · 3.0 tok/s · cache 50%")
+        );
+        app.ingest(UiEvent::Turn(TurnEvent::Text {
+            text: "second".into(),
+        }));
+        app.ingest(UiEvent::Turn(snapshot(50, 16, 3000)));
+        app.ingest(UiEvent::Turn(snapshot(50, 16, 3000)));
+        app.ingest(UiEvent::Turn(done("actual")));
+        assert_eq!(app.context_used, 30);
+        assert_eq!(app.tokens_used, 66);
+        assert!(
+            matches!(&app.items[0], Item::Assistant { footer: Some(f), .. }
+            if f == "actual (3) · 3.0 tok/s · cache 50%")
+        );
+        assert!(
+            matches!(&app.items[1], Item::Assistant { footer: Some(f), .. }
+            if f == "actual (3) · 10.0 tok/s · cache 50%")
+        );
+        let previous = app.items.clone();
+        app.ingest(UiEvent::Turn(snapshot(8, 1, 500)));
+        app.ingest(UiEvent::Turn(done("no-text")));
+        assert_eq!(app.items, previous);
+        assert_eq!(app.tokens_used, 75);
+    }
+
+    #[test]
+    fn child_snapshots_and_completion_are_isolated_from_parent() {
+        let mut app = app();
+        app.busy = true;
+        app.ingest(UiEvent::Turn(TurnEvent::Text {
+            text: "main".into(),
+        }));
+        app.ingest(UiEvent::Turn(snapshot(20, 5, 1000)));
+        app.ingest(child(
+            "c",
+            TurnEvent::Text {
+                text: "child".into(),
+            },
+        ));
+        app.ingest(child("c", snapshot(40, 8, 1000)));
+        app.ingest(child("c", done("small")));
+        assert!(app.busy);
+        assert_eq!(app.context_used, 20);
+        assert_eq!(app.tokens_used, 73);
+        let Item::Subagent { model, items, .. } = &app.items[1] else {
+            panic!()
+        };
+        assert_eq!(model.as_deref(), Some("small (3)"));
+        assert!(matches!(&items[0], Item::Assistant { footer: Some(f), .. }
+            if f == "small (3) · 8.0 tok/s · cache 50%"));
+        app.ingest(UiEvent::Turn(done("large")));
+        assert!(
+            matches!(&app.items[0], Item::Assistant { footer: Some(f), .. }
+            if f == "large (3) · 5.0 tok/s · cache 50%")
+        );
+    }
+
+    #[test]
+    fn late_child_events_stay_with_their_parent_session() {
+        let mut app = app();
+        app.session_id = "new".into();
+        let before = app.items.len();
+        for parent in ["old", "new"] {
+            app.ingest(UiEvent::BackgroundTurn {
+                parent: parent.into(),
+                event: TurnEvent::Subagent {
+                    id: "worker".into(),
+                    role: "general".into(),
+                    event: Box::new(TurnEvent::Text {
+                        text: parent.into(),
+                    }),
+                },
+            });
+            assert_eq!(app.items.len(), before + usize::from(parent == "new"));
+        }
+    }
+
+    #[test]
+    fn child_view_unwraps_only_its_events_and_restores_parent_context() {
+        let mut app = app();
+        app.context_used = 321;
+        app.model_context_limits.insert("small".into(), 8000);
+        app.ingest(UiEvent::SessionLoaded {
+            id: "c".into(),
+            parent_id: Some("parent".into()),
+            title: String::new(),
+            items: vec![
+                TranscriptItem::Assistant {
+                    text: "history".into(),
+                },
+                TranscriptItem::Notification {
+                    text: "notice".into(),
+                },
+                TranscriptItem::TurnFooter {
+                    text: "older".into(),
+                },
+            ],
+        });
+        app.ingest(UiEvent::ContextUsed(42));
+        assert_eq!(app.visible_context(), (42, None));
+        assert_eq!(app.context_used, 321);
+        app.ingest(UiEvent::Turn(TurnEvent::Text {
+            text: "parent".into(),
+        }));
+        app.ingest(child(
+            "other",
+            TurnEvent::Text {
+                text: "other".into(),
+            },
+        ));
+        app.ingest(child(
+            "c",
+            TurnEvent::Text {
+                text: "follow-up".into(),
+            },
+        ));
+        app.ingest(child("c", snapshot(80, 4, 2000)));
+        app.ingest(child("c", done("small")));
+        assert_eq!(app.items.len(), 3);
+        assert!(matches!(&app.items[0], Item::Assistant { footer: Some(f), .. } if f == "older"));
+        assert!(
+            matches!(&app.items[2], Item::Assistant { text, footer: Some(f) }
+            if text == "follow-up" && f == "small (3) · 2.0 tok/s · cache 50%")
+        );
+        assert_eq!(app.visible_context(), (80, Some(8000)));
+        assert_eq!(app.handle_hit(HitAction::OpenMessageActions(0)), None);
+        app.ingest(UiEvent::SessionLoaded {
+            id: "parent".into(),
+            parent_id: None,
+            title: String::new(),
+            items: vec![],
+        });
+        assert_eq!(app.visible_context().0, 321);
+    }
+
+    #[test]
+    fn first_catalog_arrival_restores_planner_instead_of_active_fallback() {
+        let mut app = app();
+        app.orch_planner = "model-b".into();
+        app.orch_planner_effort = Some("high".into());
+        assert_eq!(
+            app.open_model_picker_for(PickerTarget::Planner),
+            Some(Effect::RequestModels)
+        );
+        app.ingest(UiEvent::Catalog {
+            models: vec![
+                ModelInfo::new("model-a"),
+                ModelInfo::new("model-b").with_reasoning_efforts(["low", "high"]),
+            ],
+        });
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::SelectOrchModel {
+                role: "planner".into(),
+                model: "model-b".into(),
+                effort: Some("high".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn escape_confirmation_expires_and_never_crosses_turns_or_edits() {
+        let mut app = app();
+        app.busy = true;
+        assert_eq!(app.handle_key(UiKey::Esc), None);
+        assert!(app.cancel_pending());
+        app.cancel_deadline = Some(std::time::Instant::now());
+        assert_eq!(app.handle_key(UiKey::Esc), None);
+        app.handle_key(UiKey::Char('x'));
+        assert_eq!(app.handle_key(UiKey::Esc), None);
+        app.ingest(UiEvent::Turn(done("first")));
+        app.busy = true;
+        assert_eq!(app.handle_key(UiKey::Esc), None);
+        assert_eq!(app.handle_key(UiKey::Esc), Some(Effect::Cancel));
+        assert!(app.busy && !app.cancel_pending());
+    }
+
+    #[test]
+    fn mouse_target_and_catalog_refresh_preserve_model_and_numeric_effort_by_name() {
+        let mut app = app();
+        app.orch_planner = "model-b".into();
+        app.orch_planner_effort = Some("3".into());
+        app.set_model_catalog(vec![
+            ModelInfo::new("model-a"),
+            ModelInfo::new("provider/model-b").with_reasoning_efforts(["1", "3"]),
+        ]);
+        app.open_model_picker();
+        app.handle_hit(HitAction::SetPickerTarget(PickerTarget::Planner));
+        app.set_model_catalog(vec![
+            ModelInfo::new("provider/model-b").with_reasoning_efforts(["3", "1"]),
+            ModelInfo::new("model-a"),
+        ]);
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::SelectOrchModel {
+                role: "planner".into(),
+                model: "provider/model-b".into(),
+                effort: Some("3".into())
+            })
+        );
+    }
+
     #[test]
     fn input_edits_at_the_cursor() {
         let mut input = Input::default();
@@ -2669,6 +3698,7 @@ mod tests {
         app.ingest(UiEvent::Status {
             mode: None,
             model: None,
+            effort: None,
             provider: None,
             busy: Some(true),
         });
@@ -2689,29 +3719,20 @@ mod tests {
             diff: None,
             bytes: 6,
         }));
-        app.ingest(UiEvent::Turn(TurnEvent::Text { text: "done".into() }));
+        app.ingest(UiEvent::Turn(TurnEvent::Text {
+            text: "done".into(),
+        }));
         app.ingest(UiEvent::Turn(TurnEvent::Text { text: ".".into() }));
         app.ingest(UiEvent::Turn(TurnEvent::Done {
             stop_reason: "end_turn".into(),
+            model: None,
+            reasoning_effort: None,
         }));
 
-        assert_eq!(
-            app.items,
-            vec![
-                Item::Thinking { text: "hmm".into() },
-                Item::Tool {
-                    id: "c1".into(),
-                    name: "Read".into(),
-                    summary: "Read(a.rs)".into(),
-                    state: ToolState::Ok,
-                    preview: "1 line".into(),
-                    diff: None,
-                },
-                Item::Assistant {
-                    text: "done.".into()
-                },
-            ]
-        );
+        assert!(matches!(&app.items[0], Item::Thinking { text, .. } if text == "hmm"));
+        assert!(matches!(&app.items[1], Item::Tool { id, .. } if id == "c1"));
+        assert!(matches!(&app.items[2], Item::Assistant { text, .. } if text == "done."));
+        assert_eq!(app.items.len(), 3);
         assert!(!app.busy);
     }
 
@@ -2719,10 +3740,26 @@ mod tests {
     fn usage_accumulates_and_errors_stop_the_turn() {
         let mut app = app();
         app.busy = true;
+        app.ingest(UiEvent::Turn(TurnEvent::Text { text: "hi".into() }));
         app.ingest(UiEvent::Turn(TurnEvent::Usage {
             input_tokens: 10,
             output_tokens: 5,
+            cache_read_tokens: 6,
+            cache_write_tokens: 2,
+            elapsed_ms: 2000,
         }));
+        app.ingest(UiEvent::Turn(TurnEvent::Done {
+            stop_reason: "end_turn".into(),
+            model: Some("test-model".into()),
+            reasoning_effort: None,
+        }));
+        assert_eq!(
+            app.items.first(),
+            Some(&Item::Assistant {
+                text: "hi".into(),
+                footer: Some("test-model \u{00b7} 2.5 tok/s \u{00b7} cache 60%".into())
+            })
+        );
         app.ingest(UiEvent::Turn(TurnEvent::Error {
             message: "boom".into(),
         }));
@@ -2786,9 +3823,9 @@ mod tests {
     fn rail_focus_drives_swarm_effects() {
         let mut app = app();
         app.rail.visible = true;
-        app.rail.workers.push(
-            WorkerView::new("a", "write a").with_models(vec!["m1".into(), "m2".into()]),
-        );
+        app.rail
+            .workers
+            .push(WorkerView::new("a", "write a").with_models(vec!["m1".into(), "m2".into()]));
         app.rail.workers.push(WorkerView::new("b", "write b"));
         app.handle_key(UiKey::Tab);
         assert_eq!(app.focus, Focus::Rail);
@@ -2798,15 +3835,11 @@ mod tests {
 
         assert_eq!(
             app.handle_key(UiKey::Char('p')),
-            Some(Effect::Pause {
-                worker: "a".into()
-            })
+            Some(Effect::Pause { worker: "a".into() })
         );
         assert_eq!(
             app.handle_key(UiKey::Char('p')),
-            Some(Effect::Resume {
-                worker: "a".into()
-            })
+            Some(Effect::Resume { worker: "a".into() })
         );
         assert_eq!(
             app.handle_key(UiKey::Char('m')),
@@ -2817,15 +3850,11 @@ mod tests {
         );
         assert_eq!(
             app.handle_key(UiKey::Char('v')),
-            Some(Effect::Verify {
-                worker: "a".into()
-            })
+            Some(Effect::Verify { worker: "a".into() })
         );
         assert_eq!(
             app.handle_key(UiKey::Char('x')),
-            Some(Effect::Kill {
-                worker: "a".into()
-            })
+            Some(Effect::Kill { worker: "a".into() })
         );
 
         app.input.insert("focus on tests");
@@ -2962,15 +3991,231 @@ mod tests {
         app.busy = true;
         app.tick();
         assert_eq!(app.busy_ticks, 1);
+        assert_eq!(app.handle_key(UiKey::Esc), None);
         assert_eq!(app.handle_key(UiKey::Esc), Some(Effect::Cancel));
+        // No optimistic clear: busy survives until the driver's Done lands.
+        assert!(app.busy);
+        app.ingest(UiEvent::Turn(TurnEvent::Done {
+            stop_reason: "interrupted".into(),
+            model: None,
+            reasoning_effort: None,
+        }));
         assert!(!app.busy);
         assert_eq!(app.busy_ticks, 0);
     }
 
     #[test]
+    fn esc_closes_modal_or_help_before_cancelling_a_busy_turn() {
+        let mut app = app();
+        app.set_model_catalog(vec![ModelInfo::new("m1")]);
+        app.busy = true;
+        app.handle_key(UiKey::CtrlM);
+        assert!(matches!(app.modal, Some(Modal::ModelPicker { .. })));
+        assert_eq!(
+            app.handle_key(UiKey::Esc),
+            None,
+            "Esc only closes the modal"
+        );
+        assert!(app.modal.is_none());
+        assert!(
+            app.busy,
+            "turn must not be cancelled while a modal was open"
+        );
+
+        app.help = true;
+        assert_eq!(app.handle_key(UiKey::Esc), None);
+        assert!(!app.help);
+        assert!(app.busy);
+
+        assert_eq!(app.handle_key(UiKey::Esc), None);
+        assert_eq!(app.handle_key(UiKey::Esc), Some(Effect::Cancel));
+        assert!(app.busy, "busy clears on Done/Error/Status, not on Esc");
+    }
+
+    #[test]
+    fn subagent_live_events_group_nested_and_scope_tool_finish() {
+        let mut app = app();
+        // Parent tool with id "t1" is running.
+        app.ingest(UiEvent::Turn(TurnEvent::ToolStarted {
+            id: "t1".into(),
+            name: "Subagent".into(),
+            summary: "Subagent(x)".into(),
+            arguments: serde_json::json!({}),
+        }));
+        app.ingest(UiEvent::Turn(TurnEvent::Subagent {
+            id: "sub-1".into(),
+            role: "scout".into(),
+            event: Box::new(TurnEvent::Text {
+                text: "child says hi".into(),
+            }),
+        }));
+        app.ingest(UiEvent::Turn(TurnEvent::Subagent {
+            id: "sub-1".into(),
+            role: "scout".into(),
+            event: Box::new(TurnEvent::ToolStarted {
+                id: "t1".into(),
+                name: "Read".into(),
+                summary: "Read(a.rs)".into(),
+                arguments: serde_json::json!({}),
+            }),
+        }));
+        app.ingest(UiEvent::Turn(TurnEvent::Subagent {
+            id: "sub-1".into(),
+            role: "scout".into(),
+            event: Box::new(TurnEvent::ToolFinished {
+                id: "t1".into(),
+                name: "Read".into(),
+                summary: "Read(a.rs)".into(),
+                is_error: false,
+                preview: "contents".into(),
+                diff: None,
+                bytes: 8,
+            }),
+        }));
+        app.ingest(UiEvent::Turn(TurnEvent::Done {
+            stop_reason: "end_turn".into(),
+            model: None,
+            reasoning_effort: None,
+        }));
+
+        assert_eq!(app.items.len(), 2, "{:?}", app.items);
+        assert!(
+            matches!(
+                &app.items[0],
+                Item::Tool {
+                    state: ToolState::Running,
+                    ..
+                }
+            ),
+            "parent tool must not be completed by the child's finish: {:?}",
+            app.items[0]
+        );
+        match &app.items[1] {
+            Item::Subagent { id, items, .. } => {
+                assert_eq!(id, "sub-1");
+                assert_eq!(items.len(), 2, "{items:?}");
+                assert!(
+                    matches!(&items[0], Item::Assistant { text, .. } if text == "child says hi")
+                );
+                assert!(
+                    matches!(&items[1], Item::Tool { state: ToolState::Ok, preview, .. } if preview == "contents")
+                );
+            }
+            other => panic!("expected subagent group, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn error_and_session_loaded_clear_answer_footer() {
+        let mut app = app();
+        app.ingest(UiEvent::Turn(TurnEvent::Text { text: "hi".into() }));
+        app.ingest(UiEvent::Turn(TurnEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            elapsed_ms: 1000,
+        }));
+        assert_eq!(app.turn.metrics.len(), 1);
+        app.ingest(UiEvent::Turn(TurnEvent::Error {
+            message: "boom".into(),
+        }));
+        assert!(app.turn.metrics.is_empty());
+
+        app.ingest(UiEvent::Turn(TurnEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            elapsed_ms: 1000,
+        }));
+        assert_eq!(app.turn.usage.output_tokens, 5);
+        app.ingest(UiEvent::SessionLoaded {
+            id: "s1".into(),
+            title: "t".into(),
+            items: vec![],
+            parent_id: None,
+        });
+        assert_eq!(app.turn.usage.total(), 0);
+    }
+
+    #[test]
+    fn subagent_view_keeps_parent_session_id_until_back() {
+        let mut app = app();
+        app.session_id = "parent-1".into();
+        app.ingest(UiEvent::SessionLoaded {
+            id: "sub-9".into(),
+            title: "child".into(),
+            items: vec![TranscriptItem::Assistant {
+                text: "child view".into(),
+            }],
+            parent_id: Some("parent-1".into()),
+        });
+        assert_eq!(app.session_id, "parent-1");
+        assert_eq!(
+            app.viewing_subagent,
+            Some(("sub-9".into(), "parent-1".into()))
+        );
+        assert_eq!(app.items.len(), 1);
+
+        app.ingest(UiEvent::SessionLoaded {
+            id: "parent-1".into(),
+            title: "parent".into(),
+            items: vec![],
+            parent_id: None,
+        });
+        assert_eq!(app.session_id, "parent-1");
+        assert!(app.viewing_subagent.is_none());
+    }
+
+    #[test]
+    fn mouse_and_paste_model_selection_reconcile_effort() {
+        let mut app = app();
+        app.set_model_catalog(vec![
+            ModelInfo::new("model-a").with_reasoning_efforts(["low", "high"]),
+            ModelInfo::new("model-b").with_reasoning_efforts(["zero", "one", "two"]),
+        ]);
+        app.handle_key(UiKey::CtrlM);
+        app.handle_key(UiKey::Right);
+        app.handle_key(UiKey::Right);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                effort_index: 2,
+                ..
+            })
+        ));
+        // Clicking model-b must drop "high" (not advertised there): a stale
+        // index 2 would otherwise select model-b's "one".
+        assert_eq!(
+            app.handle_hit(HitAction::SelectModelItem(1)),
+            Some(Effect::SelectModel {
+                model: "model-b".into(),
+                effort: None
+            })
+        );
+
+        app.handle_key(UiKey::CtrlM);
+        app.handle_key(UiKey::Right);
+        app.handle_key(UiKey::Right);
+        assert!(app.paste_into_picker("model-b"));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                effort_index: 0,
+                selected: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn model_picker_and_login_modal_flow() {
         let mut app = app();
-        app.set_model_catalog(vec!["deepseek-chat".into(), "claude-sonnet-4-5".into()]);
+        app.set_model_catalog(vec![
+            ModelInfo::new("deepseek-chat"),
+            ModelInfo::new("claude-sonnet-4-5"),
+        ]);
         assert_eq!(app.handle_key(UiKey::CtrlM), None);
         assert!(matches!(app.modal, Some(Modal::ModelPicker { .. })));
         app.handle_key(UiKey::Char('c'));
@@ -2978,7 +4223,10 @@ mod tests {
         assert_eq!(app.model_picker_matches(), vec!["claude-sonnet-4-5"]);
         assert_eq!(
             app.handle_key(UiKey::Enter),
-            Some(Effect::SelectModel("claude-sonnet-4-5".into()))
+            Some(Effect::SelectModel {
+                model: "claude-sonnet-4-5".into(),
+                effort: None
+            })
         );
         assert!(app.modal.is_none());
 
@@ -3003,7 +4251,11 @@ mod tests {
     #[test]
     fn file_picker_completes_at_mentions() {
         let mut app = app();
-        app.workspace_files = vec!["Cargo.toml".into(), "src/main.rs".into(), "src/lib.rs".into()];
+        app.workspace_files = vec![
+            "Cargo.toml".into(),
+            "src/main.rs".into(),
+            "src/lib.rs".into(),
+        ];
         for ch in "check @src/m".chars() {
             app.handle_key(UiKey::Char(ch));
         }
@@ -3027,14 +4279,20 @@ mod tests {
     #[test]
     fn slash_palette_suggests_orch_subcommands_and_models() {
         let mut app = app();
-        app.set_model_catalog(vec!["deepseek-reasoner".into(), "deepseek-chat".into()]);
+        app.set_model_catalog(vec![
+            ModelInfo::new("deepseek-reasoner"),
+            ModelInfo::new("deepseek-chat"),
+        ]);
         for ch in "/or".chars() {
             app.handle_key(UiKey::Char(ch));
         }
         assert_eq!(app.palette_matches()[0].label, "/orch");
         app.handle_key(UiKey::Tab);
         assert_eq!(app.input.text, "/orch ");
-        assert!(app.palette.is_some(), "level-2 /orch subcommands should appear");
+        assert!(
+            app.palette.is_some(),
+            "level-2 /orch subcommands should appear"
+        );
         let labels: Vec<String> = app.palette_matches().into_iter().map(|i| i.label).collect();
         assert!(labels.contains(&"on".to_string()));
         assert!(labels.contains(&"off".to_string()));
@@ -3058,7 +4316,9 @@ mod tests {
     #[test]
     fn model_picker_cycles_orch_target_and_effort() {
         let mut app = app();
-        app.set_model_catalog(vec!["claude-sonnet-4-5".into()]);
+        app.set_model_catalog(vec![
+            ModelInfo::new("claude-sonnet-4-5").with_reasoning_efforts(["low", "high"]),
+        ]);
         app.handle_key(UiKey::CtrlM);
         assert!(matches!(
             app.modal,
@@ -3069,13 +4329,118 @@ mod tests {
             })
         ));
         app.handle_key(UiKey::Tab);
-        app.handle_key(UiKey::Right);
         app.handle_key(UiKey::Down);
+        app.handle_key(UiKey::Right);
         assert_eq!(
             app.handle_key(UiKey::Enter),
             Some(Effect::SelectOrchModel {
                 role: "planner".into(),
-                spec: "claude-sonnet-4-5:low".into(),
+                model: "claude-sonnet-4-5".into(),
+                effort: Some("low".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn model_picker_preselects_active_and_orch_slot_efforts() {
+        let mut app = app();
+        app.set_model_catalog(vec![
+            ModelInfo::new("model-a").with_reasoning_efforts(["low", "high"]),
+            ModelInfo::new("model-b").with_reasoning_efforts(["minimal", "xhigh"]),
+        ]);
+        app.ingest(UiEvent::Status {
+            mode: None,
+            model: Some("model-b".into()),
+            effort: Some(Some("xhigh".into())),
+            provider: None,
+            busy: None,
+        });
+        app.ingest(UiEvent::OrchSlots {
+            planner: "model-a".into(),
+            planner_effort: Some("high".into()),
+            executor: "model-b".into(),
+            executor_effort: Some("minimal".into()),
+        });
+
+        app.handle_key(UiKey::CtrlM);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                target: PickerTarget::Active,
+                selected: 1,
+                effort_index: 2, // ["default", "minimal", "xhigh"]
+                ..
+            })
+        ));
+        app.handle_key(UiKey::Tab);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                target: PickerTarget::Planner,
+                selected: 0,
+                effort_index: 2, // ["default", "low", "high"]
+                ..
+            })
+        ));
+        app.handle_key(UiKey::Tab);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                target: PickerTarget::Executor,
+                selected: 1,
+                effort_index: 1, // ["default", "minimal", "xhigh"]
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn model_picker_effort_follows_selected_model_and_resets_on_switch() {
+        let mut app = app(); // active model is `model-a`
+        app.set_model_catalog(vec![
+            ModelInfo::new("model-a").with_reasoning_efforts(["low", "high"]),
+            ModelInfo::new("model-b").with_reasoning_efforts(["max"]),
+            ModelInfo::new("model-c"),
+        ]);
+        app.handle_key(UiKey::CtrlM);
+        // model-a: default -> low -> high
+        app.handle_key(UiKey::Right);
+        app.handle_key(UiKey::Right);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                effort_index: 2,
+                ..
+            })
+        ));
+        // model-b only supports max: high is dropped, index resets to default.
+        app.handle_key(UiKey::Down);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ModelPicker {
+                effort_index: 0,
+                ..
+            })
+        ));
+        app.handle_key(UiKey::Right);
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::SelectModel {
+                model: "model-b".into(),
+                effort: Some("max".into())
+            })
+        );
+
+        // model-c advertises nothing: the effort row collapses to default only.
+        app.handle_key(UiKey::CtrlM);
+        app.handle_key(UiKey::Down);
+        app.handle_key(UiKey::Down);
+        app.handle_key(UiKey::Right);
+        assert_eq!(
+            app.handle_key(UiKey::Enter),
+            Some(Effect::SelectModel {
+                model: "model-c".into(),
+                effort: None
             })
         );
     }
@@ -3083,7 +4448,11 @@ mod tests {
     #[test]
     fn wheel_scroll_navigates_palette_and_modals_without_scrolling_transcript() {
         let mut app = app();
-        app.set_model_catalog(vec!["m1".into(), "m2".into(), "m3".into()]);
+        app.set_model_catalog(vec![
+            ModelInfo::new("m1"),
+            ModelInfo::new("m2"),
+            ModelInfo::new("m3"),
+        ]);
         for ch in "/orch ".chars() {
             app.handle_key(UiKey::Char(ch));
         }
@@ -3140,12 +4509,15 @@ mod tests {
                 message_count: 4,
                 node_count: 4,
                 agent: Some("build".into()),
-                model: Some("claude-sonnet-4-5".into()),
+                model: Some(myriad_core::orchestrator::ModelSpec::new(
+                    "claude-sonnet-4-5",
+                )),
                 orch_enabled: true,
                 planner: None,
                 executor: None,
                 mode: Some("plan".into()),
                 swarm_active: false,
+                workspace: None,
             },
             SessionSummary {
                 id: "s-bug".into(),
@@ -3163,6 +4535,7 @@ mod tests {
                 executor: None,
                 mode: None,
                 swarm_active: true,
+                workspace: None,
             },
         ]));
 
@@ -3194,6 +4567,7 @@ mod tests {
                     text: "done".into(),
                 },
             ],
+            parent_id: None,
         });
         assert_eq!(app.session_id, "s-auth");
         assert_eq!(app.session_title, "Auth refactor");
@@ -3282,7 +4656,10 @@ mod tests {
         );
         assert!(matches!(
             app.modal,
-            Some(Modal::MessageActions { turn_index: 0, selected: 0 })
+            Some(Modal::MessageActions {
+                turn_index: 0,
+                selected: 0
+            })
         ));
         assert_eq!(
             app.handle_hit(HitAction::SelectMessageAction(0)),

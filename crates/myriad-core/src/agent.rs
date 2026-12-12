@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -16,6 +16,19 @@ fn new_session_id() -> String {
     format!("myriad-{stamp:x}-{seq:04x}")
 }
 
+/// Per-session artifact root for `session_id`. Ids are internal identifiers,
+/// but guard against path separators / dot segments so a malformed id can
+/// never address artifacts outside the artifacts directory.
+fn artifact_root_for(session_id: &str) -> std::path::PathBuf {
+    let base = crate::session::default_home().join("artifacts");
+    let safe = !session_id.is_empty()
+        && session_id != "."
+        && session_id != ".."
+        && !session_id.contains('/')
+        && !session_id.contains('\\');
+    if safe { base.join(session_id) } else { base }
+}
+
 use futures_util::StreamExt;
 use myriad_tools::registry::ToolResult as LocalToolResult;
 use myriad_tools::{CheckpointStore, FileBackup, ToolContext, ToolRegistry};
@@ -23,8 +36,10 @@ use myriad_wire::{
     ChatRequest, ContentBlock, Message, Provider, Role, StopReason, StreamEvent, ToolCall,
     ToolResult as WireToolResult, ToolSpec, Usage,
 };
+use tokio::sync::watch;
 
 use crate::artifacts::ArtifactStore;
+use crate::compaction::CompactionIndex;
 use crate::session::{SessionTree, TurnCheckpoint};
 
 /// Static options for an [`Agent`].
@@ -46,7 +61,7 @@ impl AgentOptions {
             max_tokens: None,
             temperature: None,
             reasoning_effort: None,
-            max_tool_rounds: 16,
+            max_tool_rounds: 100,
         }
     }
 }
@@ -56,6 +71,11 @@ impl AgentOptions {
 pub enum AgentEvent {
     TextDelta(String),
     ThinkingDelta(String),
+    /// Cumulative generation counters at an intermediate tool boundary.
+    RoundUsage {
+        usage: Usage,
+        elapsed_ms: u64,
+    },
     ToolCallStarted {
         id: String,
         name: String,
@@ -67,6 +87,13 @@ pub enum AgentEvent {
         arguments: serde_json::Value,
         result: LocalToolResult,
     },
+    /// A nested event forwarded by a child subagent (streamed through the
+    /// parent turn so UIs can render the child's text and tool calls live).
+    Subagent {
+        id: String,
+        role: String,
+        event: Box<crate::stream::TurnEvent>,
+    },
 }
 
 /// Result of a completed turn.
@@ -75,6 +102,13 @@ pub struct TurnOutcome {
     pub text: String,
     pub usage: Usage,
     pub stop_reason: StopReason,
+    /// Model that produced the turn.
+    pub model: String,
+    /// Normalized reasoning effort sent for the turn, when set.
+    pub reasoning_effort: Option<String>,
+    /// Cumulative provider-stream duration, excluding tool execution. Used to
+    /// derive generation tokens/sec rather than average turn throughput.
+    pub elapsed_ms: u64,
 }
 
 /// Result of a `/revert` or `/unrevert` operation.
@@ -107,6 +141,18 @@ pub struct Agent {
     denylist: Option<Vec<String>>,
     turn_suffix: Option<String>,
     last_revert: Option<UndoSnapshot>,
+    /// Monotonic interrupt signal shared with the frontend (TUI/CLI driver).
+    cancel: Option<watch::Receiver<u64>>,
+    /// Reversible folds applied to the outgoing request history.
+    compaction: CompactionIndex,
+    /// Model context window in tokens, when the catalog knows it.
+    context_limit: Option<u64>,
+    /// Live-catalog effort ladder for the current model, when known.
+    /// `None` means the catalog has nothing to say (not loaded or model
+    /// unlisted), so the selection is retained. `Some(levels)` is
+    /// authoritative: selections not in `levels` (including empty `[]`)
+    /// are dropped at the storage boundary.
+    effort_levels: Option<Vec<String>>,
 }
 
 impl Agent {
@@ -114,21 +160,44 @@ impl Agent {
         provider: Arc<dyn Provider>,
         tools: ToolRegistry,
         ctx: ToolContext,
-        options: AgentOptions,
+        mut options: AgentOptions,
     ) -> Self {
-        let artifacts = ArtifactStore::new(ctx.root().join(".myriad/artifacts"));
+        // Adopt the caller's session id when one is already known (e.g. a
+        // context cloned from the parent agent) so `session_id`, the tool
+        // context, and the artifact root all describe the same session;
+        // otherwise mint a fresh id. The artifact root is always derived
+        // from the final id via `sync_session_identity`'s helper logic.
+        let session_id = ctx
+            .session_id()
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(new_session_id);
+        let artifacts = ArtifactStore::new(artifact_root_for(&session_id));
+        options.reasoning_effort = options
+            .reasoning_effort
+            .take()
+            .and_then(|effort| myriad_wire::normalize_reasoning_effort(&effort));
+        let mut ctx = ctx;
+        ctx.set_session_id(Some(session_id.clone()));
+        ctx.set_model(Some(options.model.clone()));
+        ctx.set_reasoning_effort(options.reasoning_effort.clone());
+        ctx = ctx.with_artifact_root(artifacts.root().to_path_buf());
         Self {
             provider,
             tools,
             ctx,
             options,
-            session_id: new_session_id(),
+            session_id,
             session: SessionTree::in_memory(),
             artifacts,
             allowlist: None,
             denylist: None,
             turn_suffix: None,
             last_revert: None,
+            cancel: None,
+            compaction: CompactionIndex::new(),
+            context_limit: None,
+            effort_levels: None,
         }
     }
 
@@ -136,8 +205,21 @@ impl Agent {
         &self.session_id
     }
 
+    /// Keep `session_id`, the tool context, and the artifact store pointing
+    /// at the same session. Every entry point that changes the session
+    /// identity (construction, `with_session*`, `replace_session`,
+    /// `clear_history`) must funnel through here; a stale context id makes
+    /// subagent ownership checks and artifact isolation lie.
+    fn sync_session_identity(&mut self) {
+        let root = artifact_root_for(&self.session_id);
+        self.artifacts = ArtifactStore::new(root.clone());
+        self.ctx.set_session_id(Some(self.session_id.clone()));
+        self.ctx.set_artifact_root(Some(root));
+    }
+
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = session_id.into();
+        self.sync_session_identity();
         self
     }
 
@@ -156,12 +238,149 @@ impl Agent {
         self.turn_suffix = suffix;
     }
 
+    /// Attach (or detach) the interrupt signal consumed by the turn loop.
+    ///
+    /// The receiver is not drained here: callers mark the current value seen
+    /// before starting a turn (e.g. `watch::Receiver::borrow_and_update`), so a
+    /// cancellation that arrives between rounds is still observed.
+    pub fn set_cancel(&mut self, cancel: Option<watch::Receiver<u64>>) {
+        self.cancel = cancel;
+    }
+
+    /// Whether an interrupt arrived since the receiver's last seen value.
+    fn cancel_requested(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(false))
+    }
+
+    /// Reversible compaction state for the active conversation.
+    pub fn compaction(&self) -> &CompactionIndex {
+        &self.compaction
+    }
+
+    pub fn compaction_mut(&mut self) -> &mut CompactionIndex {
+        &mut self.compaction
+    }
+
+    /// Drop folds; call whenever the active branch changes.
+    pub fn reset_compaction(&mut self) {
+        self.compaction = CompactionIndex::new();
+    }
+
+    pub fn persist_compaction(&mut self) -> anyhow::Result<()> {
+        self.session.save_compaction(&self.compaction)
+    }
+
+    /// Execute a model-driven context-management tool against the live
+    /// compaction index and the active branch history.
+    fn handle_context_tool(&mut self, arguments: &serde_json::Value) -> LocalToolResult {
+        let history = self.session.active_history();
+        match arguments.get("action").and_then(serde_json::Value::as_str) {
+            Some("fold") => {
+                let start = arguments.get("start").and_then(serde_json::Value::as_u64);
+                let end = arguments.get("end").and_then(serde_json::Value::as_u64);
+                let summary = arguments.get("summary").and_then(serde_json::Value::as_str);
+                match (start, end, summary) {
+                    (Some(s), Some(e), Some(sum)) => {
+                        // The model sees the projected history (folded ranges
+                        // compressed to one marker), so its indices are
+                        // projected indices and must be translated to raw
+                        // history indices before folding.
+                        match self.compaction.projected_range_to_raw(
+                            history.len(),
+                            s as usize,
+                            e as usize,
+                        ) {
+                            Some((raw_start, raw_end)) => {
+                                match self.compaction.fold(&history, raw_start, raw_end, sum) {
+                                    Ok(id) => LocalToolResult::ok(format!(
+                                        "folded projected messages {s}..={e} (raw {raw_start}..={raw_end}) as {id}"
+                                    )),
+                                    Err(error) => LocalToolResult::error(error.to_string()),
+                                }
+                            }
+                            None => LocalToolResult::error(format!(
+                                "context fold indices {s}..={e} are out of range for the {} visible messages",
+                                self.compaction.project(&history).len()
+                            )),
+                        }
+                    }
+                    _ => LocalToolResult::error("context fold requires start, end and summary"),
+                }
+            }
+            Some("unfold") => match arguments.get("fold_id").and_then(serde_json::Value::as_str) {
+                Some(id) => match self.compaction.unfold(id) {
+                    Ok(()) => LocalToolResult::ok(format!("unfolded {id}")),
+                    Err(error) => LocalToolResult::error(error.to_string()),
+                },
+                None => LocalToolResult::error("context unfold requires fold_id"),
+            },
+            Some("search") => match arguments.get("query").and_then(serde_json::Value::as_str) {
+                Some(query) => {
+                    let hits = self.compaction.search(&history, query);
+                    if hits.is_empty() {
+                        LocalToolResult::ok("no hits")
+                    } else {
+                        LocalToolResult::ok(
+                            hits.iter()
+                                .map(|h| {
+                                    format!(
+                                        "msg {} fold={} {}",
+                                        h.message_index,
+                                        h.fold_id.as_deref().unwrap_or("-"),
+                                        h.snippet
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        )
+                    }
+                }
+                None => LocalToolResult::error("context search requires query"),
+            },
+            Some(other) => LocalToolResult::error(format!("unknown context action `{other}`")),
+            None => LocalToolResult::error("context requires action=fold|unfold|search"),
+        }
+    }
+
+    /// Context window of the active model, when known.
+    pub fn context_limit(&self) -> Option<u64> {
+        self.context_limit
+    }
+
+    pub fn set_context_limit(&mut self, limit: Option<u64>) {
+        self.context_limit = limit;
+    }
+
     pub fn reasoning_effort(&self) -> Option<&str> {
         self.options.reasoning_effort.as_deref()
     }
 
+    /// Install the live-catalog ladder for the current model and immediately
+    /// re-validate the current selection against it. Frontends set this from
+    /// the same catalog entry that provides `context_limit`.
+    pub fn set_effort_levels(&mut self, levels: Option<Vec<String>>) {
+        self.effort_levels = levels.map(myriad_wire::normalize_reasoning_efforts);
+        self.options.reasoning_effort = myriad_wire::validate_effort_against_levels(
+            self.options.reasoning_effort.as_deref(),
+            self.effort_levels.as_deref(),
+        );
+        self.ctx
+            .set_reasoning_effort(self.options.reasoning_effort.clone());
+    }
+
     pub fn set_reasoning_effort(&mut self, effort: Option<String>) {
-        self.options.reasoning_effort = effort;
+        // Storage boundary: with a known catalog ladder, only advertised
+        // levels are recorded/displayed/sent. Unknown ladder (catalog not
+        // loaded yet or model unlisted) keeps the normalized selection until
+        // the ladder arrives and re-validates it in `set_effort_levels`.
+        self.options.reasoning_effort = myriad_wire::validate_effort_against_levels(
+            effort.as_deref(),
+            self.effort_levels.as_deref(),
+        );
+        self.ctx
+            .set_reasoning_effort(self.options.reasoning_effort.clone());
     }
 
     pub fn set_provider(&mut self, provider: Arc<dyn Provider>) {
@@ -177,7 +396,15 @@ impl Agent {
     }
 
     pub fn set_model(&mut self, model: impl Into<String>) {
-        self.options.model = model.into();
+        let next = model.into();
+        if self.options.model != next {
+            self.options.model = next;
+            // Clear the previous model's ladder so a subsequent
+            // `set_reasoning_effort` for the new model is never validated
+            // against stale levels.
+            self.effort_levels = None;
+            self.ctx.set_model(Some(self.options.model.clone()));
+        }
     }
 
     pub fn set_system(&mut self, system: impl Into<String>) {
@@ -188,11 +415,43 @@ impl Agent {
         &mut self.tools
     }
 
+    /// Continue the child directly, using the same ownership, model resolution
+    /// and background event delivery as an agent-initiated continuation.
+    pub async fn continue_subagent(&self, id: &str, task: &str) -> LocalToolResult {
+        if id.trim().is_empty() || task.trim().is_empty() {
+            return LocalToolResult::error("subagent id and follow-up are required");
+        }
+        if !self.tool_allowed("Subagent") {
+            return LocalToolResult::error("Subagent is disabled in the current mode");
+        }
+        self.tools
+            .execute(
+                &self.ctx,
+                "Subagent",
+                serde_json::json!({
+                    "subagent_id": id, "task": task, "background": true
+                }),
+            )
+            .await
+    }
+
+    fn tool_allowed(&self, name: &str) -> bool {
+        self.allowlist
+            .as_ref()
+            .is_none_or(|tools| tools.iter().any(|t| t == name))
+            && !self
+                .denylist
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|t| t == name))
+    }
+
     /// Use a persistent (or pre-populated) session tree.
     pub fn with_session(mut self, session: SessionTree) -> Self {
         if !session.id().is_empty() {
             self.session_id = session.id().to_string();
         }
+        self.sync_session_identity();
+        self.compaction = session.saved_compaction().clone();
         self.session = session;
         self
     }
@@ -204,6 +463,8 @@ impl Agent {
         } else {
             session.id().to_string()
         };
+        self.sync_session_identity();
+        self.compaction = session.saved_compaction().clone();
         self.session = session;
         self.last_revert = None;
     }
@@ -217,14 +478,21 @@ impl Agent {
         &mut self.session
     }
 
+    /// Fork the active branch and drop positional compaction state.
+    pub fn fork_to(&mut self, node_id: &str) -> anyhow::Result<()> {
+        self.session.fork_to(node_id)?;
+        self.reset_compaction();
+        Ok(())
+    }
+
     /// Active branch messages, oldest first.
     pub fn history(&self) -> Vec<Message> {
         self.session.active_history()
     }
 
     pub fn clear_history(&mut self) -> anyhow::Result<()> {
-        self.session_id = new_session_id();
         self.last_revert = None;
+        self.reset_compaction();
         self.session.clear()
     }
 
@@ -290,18 +558,15 @@ impl Agent {
                 .capture_files_state(self.ctx.root(), &touched_paths)?,
         };
 
-        let report = if let Some(tree) = &target_git_tree {
-            CheckpointStore::restore_git_tree(
-                self.ctx.root(),
-                self.ctx.checkpoints().root(),
-                tree,
-            )?
-        } else {
-            CheckpointStore::restore_files(self.ctx.root(), &turns_newest_first)?
-        };
+        let report = self.ctx.checkpoints().restore_turns(
+            self.ctx.root(),
+            target_git_tree.as_deref(),
+            &turns_newest_first,
+        )?;
 
         self.session.rewind_to(node.parent.as_deref())?;
         self.last_revert = Some(undo);
+        self.reset_compaction();
 
         Ok(RevertOutcome {
             target_node_id: user_node_id.to_string(),
@@ -316,20 +581,19 @@ impl Agent {
     pub fn unrevert(&mut self) -> anyhow::Result<RevertOutcome> {
         let undo = self
             .last_revert
-            .take()
+            .as_ref()
             .ok_or_else(|| anyhow::anyhow!("nothing to unrevert"))?;
-        let report = if let Some(tree) = &undo.git_tree {
-            CheckpointStore::restore_git_tree(
-                self.ctx.root(),
-                self.ctx.checkpoints().root(),
-                tree,
-            )?
-        } else {
-            CheckpointStore::restore_files(self.ctx.root(), &[undo.files])?
-        };
+        let report = self.ctx.checkpoints().restore_turns(
+            self.ctx.root(),
+            undo.git_tree.as_deref(),
+            std::slice::from_ref(&undo.files),
+        )?;
         self.session.rewind_to(undo.previous_cursor.as_deref())?;
+        let target_node_id = undo.previous_cursor.clone().unwrap_or_default();
+        self.last_revert = None;
+        self.reset_compaction();
         Ok(RevertOutcome {
-            target_node_id: undo.previous_cursor.unwrap_or_default(),
+            target_node_id,
             restored_files: report.restored_files,
             deleted_files: report.deleted_files,
             used_git_tree: report.used_git_tree,
@@ -344,10 +608,8 @@ impl Agent {
         mut on_event: impl FnMut(AgentEvent),
     ) -> anyhow::Result<TurnOutcome> {
         self.last_revert = None;
-        let pre_git_tree = CheckpointStore::capture_git_tree(
-            self.ctx.root(),
-            self.ctx.checkpoints().root(),
-        );
+        let pre_git_tree =
+            CheckpointStore::capture_git_tree(self.ctx.root(), self.ctx.checkpoints().root());
         self.ctx.checkpoints().begin_turn(self.ctx.root());
         let user_node_id = self.session.append(Message::user(input.into()))?;
         let timestamp_ms = self
@@ -361,32 +623,72 @@ impl Agent {
                 timestamp_ms,
                 git_tree: pre_git_tree.clone(),
                 files: Vec::new(),
+                usage: None,
+                elapsed_ms: 0,
             });
         }
 
-        let res = self.run_turn_loop(&mut on_event).await;
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(64);
+        self.ctx.set_model(Some(self.options.model.clone()));
+        self.ctx
+            .set_reasoning_effort(self.options.reasoning_effort.clone());
+        self.ctx.set_progress(Some(progress_tx));
+        let res = self.run_turn_loop(&mut on_event, &mut progress_rx).await;
+        self.ctx.set_progress(None);
         let files = self.ctx.checkpoints().finish_turn();
-        if !files.is_empty() {
-            let _ = self.session.record_checkpoint(TurnCheckpoint {
-                user_node_id,
-                timestamp_ms,
-                git_tree: pre_git_tree,
-                files,
-            });
-        }
+        let (usage, elapsed_ms) = match &res {
+            Ok(outcome) => (Some(outcome.usage.clone()), outcome.elapsed_ms),
+            Err(_) => (None, 0),
+        };
+        let _ = self.session.record_checkpoint(TurnCheckpoint {
+            user_node_id,
+            timestamp_ms,
+            git_tree: pre_git_tree,
+            files,
+            usage,
+            elapsed_ms,
+        });
+        self.persist_compaction()?;
         res
     }
 
     async fn run_turn_loop(
         &mut self,
         on_event: &mut impl FnMut(AgentEvent),
+        progress_rx: &mut tokio::sync::mpsc::Receiver<myriad_tools::context::ToolProgress>,
     ) -> anyhow::Result<TurnOutcome> {
-
+        let mut generation_ms = 0u64;
         let mut rounds = 0;
+        // Keep the last completed round's output so a round-budget stop can
+        // return partial work instead of discarding the whole turn.
+        let mut last_text = String::new();
+        let mut last_usage = Usage::default();
         loop {
             rounds += 1;
             if rounds > self.options.max_tool_rounds {
-                anyhow::bail!("exceeded {} tool rounds", self.options.max_tool_rounds);
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other(format!(
+                        "max_tool_rounds:{}",
+                        self.options.max_tool_rounds
+                    )),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
+            }
+            // A cancellation that landed between rounds ends the turn before we
+            // spend another provider request.
+            if rounds > 1 && self.cancel_requested() {
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other("interrupted".into()),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
             }
 
             let system = match &self.turn_suffix {
@@ -395,56 +697,143 @@ impl Agent {
                 }
                 _ => self.options.system.clone(),
             };
+            let history = self.session.active_history();
+            if self
+                .compaction
+                .auto_fold(&history, self.context_limit)
+                .is_some()
+            {
+                self.persist_compaction()?;
+            }
             let request = ChatRequest {
                 model: self.options.model.clone(),
                 system: Some(system),
-                messages: self.session.active_history(),
+                messages: self.compaction.project(&history),
                 // Plan mode hides write tools from the schema as well as
                 // rejecting them at dispatch time (defence in depth).
-                tools: self
-                    .tools
-                    .specs()
-                    .into_iter()
-                    .filter(|spec| {
-                        let allowed = match &self.allowlist {
-                            Some(allowed) => allowed.iter().any(|name| name == &spec.name),
-                            None => true,
-                        };
-                        let denied = match &self.denylist {
-                            Some(denied) => denied.iter().any(|name| name == &spec.name),
-                            None => false,
-                        };
-                        allowed && !denied
-                    })
-                    .map(|spec| ToolSpec {
-                        name: spec.name,
-                        description: spec.description,
-                        input_schema: spec.input_schema,
-                    })
-                    .collect(),
+                tools: {
+                    let mut specs: Vec<ToolSpec> = self
+                        .tools
+                        .specs()
+                        .into_iter()
+                        .filter(|spec| self.tool_allowed(&spec.name))
+                        .map(|spec| ToolSpec {
+                            name: spec.name,
+                            description: spec.description,
+                            input_schema: spec.input_schema,
+                        })
+                        .collect();
+                    // Model-driven context management (billion-context style)
+                    // is one stable meta-tool so it cannot consume several
+                    // provider tool slots or drift across mode allowlists.
+                    if self.tool_allowed("context") {
+                        specs.push(ToolSpec {
+                            name: "context".into(),
+                            description: "Manage reversible conversation context. action=fold replaces a projected message range with your summary; action=unfold restores a fold; action=search searches visible and folded history. Fold indices are projected indices and never split tool_call/tool_result pairs.".into(),
+                            input_schema: serde_json::json!({
+                                "type":"object",
+                                "properties":{
+                                    "action":{"type":"string","enum":["fold","unfold","search"]},
+                                    "start":{"type":"integer"},
+                                    "end":{"type":"integer"},
+                                    "summary":{"type":"string","description":"Faithful summary: decisions, file paths, errors, open threads."},
+                                    "fold_id":{"type":"string"},
+                                    "query":{"type":"string"}
+                                },
+                                "required":["action"]
+                            }),
+                        });
+                    }
+                    specs
+                },
                 max_tokens: self.options.max_tokens,
                 temperature: self.options.temperature,
                 reasoning_effort: self.options.reasoning_effort.clone(),
                 session_id: Some(self.session_id.clone()),
             };
-            let mut stream = self.provider.stream(request).await?;
+            let generation_started = Instant::now();
+            let mut stream = tokio::select! {
+                _ = wait_for_cancel(&mut self.cancel) => {
+                    return Ok(TurnOutcome {
+                        text: last_text,
+                        usage: last_usage,
+                        stop_reason: StopReason::Other("interrupted".into()),
+                        model: self.options.model.clone(),
+                        reasoning_effort: self.options.reasoning_effort.clone(),
+                        elapsed_ms: generation_ms
+                            .saturating_add(generation_started.elapsed().as_millis() as u64),
+                    });
+                }
+                stream = self.provider.stream(request) => stream?,
+            };
 
             let mut text = String::new();
-            let mut thinking = String::new();
+            // Completed thinking/redacted blocks in stream order, tagged
+            // with how many tool calls had started when they completed, so
+            // assembly can restore the original interleaving. (Concatenating
+            // all deltas/signatures into single strings corrupts signatures
+            // when a response has multiple thinking blocks.)
+            let mut thinking_blocks: Vec<(usize, ContentBlock)> = Vec::new();
             let mut pending: Vec<PendingCall> = Vec::new();
             let mut by_id: HashMap<String, usize> = HashMap::new();
             let mut usage = Usage::default();
             let mut stop_reason = StopReason::EndTurn;
+            let mut interrupted = false;
 
-            while let Some(event) = stream.next().await {
+            loop {
+                if self.cancel_requested() {
+                    interrupted = true;
+                    break;
+                }
+                let mut cancelled = false;
+                let event = tokio::select! {
+                    _ = wait_for_cancel(&mut self.cancel) => {
+                        cancelled = true;
+                        None
+                    }
+                    event = stream.next() => event,
+                    Some(progress) = progress_rx.recv() => {
+                        forward_progress(progress, on_event);
+                        continue;
+                    }
+                };
+                if cancelled {
+                    interrupted = true;
+                    break;
+                }
+                let Some(event) = event else {
+                    break;
+                };
                 match event? {
                     StreamEvent::TextDelta { text: delta } => {
                         text.push_str(&delta);
                         on_event(AgentEvent::TextDelta(delta));
                     }
                     StreamEvent::ThinkingDelta { text: delta } => {
-                        thinking.push_str(&delta);
                         on_event(AgentEvent::ThinkingDelta(delta));
+                    }
+                    StreamEvent::ThinkingSignature { .. } => {
+                        // Pairing now arrives via ThinkingBlockComplete.
+                    }
+                    StreamEvent::ThinkingBlockComplete {
+                        text: block_text,
+                        signature,
+                    } => {
+                        if !block_text.is_empty() || !signature.is_empty() {
+                            let block = if signature.is_empty() {
+                                ContentBlock::Thinking(block_text)
+                            } else {
+                                ContentBlock::ThinkingSigned {
+                                    text: block_text,
+                                    signature,
+                                }
+                            };
+                            thinking_blocks.push((pending.len(), block));
+                        }
+                    }
+                    StreamEvent::RedactedThinking { data } => {
+                        thinking_blocks
+                            .push((pending.len(), ContentBlock::RedactedThinking { data }));
                     }
                     StreamEvent::ToolCallStart { id, name } => {
                         by_id.insert(id.clone(), pending.len());
@@ -472,16 +861,76 @@ impl Agent {
                 }
             }
 
-            let mut blocks = Vec::new();
-            if !thinking.is_empty() {
-                blocks.push(ContentBlock::Thinking(thinking));
+            generation_ms =
+                generation_ms.saturating_add(generation_started.elapsed().as_millis() as u64);
+
+            if interrupted {
+                // Keep completed thinking blocks and streamed text, but never
+                // keep a half-streamed tool call (or a half-streamed thinking
+                // block, which has no complete signature to round-trip).
+                let mut blocks = Vec::new();
+                for (_, block) in thinking_blocks {
+                    blocks.push(block);
+                }
+                if !text.is_empty() {
+                    blocks.push(ContentBlock::Text(text.clone()));
+                }
+                if !blocks.is_empty() {
+                    let spec = crate::orchestrator::ModelSpec::new(self.options.model.clone())
+                        .with_effort(self.options.reasoning_effort.clone());
+                    self.session
+                        .append_with_model(Message::assistant(blocks), Some(spec))?;
+                }
+                // Report cumulative usage across all rounds of this turn:
+                // `usage` only holds the interrupted round (already added
+                // to `last_usage` on the non-interrupted path below).
+                let mut total_usage = last_usage.clone();
+                total_usage.input_tokens =
+                    total_usage.input_tokens.saturating_add(usage.input_tokens);
+                total_usage.output_tokens = total_usage
+                    .output_tokens
+                    .saturating_add(usage.output_tokens);
+                total_usage.cache_read_tokens = total_usage
+                    .cache_read_tokens
+                    .saturating_add(usage.cache_read_tokens);
+                total_usage.cache_write_tokens = total_usage
+                    .cache_write_tokens
+                    .saturating_add(usage.cache_write_tokens);
+                return Ok(TurnOutcome {
+                    text,
+                    usage: total_usage,
+                    stop_reason: StopReason::Other("interrupted".into()),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
             }
-            if !text.is_empty() {
-                blocks.push(ContentBlock::Text(text.clone()));
+
+            // Assemble in stream order: completed thinking/redacted blocks
+            // tagged with the tool-call count at their completion slot
+            // before that call; text (accumulated as one string) stays
+            // after the leading thinking blocks, matching the historical
+            // [thinking, text, calls...] shape for single-block responses.
+            let mut blocks = Vec::new();
+            let mut completed = thinking_blocks.into_iter().peekable();
+            let pending_len = pending.len();
+            if pending_len == 0 {
+                while matches!(completed.peek(), Some((pos, _)) if *pos == 0) {
+                    blocks.push(completed.next().expect("peeked").1);
+                }
+                if !text.is_empty() {
+                    blocks.push(ContentBlock::Text(text.clone()));
+                }
             }
 
             let mut calls = Vec::new();
-            for call in pending {
+            for (call_index, call) in pending.into_iter().enumerate() {
+                while matches!(completed.peek(), Some((pos, _)) if *pos == call_index) {
+                    blocks.push(completed.next().expect("peeked").1);
+                }
+                if call_index == 0 && !text.is_empty() {
+                    blocks.push(ContentBlock::Text(text.clone()));
+                }
                 let (arguments, parse_error) = if call.arguments.trim().is_empty() {
                     (serde_json::json!({}), None)
                 } else {
@@ -505,21 +954,62 @@ impl Agent {
                     parse_error,
                 });
             }
-            self.session.append(Message::assistant(blocks))?;
+            // Thinking blocks that completed after the last tool call.
+            for (_, block) in completed {
+                blocks.push(block);
+            }
+            let turn_spec = crate::orchestrator::ModelSpec::new(self.options.model.clone())
+                .with_effort(self.options.reasoning_effort.clone());
+            self.session
+                .append_with_model(Message::assistant(blocks), Some(turn_spec))?;
+            if !last_text.is_empty() && !text.is_empty() {
+                last_text.push('\n');
+            }
+            last_text.push_str(&text);
+            last_usage.input_tokens += usage.input_tokens;
+            last_usage.output_tokens += usage.output_tokens;
+            last_usage.cache_read_tokens += usage.cache_read_tokens;
+            last_usage.cache_write_tokens += usage.cache_write_tokens;
 
             if calls.is_empty() {
                 return Ok(TurnOutcome {
                     text,
-                    usage,
+                    // `last_usage` already includes this round (added
+                    // above); reporting only `usage` would under-report
+                    // every multi-round turn.
+                    usage: last_usage.clone(),
                     stop_reason,
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
                 });
             }
 
+            on_event(AgentEvent::RoundUsage {
+                usage: last_usage.clone(),
+                elapsed_ms: generation_ms,
+            });
             // All tool results of this round go into a single message:
             // Anthropic rejects consecutive `user` messages, so parallel
             // tool calls must not produce one message per result.
             let mut result_blocks = Vec::new();
+            let mut tool_interrupted = false;
             for call in calls {
+                // Re-check cancellation between tools: a cancel that landed
+                // while the previous tool ran (and whose completion won the
+                // select race) must still stop the remaining tools instead
+                // of letting them execute after the interrupt.
+                if !tool_interrupted && self.cancel_requested() {
+                    tool_interrupted = true;
+                }
+                if tool_interrupted {
+                    result_blocks.push(ContentBlock::ToolResult(WireToolResult {
+                        tool_call_id: call.id,
+                        content: "interrupted by user".into(),
+                        is_error: true,
+                    }));
+                    continue;
+                }
                 let result = match call.parse_error {
                     Some(error) => LocalToolResult::error(error),
                     None => {
@@ -528,23 +1018,36 @@ impl Agent {
                             name: call.name.clone(),
                             arguments: call.arguments.clone(),
                         });
-                        let is_allowed = match &self.allowlist {
-                            Some(allowed) => allowed.iter().any(|name| name == &call.name),
-                            None => true,
-                        };
-                        let is_denied = match &self.denylist {
-                            Some(denied) => denied.iter().any(|name| name == &call.name),
-                            None => false,
-                        };
-                        if !is_allowed || is_denied {
+                        if !self.tool_allowed(&call.name) {
                             LocalToolResult::error(format!(
                                 "tool `{}` is disabled in the current mode",
                                 call.name
                             ))
+                        } else if call.name == "context" {
+                            self.handle_context_tool(&call.arguments)
                         } else {
-                            self.tools
-                                .execute(&self.ctx, &call.name, call.arguments.clone())
-                                .await
+                            let exec =
+                                self.tools
+                                    .execute(&self.ctx, &call.name, call.arguments.clone());
+                            tokio::pin!(exec);
+                            let result = loop {
+                                tokio::select! {
+                                    _ = wait_for_cancel(&mut self.cancel) => {
+                                        tool_interrupted = true;
+                                        break LocalToolResult::error("interrupted by user");
+                                    }
+                                    result = &mut exec => break result,
+                                    Some(progress) = progress_rx.recv() => {
+                                        forward_progress(progress, on_event);
+                                    }
+                                }
+                            };
+                            // Progress sent just before the tool returned may
+                            // still be queued; drain it so no child event is lost.
+                            while let Ok(progress) = progress_rx.try_recv() {
+                                forward_progress(progress, on_event);
+                            }
+                            result
                         }
                     }
                 };
@@ -566,7 +1069,47 @@ impl Agent {
             }
             self.session
                 .append(Message::new(Role::Tool, result_blocks))?;
+            if tool_interrupted {
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other("interrupted".into()),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
+            }
         }
+    }
+}
+
+/// Resolves when the interrupt signal advances; never resolves without one.
+async fn wait_for_cancel(cancel: &mut Option<watch::Receiver<u64>>) {
+    let Some(rx) = cancel else {
+        return std::future::pending().await;
+    };
+    match rx.changed().await {
+        Ok(()) => {}
+        // Sender dropped: no further interrupts can arrive.
+        Err(_) => std::future::pending().await,
+    }
+}
+
+/// Convert one nested tool progress event into a UI-facing subagent event.
+fn forward_progress(
+    progress: myriad_tools::context::ToolProgress,
+    on_event: &mut impl FnMut(AgentEvent),
+) {
+    match serde_json::from_value::<crate::stream::TurnEvent>(progress.event.clone()) {
+        Ok(event) => on_event(AgentEvent::Subagent {
+            id: progress.source,
+            role: progress.label,
+            event: Box::new(event),
+        }),
+        Err(error) => eprintln!(
+            "warning: dropping malformed progress event from {} ({}): {error}",
+            progress.source, progress.label
+        ),
     }
 }
 
@@ -587,15 +1130,21 @@ struct Call {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use async_trait::async_trait;
+    use myriad_tools::registry::Tool;
     use myriad_wire::{EventStream, Result as WireResult};
+    use serde_json::Value;
+    use tokio::sync::Notify;
 
     use super::*;
+    use crate::session::SessionStore;
 
-    /// Provider that replays scripted event sequences.
+    /// Provider that replays scripted event sequences and records requests.
     struct ScriptedProvider {
         scripts: Mutex<VecDeque<Vec<StreamEvent>>>,
+        requests: Arc<Mutex<Vec<ChatRequest>>>,
     }
 
     #[async_trait]
@@ -604,7 +1153,8 @@ mod tests {
             "scripted"
         }
 
-        async fn stream(&self, _request: ChatRequest) -> WireResult<EventStream> {
+        async fn stream(&self, request: ChatRequest) -> WireResult<EventStream> {
+            self.requests.lock().unwrap().push(request);
             let events = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
             let stream = futures_util::stream::iter(events.into_iter().map(Ok));
             Ok(Box::pin(stream))
@@ -612,15 +1162,120 @@ mod tests {
     }
 
     fn agent_with(scripts: Vec<Vec<StreamEvent>>, dir: &std::path::Path) -> Agent {
+        agent_with_requests(scripts, dir).0
+    }
+
+    fn agent_with_requests(
+        scripts: Vec<Vec<StreamEvent>>,
+        dir: &std::path::Path,
+    ) -> (Agent, Arc<Mutex<Vec<ChatRequest>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let provider = Arc::new(ScriptedProvider {
             scripts: Mutex::new(scripts.into()),
+            requests: Arc::clone(&requests),
         });
-        Agent::new(
-            provider,
-            ToolRegistry::core(),
-            ToolContext::new(dir),
-            AgentOptions::new("test-model"),
+        (
+            Agent::new(
+                provider,
+                ToolRegistry::core(),
+                ToolContext::new(dir),
+                AgentOptions::new("test-model"),
+            ),
+            requests,
         )
+    }
+
+    #[test]
+    fn with_session_syncs_the_context_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = agent_with(Vec::new(), dir.path());
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let session = store.new_session().unwrap();
+        let id = session.id().to_string();
+        let agent = agent.with_session(session);
+        assert_eq!(agent.ctx.session_id(), Some(id.as_str()));
+    }
+
+    struct SlowTool {
+        started: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn spec(&self) -> myriad_tools::registry::ToolSpec {
+            myriad_tools::registry::ToolSpec {
+                name: "Slow".into(),
+                description: "block until cancelled".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }
+        }
+
+        async fn run(&self, _ctx: &ToolContext, _input: Value) -> LocalToolResult {
+            self.started.notify_one();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            LocalToolResult::ok("finished")
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupting_a_running_tool_synthesizes_results_and_finalizes_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Arc::new(Notify::new());
+        let mut tools = ToolRegistry::default();
+        tools.push(Box::new(SlowTool {
+            started: Arc::clone(&started),
+        }));
+        let provider = Arc::new(ScriptedProvider {
+            scripts: Mutex::new(
+                vec![vec![
+                    StreamEvent::ToolCallStart {
+                        id: "slow-1".into(),
+                        name: "Slow".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ]]
+                .into(),
+            ),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut agent = Agent::new(
+            provider,
+            tools,
+            ToolContext::new(dir.path()),
+            AgentOptions::new("test-model"),
+        );
+        let (cancel_tx, cancel_rx) = watch::channel(0u64);
+        agent.set_cancel(Some(cancel_rx));
+
+        let outcome = {
+            let turn = agent.run_turn("go", |_| {});
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = started.notified() => {
+                    cancel_tx.send(1).unwrap();
+                    turn.await
+                }
+                outcome = &mut turn => outcome,
+            }
+            .unwrap()
+        };
+
+        assert!(
+            matches!(&outcome.stop_reason, StopReason::Other(reason) if reason == "interrupted"),
+            "{outcome:?}"
+        );
+        let history = agent.history();
+        assert_eq!(history.len(), 3, "user, assistant tool_call, tool_result");
+        match &history[2].content[0] {
+            ContentBlock::ToolResult(result) => {
+                assert!(result.is_error);
+                assert_eq!(result.content, "interrupted by user");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -652,6 +1307,7 @@ mod tests {
                         usage: Usage {
                             input_tokens: 5,
                             output_tokens: 4,
+                            ..Usage::default()
                         },
                     },
                 ],
@@ -660,8 +1316,12 @@ mod tests {
         );
 
         let mut tool_finished = false;
+        let mut usage_events = 0;
         let outcome = agent
             .run_turn("read a.txt", |event| {
+                if matches!(event, AgentEvent::RoundUsage { .. }) {
+                    usage_events += 1;
+                }
                 if let AgentEvent::ToolCallFinished { result, .. } = event {
                     tool_finished = !result.is_error;
                 }
@@ -670,10 +1330,99 @@ mod tests {
             .unwrap();
 
         assert!(tool_finished);
+        assert_eq!(usage_events, 1);
         assert_eq!(outcome.text, "The file says hello.");
         assert_eq!(outcome.usage.total(), 9);
+        assert_eq!(outcome.model, "test-model");
         // user, assistant(tool call), tool result, assistant(text)
         assert_eq!(agent.history().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn default_budget_allows_more_than_sixteen_tool_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scripts: Vec<_> = (0..17)
+            .map(|round| {
+                let id = format!("call_{round}");
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: id.clone(),
+                        name: "context".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id,
+                        arguments_delta: r#"{"action":"search","query":"goal"}"#.into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage {
+                            output_tokens: 2,
+                            ..Usage::default()
+                        },
+                    },
+                ]
+            })
+            .collect();
+        scripts.push(vec![
+            StreamEvent::TextDelta {
+                text: "finished".into(),
+            },
+            StreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+            },
+        ]);
+        let mut agent = agent_with(scripts, dir.path());
+        let mut rounds = Vec::new();
+        let out = agent
+            .run_turn("goal", |event| {
+                if let AgentEvent::RoundUsage { usage, .. } = event {
+                    rounds.push(usage.output_tokens);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.text, "finished");
+        assert_eq!(out.stop_reason, StopReason::EndTurn);
+        assert_eq!(rounds, (1..=17).map(|i| i * 2).collect::<Vec<u64>>());
+        assert_eq!(out.usage.output_tokens, 34);
+    }
+
+    #[tokio::test]
+    async fn round_budget_stops_gracefully_with_partial_output() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let mut agent = agent_with(
+            vec![vec![
+                StreamEvent::TextDelta {
+                    text: "working".into(),
+                },
+                StreamEvent::ToolCallStart {
+                    id: "c1".into(),
+                    name: "Read".into(),
+                },
+                StreamEvent::ToolCallDelta {
+                    id: "c1".into(),
+                    arguments_delta: "{\"path\":\"a.txt\"}".into(),
+                },
+                StreamEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                    usage: Usage::default(),
+                },
+            ]],
+            dir.path(),
+        );
+        agent.options.max_tool_rounds = 1;
+
+        let outcome = agent.run_turn("go", |_| {}).await.unwrap();
+
+        assert_eq!(outcome.text, "working");
+        assert_eq!(
+            outcome.stop_reason,
+            StopReason::Other("max_tool_rounds:1".into())
+        );
+        // The session stays consistent: no dangling tool call without a result.
+        assert_eq!(agent.history().len(), 3);
     }
 
     #[tokio::test]
@@ -717,7 +1466,27 @@ mod tests {
 
     #[tokio::test]
     async fn revert_and_unrevert_restore_files_and_conversation() {
+        check_revert(false).await;
+    }
+
+    #[tokio::test]
+    async fn git_revert_and_unrevert_also_restore_ignored_tool_edits() {
+        check_revert(true).await;
+    }
+
+    async fn check_revert(git: bool) {
         let dir = tempfile::tempdir().unwrap();
+        if git {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .arg(dir.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::fs::write(dir.path().join(".gitignore"), "note.txt\n").unwrap();
+        }
         let target = dir.path().join("note.txt");
         std::fs::write(&target, "before").unwrap();
 
@@ -760,6 +1529,7 @@ mod tests {
 
         let turn_id = agent.session().user_turns()[0].node_id.clone();
         let reverted = agent.revert_to_user_node(&turn_id).unwrap();
+        assert_eq!(reverted.used_git_tree, git);
         assert_eq!(reverted.prefill_prompt, "update note");
         assert_eq!(reverted.restored_files, vec!["note.txt"]);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "before");
@@ -771,5 +1541,534 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
         assert_eq!(agent.history().len(), 4);
         assert!(!agent.can_unrevert());
+    }
+
+    /// Completes one tool round, then streams partial text and hangs until the
+    /// cancellation signal fires.
+    struct InterruptingProvider {
+        round: std::sync::atomic::AtomicUsize,
+        cancel: watch::Sender<u64>,
+    }
+
+    #[async_trait]
+    impl Provider for InterruptingProvider {
+        fn name(&self) -> &str {
+            "interrupting"
+        }
+
+        async fn stream(&self, _request: ChatRequest) -> WireResult<EventStream> {
+            let round = self.round.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if round == 0 {
+                let events = vec![
+                    StreamEvent::ToolCallStart {
+                        id: "c1".into(),
+                        name: "Write".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id: "c1".into(),
+                        arguments_delta: serde_json::json!({
+                            "path": "note.txt",
+                            "content": "after"
+                        })
+                        .to_string(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ];
+                return Ok(Box::pin(futures_util::stream::iter(
+                    events.into_iter().map(Ok),
+                )));
+            }
+            let head: Vec<WireResult<StreamEvent>> = vec![Ok(StreamEvent::TextDelta {
+                text: "partial".into(),
+            })];
+            let cancel = self.cancel.clone();
+            let tail = futures_util::stream::poll_fn(move |_| {
+                let next = cancel.borrow().wrapping_add(1);
+                let _ = cancel.send(next);
+                std::task::Poll::Pending
+            });
+            Ok(Box::pin(futures_util::stream::iter(head).chain(tail)))
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_is_revertable_and_unrevertable() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "before").unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel(0u64);
+        let provider = Arc::new(InterruptingProvider {
+            round: std::sync::atomic::AtomicUsize::new(0),
+            cancel: cancel_tx,
+        });
+        let mut agent = Agent::new(
+            provider,
+            ToolRegistry::core(),
+            ToolContext::new(dir.path()),
+            AgentOptions::new("test-model"),
+        );
+        agent.set_cancel(Some(cancel_rx));
+
+        let outcome = agent.run_turn("update note", |_| {}).await.unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::Other("interrupted".into()));
+        assert_eq!(outcome.text, "partial");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
+
+        // The interrupted turn is still fully recorded: user node, completed
+        // tool exchange, partial assistant reply, and a checkpoint.
+        let history = agent.history();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[1].role, Role::Assistant);
+        assert_eq!(history[2].role, Role::Tool);
+        let turn_id = agent.session().user_turns()[0].node_id.clone();
+        assert!(agent.session().checkpoint_for(&turn_id).is_some());
+
+        let reverted = agent.revert_to_user_node(&turn_id).unwrap();
+        assert_eq!(reverted.prefill_prompt, "update note");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "before");
+        assert!(agent.history().is_empty());
+
+        agent.unrevert().unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
+        assert_eq!(agent.history().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn persisted_fold_survives_resume_but_not_branch_rewind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut agent =
+            agent_with(vec![vec![]], dir.path()).with_session(SessionTree::open(&path).unwrap());
+        let root = agent.session_mut().append(Message::user("old")).unwrap();
+        agent.session_mut().append(Message::user("recent")).unwrap();
+        let history = agent.history();
+        agent
+            .compaction_mut()
+            .fold(&history, 0, 0, "prior decision")
+            .unwrap();
+        agent.run_turn("more", |_| {}).await.unwrap();
+        let expected = agent.compaction().project(&agent.history());
+        let mut resumed =
+            agent_with(vec![], dir.path()).with_session(SessionTree::open(&path).unwrap());
+        assert_eq!(resumed.compaction().project(&resumed.history()), expected);
+        assert_eq!(resumed.compaction().folds().len(), 1);
+        resumed.fork_to(&root).unwrap();
+        agent.replace_session(SessionTree::open(&path).unwrap());
+        assert!(agent.compaction().folds().is_empty());
+        assert_eq!(agent.history(), vec![Message::user("old")]);
+    }
+
+    #[tokio::test]
+    async fn folded_history_is_what_the_provider_receives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, requests) = agent_with_requests(
+            vec![vec![StreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+            }]],
+            dir.path(),
+        );
+        for i in 0..6 {
+            agent
+                .session_mut()
+                .append(Message::user(format!("message {i}")))
+                .unwrap();
+        }
+        let history = agent.history();
+        agent
+            .compaction_mut()
+            .fold(&history, 0, 3, "earlier work")
+            .unwrap();
+
+        let expected = {
+            let mut next = agent.history();
+            next.push(Message::user("next"));
+            agent.compaction().project(&next)
+        };
+        agent.run_turn("next", |_| {}).await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        let sent = requests.last().expect("request recorded");
+        assert_eq!(sent.messages, expected);
+        // 6 seeded + the new user message, folded down to 1 summary + 3 raw.
+        assert_eq!(sent.messages.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn forwards_nested_tool_progress_as_subagent_events() {
+        use myriad_tools::context::ToolProgress;
+        use myriad_tools::registry::Tool;
+
+        struct ProgressTool;
+
+        #[async_trait]
+        impl Tool for ProgressTool {
+            fn spec(&self) -> myriad_tools::registry::ToolSpec {
+                myriad_tools::registry::ToolSpec {
+                    name: "Progress".into(),
+                    description: "emits nested progress".into(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                }
+            }
+
+            async fn run(&self, ctx: &ToolContext, _input: serde_json::Value) -> LocalToolResult {
+                let event = crate::stream::TurnEvent::Text {
+                    text: "child says hi".into(),
+                };
+                ctx.emit_progress(ToolProgress {
+                    tool: "Subagent".into(),
+                    source: "sub-1".into(),
+                    label: "research".into(),
+                    event: serde_json::to_value(event).unwrap(),
+                });
+                LocalToolResult::ok("done")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = agent_with(
+            vec![
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: "c1".into(),
+                        name: "Progress".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id: "c1".into(),
+                        arguments_delta: "{}".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ],
+                vec![
+                    StreamEvent::TextDelta {
+                        text: "parent done".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: Usage::default(),
+                    },
+                ],
+            ],
+            dir.path(),
+        );
+        agent.tools_mut().push(Box::new(ProgressTool));
+
+        let mut nested = Vec::new();
+        agent
+            .run_turn("go", |event| {
+                if let AgentEvent::Subagent { id, role, event } = event {
+                    nested.push((id, role, *event));
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].0, "sub-1");
+        assert_eq!(nested[0].1, "research");
+        assert_eq!(
+            nested[0].2,
+            crate::stream::TurnEvent::Text {
+                text: "child says hi".into()
+            }
+        );
+    }
+
+    fn tool_result_text(history: &[Message]) -> String {
+        history
+            .iter()
+            .find_map(|message| {
+                message.content.iter().find_map(|block| match block {
+                    ContentBlock::ToolResult(result) => Some(result.content.clone()),
+                    _ => None,
+                })
+            })
+            .expect("tool result")
+    }
+
+    #[tokio::test]
+    async fn denied_fold_context_is_rejected_and_not_advertised() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, requests) = agent_with_requests(
+            vec![
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: "c1".into(),
+                        name: "context".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id: "c1".into(),
+                        arguments_delta: r#"{"action":"fold","start":0,"end":0,"summary":"x"}"#
+                            .into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ],
+                vec![StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: Usage::default(),
+                }],
+            ],
+            dir.path(),
+        );
+        agent.set_denylist(Some(vec!["context".into()]));
+        agent.run_turn("go", |_| {}).await.unwrap();
+
+        let result = tool_result_text(&agent.history());
+        assert!(result.contains("disabled"), "{result}");
+        assert!(agent.compaction().folds().is_empty());
+
+        let requests = requests.lock().unwrap();
+        let advertised: Vec<&str> = requests[0]
+            .tools
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect();
+        assert!(!advertised.contains(&"context"), "{advertised:?}");
+    }
+
+    #[tokio::test]
+    async fn allowlist_excluding_unfold_context_rejects_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, requests) = agent_with_requests(
+            vec![
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: "c1".into(),
+                        name: "context".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id: "c1".into(),
+                        arguments_delta: r#"{"action":"unfold","fold_id":"f0001"}"#.into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ],
+                vec![StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: Usage::default(),
+                }],
+            ],
+            dir.path(),
+        );
+        agent.session_mut().append(Message::user("seed")).unwrap();
+        let history = agent.history();
+        let fold_id = agent
+            .compaction_mut()
+            .fold(&history, 0, 0, "seed summary")
+            .unwrap();
+        assert_eq!(fold_id, "f0001");
+        agent.set_allowlist(Some(vec!["Read".into()]));
+        agent.run_turn("go", |_| {}).await.unwrap();
+
+        let result = tool_result_text(&agent.history());
+        assert!(result.contains("disabled"), "{result}");
+        // The fold survived because unfold was rejected at dispatch.
+        assert!(agent.compaction().folds().iter().any(|f| f.active));
+
+        let requests = requests.lock().unwrap();
+        let advertised: Vec<&str> = requests[0]
+            .tools
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect();
+        assert!(!advertised.contains(&"context"), "{advertised:?}");
+    }
+
+    #[tokio::test]
+    async fn fold_context_uses_projected_indices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = agent_with(
+            vec![
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: "c1".into(),
+                        name: "context".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id: "c1".into(),
+                        arguments_delta: r#"{"action":"fold","start":1,"end":2,"summary":"m4-m5"}"#
+                            .into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ],
+                vec![StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: Usage::default(),
+                }],
+            ],
+            dir.path(),
+        );
+        for i in 0..6 {
+            agent
+                .session_mut()
+                .append(Message::user(format!("message {i}")))
+                .unwrap();
+        }
+        let history = agent.history();
+        agent
+            .compaction_mut()
+            .fold(&history, 0, 3, "earlier work")
+            .unwrap();
+
+        agent.run_turn("go", |_| {}).await.unwrap();
+
+        // Projected view at dispatch: [marker(0..=3), m4, m5, "go", tool_call],
+        // so projected 1..=2 is raw 4..=5.
+        let result = tool_result_text(&agent.history());
+        assert!(result.contains("raw 4..=5"), "{result}");
+        let new_fold = agent
+            .compaction()
+            .folds()
+            .iter()
+            .filter(|f| f.active)
+            .find(|f| f.start == 4 && f.end == 5)
+            .expect("second fold covers raw 4..=5");
+        assert_eq!(new_fold.summary, "m4-m5");
+        assert!(
+            agent
+                .compaction()
+                .folds()
+                .iter()
+                .any(|f| f.active && f.start == 0 && f.end == 3),
+            "first fold untouched"
+        );
+    }
+
+    #[test]
+    fn artifact_root_follows_ctx_session_id_at_construction() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider {
+            scripts: Mutex::new(VecDeque::new()),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut agent = Agent::new(
+            provider.clone(),
+            ToolRegistry::core(),
+            ToolContext::new(dir.path()).with_session_id("sess-42"),
+            AgentOptions::new("test-model"),
+        );
+        let expected = crate::session::default_home()
+            .join("artifacts")
+            .join("sess-42");
+        assert_eq!(agent.artifacts.root(), expected.as_path());
+        assert_eq!(agent.ctx.artifact_root(), Some(expected.as_path()));
+        // The agent adopts the context's session id instead of minting a
+        // phantom one, so all three identity views agree.
+        assert_eq!(agent.session_id(), "sess-42");
+
+        let global = Agent::new(
+            provider,
+            ToolRegistry::core(),
+            ToolContext::new(dir.path()),
+            AgentOptions::new("test-model"),
+        );
+        // With no caller-known id, the minted id still partitions artifacts.
+        let expected_global = crate::session::default_home()
+            .join("artifacts")
+            .join(global.session_id());
+        assert_eq!(global.artifacts.root(), expected_global.as_path());
+        assert_eq!(global.ctx.artifact_root(), Some(expected_global.as_path()));
+        let _ = &mut agent;
+    }
+
+    #[test]
+    fn replace_and_clear_sync_session_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider {
+            scripts: Mutex::new(VecDeque::new()),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut agent = Agent::new(
+            provider.clone(),
+            ToolRegistry::core(),
+            ToolContext::new(dir.path()).with_session_id("sess-a"),
+            AgentOptions::new("test-model"),
+        );
+
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        let other = store.new_session().unwrap();
+        let other_id = other.id().to_string();
+        agent.replace_session(other);
+        assert_eq!(agent.ctx.session_id(), Some(other_id.as_str()));
+        assert_eq!(
+            agent.ctx.artifact_root(),
+            Some(artifact_root_for(&other_id).as_path())
+        );
+        assert_eq!(
+            agent.artifacts.root(),
+            artifact_root_for(&other_id).as_path()
+        );
+
+        agent.clear_history().unwrap();
+        assert_eq!(agent.session_id(), other_id);
+        assert_eq!(agent.ctx.session_id(), Some(agent.session_id()));
+        assert_eq!(
+            agent.artifacts.root(),
+            artifact_root_for(agent.session_id()).as_path()
+        );
+    }
+
+    #[test]
+    fn effort_ladder_validates_against_catalog_presence_and_clears_on_model_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = agent_with(Vec::new(), dir.path());
+
+        // No catalog ladder (`None`) -> selection retained.
+        agent.set_reasoning_effort(Some(" HIGH ".into()));
+        assert_eq!(agent.reasoning_effort(), Some("high"));
+        assert_eq!(agent.ctx.reasoning_effort(), Some("high"));
+        assert_eq!(agent.ctx.model(), Some("test-model"));
+
+        // Non-empty ladder drops unsupported level.
+        agent.set_effort_levels(Some(vec!["low".into()]));
+        assert_eq!(agent.reasoning_effort(), None);
+        assert_eq!(agent.ctx.reasoning_effort(), None);
+
+        // Switching to a new model clears the old model's ladder so a
+        // subsequent `set_reasoning_effort` for the new model is not wiped out.
+        agent.set_model("next-model");
+        agent.set_reasoning_effort(Some("xhigh".into()));
+        assert_eq!(agent.reasoning_effort(), Some("xhigh"));
+        assert_eq!(agent.ctx.model(), Some("next-model"));
+        assert_eq!(agent.ctx.reasoning_effort(), Some("xhigh"));
+
+        // Catalog knows the model but advertises no reasoning levels -> drop.
+        agent.set_effort_levels(Some(Vec::new()));
+        assert_eq!(agent.reasoning_effort(), None);
+        assert_eq!(agent.ctx.reasoning_effort(), None);
+    }
+
+    #[test]
+    fn agent_new_syncs_model_and_normalized_effort_to_tool_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider {
+            scripts: Mutex::new(VecDeque::new()),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut opts = AgentOptions::new("init-model");
+        opts.reasoning_effort = Some(" XHIGH ".into());
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::core(),
+            ToolContext::new(dir.path()),
+            opts,
+        );
+        assert_eq!(agent.reasoning_effort(), Some("xhigh"));
+        assert_eq!(agent.ctx.model(), Some("init-model"));
+        assert_eq!(agent.ctx.reasoning_effort(), Some("xhigh"));
     }
 }

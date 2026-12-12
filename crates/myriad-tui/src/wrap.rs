@@ -149,7 +149,10 @@ pub fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
 
 /// Wrap every line of a block.
 pub fn wrap_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
-    lines.iter().flat_map(|line| wrap_line(line, width)).collect()
+    lines
+        .iter()
+        .flat_map(|line| wrap_line(line, width))
+        .collect()
 }
 
 #[cfg(test)]
@@ -162,7 +165,10 @@ mod tests {
     }
 
     fn text_of(line: &Line<'_>) -> String {
-        line.spans.iter().map(|span| span.content.as_ref()).collect()
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
     }
 
     #[test]
@@ -184,7 +190,10 @@ mod tests {
     #[test]
     fn keeps_styles_across_wraps() {
         let line = Line::from(vec![
-            Span::styled("aaaa ".to_string(), Style::default().fg(crate::theme::ACCENT)),
+            Span::styled(
+                "aaaa ".to_string(),
+                Style::default().fg(crate::theme::ACCENT),
+            ),
             Span::styled("bbbb".to_string(), Style::default()),
         ]);
         let wrapped = wrap_line(&line, 4);

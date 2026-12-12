@@ -2,7 +2,7 @@
 
 原生高性能开源 **Coding & Cyber Swarm Agent**（Rust 2024）。
 
-- **CLI / TUI（`myriad`）**：透明融底流式终端，支持 `Tab` 提示词 A/B 切换、`Shift+Tab` 只读/执行权限切换、`Ctrl+M` 模糊切模型、`/login` 加密登录、`@file` 文件引用、鼠标滚轮与 `Esc` 中断。
+- **CLI / TUI（`myriad`）**：流式终端，支持 `Tab` 切换 Agent、`Shift+Tab` 切换权限、`Ctrl+M` 选择模型和思考强度、`/login` 加密登录、`@file` 文件引用与双击 `Esc` 中断。
 - **Web Hub（`myriad web`）**：内置轻量本地桌面级控制台（SSE 真流式对话、Diff 审查、Swarm 看板、Prompt 优化与 Compaction 面板，自动唤起浏览器）。
 - **后台守护进程（`myriadd`）**：Unix Domain Socket JSON-RPC 2.0 + SQLite 持久化 + Git Worktree 并发隔离调度，支持断线重连。
 
@@ -13,8 +13,8 @@
 | 拓扑 | 形态 | 触发方式 | 核心能力 |
 | :--- | :--- | :--- | :--- |
 | **`1 × 1` 单点** | 单模型 Agent + `Subagent` | 默认模式 | 日常编码秒级响应；`Tab` 热切 `.myriad/agents/*.md` 做提示词 A/B 对比；`Shift+Tab` 切换 `Plan ↔ Execute` 权限锁 |
-| **`2 × 1` 垂直** | 强脑 Planner ↔ 快手 Executor | `/orch on` 或 `/orch <goal>` | 同会话无损交接、独立指定 `provider/model[:effort]` 思考深度、代码级三道硬护栏 + `<plan_review>` 自动复盘 |
-| **`1 × n` 水平** | Lead 并发调度 `n` 个隔离 Worker | `/swarm <goal>` · `/swarm-audit <goal>` | 独立 `git worktree` 并发开发、`Verifier` 真实构建测试门禁；支持异构 `provider/model[:effort]` 与角色 Profile |
+| **`2 × 1` 垂直** | 强脑 Planner ↔ 快手 Executor | `/orch on` 或 `/orch <goal>` | 同会话无损交接、独立指定模型与思考档位（`provider/model` + effort）、代码级三道硬护栏 + `<plan_review>` 自动复盘 |
+| **`1 × n` 水平** | Lead 并发调度 `n` 个隔离 Worker | `/swarm <goal>` · `/swarm-audit <goal>` | 独立 `git worktree` 并发开发、`Verifier` 真实构建测试门禁；支持异构模型与思考档位及角色 Profile |
 | **`2 × n` 平面** | **`Orchestrator` × `Swarm` 协同** | `/orch` + `/swarm` | `Plan` 阶段强制只读 Scout/Hunter 并发侦察汇聚证据 → 强脑收口精确计划 → `Execute` 阶段并发 worktree 落地与验证（失败自动回退 Planner） |
 
 ---
@@ -28,7 +28,7 @@
   - 联网检索与抓取：`web_search`（零配置 DuckDuckGo 回退，支持 `TAVILY_API_KEY` / `BRAVE_API_KEY` / `SEARXNG_URL`）、`web_fetch`（HTML 正文提取与大小上限保护）
 - **4 个编排与控制工具**：`Subagent`、`Swarm`、`enter_plan_mode`、`exit_plan_mode`
 - **扩展与可靠性**：
-  - **MCP & LSP**：支持挂载外部 MCP 工具，并在 `Edit` / `Write` / `apply_patch` 后自动附带 LSP 诊断
+  - **MCP & LSP 内核**：MCP 客户端/工具适配器与 LSP 诊断客户端已内置并覆盖协议测试；当前 live session 尚未从配置自动挂载 MCP，LSP 仍需显式注入 registry
   - **加密凭证 Vault**：AES-256-GCM 本地密文保存 API Key（`~/.config/myriad/credentials.enc`）
   - **文件 Checkpoint 与上下文折叠**：每次写操作前自动保存快照；支持 LSM 式可逆分层 Compaction（`fold` / `unfold` / `search`）
   - **层级规则与自定义 Agent**：自动发现 `~/.config/myriad/AGENTS.md` 到项目目录的层级 `AGENTS.md` / `AGENTS.override.md`，以及 `.myriad/agents/*.md`
@@ -83,8 +83,10 @@ myriadd
 
 ## 常用快捷键与斜杠命令
 
-- **快捷键**：`Tab` 切换主 Agent、`Shift+Tab` 切换 `Plan ↔ Execute`、`Ctrl+M` 模型选择、`@` 模糊引用工作区文件、`Esc` 中断当前生成
-- **斜杠命令**：`/orch`、`/swarm`、`/swarm-audit`、`/model`、`/login`、`/agent`、`/plan`、`/execute`、`/compact`
+- **快捷键**：`Tab` 切换主 Agent、`Shift+Tab` 切换 `Plan ↔ Execute`、`Ctrl+M` 模型选择、`@` 引用工作区文件、连续两次 `Esc` 中断当前生成。
+- **子会话**：`/subagents` 列出当前会话的子代理，`/subagent <id>` 查看历史，`/subagent <id> <任务>` 在原上下文中异步续聊，`/back` 回到父会话。
+- **工具预算**：主 Agent 默认每次交互最多 100 轮模型请求，一轮可以包含多次工具调用。达到上限会保留已完成的工作。若仍停在 16 轮，请检查主配置 `[agent]` 下的 `max_tool_rounds = 16`；删除该项恢复默认值。Orchestrator 的执行步数与连续失败限制独立计算。
+- **斜杠命令**：`/orch`、`/swarm`、`/swarm-audit`、`/model`、`/login`、`/agent`、`/plan`、`/execute`、`/compact`、`/free`、`/subagent(s)`、`/back`
 
 ---
 
@@ -108,6 +110,36 @@ myriad-wire → myriad-tools → myriad-core → myriad-swarm → myriad-daemon 
 | `myriad-cli` | 统一 CLI 入口 `myriad` |
 
 ---
+
+## 模式、思考强度与上下文折叠
+
+- **模式与工具解耦**：`/orch` 的 Plan/Execute 是“模型槽位 + 权限”预设；`/free`（仅 CLI/TUI，Web 无此模式）是 shell-first 的自由模式——工具策略（Bash/文件/联网/fold 工具）与模型槽位解耦，不强制 handoff 流程。强模型可用 `/free`，弱模型保留预设护栏。Plan 模式在 schema 与调用两层硬拦截写工具。
+- **思考强度按模型目录走**：每个模型的 `reasoning_efforts` 来自 provider 的 `/models` 目录（如 `low/high/max`、`minimal…xhigh`），TUI `Ctrl+M`、Web 模型菜单、`/model <id> [effort]`、主 Agent 指派 Subagent/Swarm 时的 `reasoning_effort` 都按该目录透传，不写死档位；目录未加载时只显示 default，拉到目录后立即按各模型返回的档位动态生成（名字或数字均可，数字档位如 1/2/3 同样原样展示与发送）。档位校验没有数值最近档钳制：模型已在目录中列出、但未广告所选档位（含该模型没有任何档位）时，该值直接丢弃、回落到 provider 默认值（不发明梯度、也不就近匹配）；目录尚未加载或模型未被列出时则不校验，档位原样保留并发送。TUI 与 Web 在初始化时都会重新拉取网关的 `/models` 目录刷新档位（`myriad repl` 启动时先读缓存、仅在缓存为空时于 `/model` 拉取）；上次目录缓存在 `$MYRIAD_HOME/models-cache/`（默认 `~/.myriad/models-cache/`，拉取失败时继续用缓存）。
+- **上下文**：模型可通过 `context` 执行 `fold`、`unfold` 和 `search`。已知模型窗口时，按约 4 字节/token 估算，投影超过窗口的 80% 或增长约 50k token 时尝试折叠。工具调用与结果成对保留；折叠索引随会话写入 JSONL，回退或切换分支时失效。没有跨会话自动成长记忆，长期约定写在 `AGENTS.md`。
+- **设计参考**：[Freehand](https://arxiv.org/abs/2612.02442) 讨论减少预设工作流；Myriad 保留可选的双模型交接和并发 Swarm。`/free` 是独立工具策略，不代表提升模型能力或自动解除系统权限。
+
+## 配置与数据目录
+
+会话、检查点和工作树统一放在 `$MYRIAD_HOME`（默认 `~/.myriad`）。主会话按工作区过滤，子会话从父会话进入。项目里的 `AGENTS.md`、`AGENTS.override.md`、`.myriad/agents/*.md` 和 `profiles/*.md` 仅用于读取项目约定。
+
+TUI 默认使用启动目录，Web 和 REPL 默认无工作区。可用 `--workspace <dir>` 或 `-w <dir>` 指定项目，例如 `myriad web -w .`。主目录 `~` 视为无工作区。无工作区时在临时目录执行，Web 使用进程内 Agent；恢复聊天记录不会恢复上次临时目录里的文件。独立启动的 `myriadd` 默认使用启动目录，可通过 `--workspace` 或 `$MYRIAD_WORKSPACE` 指定。
+
+| 用途 | 默认路径 | 覆盖方式 |
+| :--- | :--- | :--- |
+| 主配置 | `~/.config/myriad/config.toml` | `$MYRIAD_CONFIG`，或 `$XDG_CONFIG_HOME/myriad/config.toml` |
+| 凭证 Vault 与本机密钥 | `~/.config/myriad/credentials.enc`、`~/.config/myriad/.vault.key` | 与主配置同目录，不应提交 |
+| Orchestrator 模型槽 | `~/.config/myriad/orchestrator.json` | 与主配置同目录 |
+| 全局/自定义 Agent 与规则 | `~/.config/myriad/AGENTS.md`、`~/.config/myriad/agents/*.md`、`~/.config/myriad/profiles/*.md` | 配置目录；项目内可覆盖 `AGENTS.md` 与 `.myriad/agents/*.md` |
+| 会话（JSONL 会话树，含 subagent 子会话） | `~/.myriad/sessions/` | `$MYRIAD_HOME/sessions`（`$MYRIAD_HOME` 默认 `~/.myriad`） |
+| 大输出外置句柄 | `~/.myriad/artifacts/` | 同上（`$MYRIAD_HOME/artifacts`） |
+| 文件/Git Turn Checkpoint | `~/.myriad/checkpoints/` | 同上（`$MYRIAD_HOME/checkpoints`） |
+| 模型能力目录缓存 | `~/.myriad/models-cache/` | 同上（`$MYRIAD_HOME/models-cache`） |
+| Swarm Playbook | `~/.myriad/playbook.jsonl` | 同上（`$MYRIAD_HOME/playbook.jsonl`） |
+| Swarm 工作树 | `~/.myriad/worktrees/<仓库哈希>/` | `$MYRIAD_HOME/worktrees` 下按仓库隔离 |
+| daemon 日志 | `~/.local/state/myriad/myriadd.log` | `$XDG_STATE_HOME/myriad/` |
+| daemon 状态库 | `~/.local/state/myriad/myriadd.db` | `$MYRIAD_DB`，或 `$XDG_STATE_HOME/myriad/` |
+| daemon Socket | `$XDG_RUNTIME_DIR/myriad/myriadd.sock`，回退 `/tmp/myriad/myriadd.sock` | `$MYRIAD_SOCKET` |
+| 临时工作区 | `$TMPDIR/myriad-<唯一标识>/`（Linux 通常在 `/tmp`） | 仅用于无工作区时的文件操作，不放会话 |
 
 ## 许可证
 

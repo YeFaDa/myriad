@@ -19,9 +19,17 @@ pub mod vault;
 pub use agent::{Agent, AgentEvent, AgentOptions, RevertOutcome, TurnOutcome};
 pub use artifacts::ArtifactStore;
 pub use config::{AgentConfig, Config, LimitsConfig, ProviderConfig, ProviderKind};
+pub use myriad_wire::{
+    ModelInfo, normalize_reasoning_effort, normalize_reasoning_efforts,
+    validate_effort_against_levels, validate_reasoning_effort,
+};
 pub use orchestrator::{Guardrails, Mode, Orchestrator, OrchestratorError};
-pub use session::{SessionMeta, SessionStore, SessionSummary, SessionTree, TurnCheckpoint, TurnView};
-pub use stream::{TranscriptItem, TurnEvent, history_to_transcript, result_preview, tool_diff, tool_summary};
+pub use session::{
+    SessionMeta, SessionStore, SessionSummary, SessionTree, TurnCheckpoint, TurnView,
+};
+pub use stream::{
+    TranscriptItem, TurnEvent, history_to_transcript, result_preview, tool_diff, tool_summary,
+};
 pub use subagent::SubagentTool;
 pub use vault::CredentialVault;
 

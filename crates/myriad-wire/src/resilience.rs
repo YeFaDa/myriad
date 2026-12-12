@@ -276,6 +276,7 @@ mod tests {
         budget.record(&Usage {
             input_tokens: 7,
             output_tokens: 4,
+            ..Usage::default()
         });
         assert_eq!(budget.spent(), 11);
         assert!(matches!(

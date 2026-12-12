@@ -10,23 +10,26 @@
 //! never wedges the status, swarm or optimize routes.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use myriad_core::agent::{Agent, AgentEvent, AgentOptions, TurnOutcome};
+use myriad_core::compaction::CompactionIndex;
 use myriad_core::config::{Config, ProviderConfig};
 use myriad_core::optimizer::FrictionKind;
 use myriad_core::orchestrator::{
     Guardrails, Mode, ModelSlot, ModelSpec, Orchestrator, OrchestratorError, SavedOrchConfig,
 };
 use myriad_core::prompt::{AgentDef, SystemPrompt, discover_project_rules};
-use myriad_core::session::SessionTree;
-use myriad_core::stream::{TurnEvent, history_to_transcript, stop_reason_label};
-use myriad_core::subagent::SubagentTool;
-use myriad_swarm::{
-    SwarmMode, SwarmTool, WorkerModelResolver, build_swarm_directive,
+use myriad_core::session::{SessionTree, TurnCheckpoint};
+use myriad_core::stream::{
+    TurnEvent, attach_subagent_transcripts, session_to_transcript, stop_reason_label, text_diff,
 };
-use myriad_tools::{ToolContext, ToolRegistry};
-use myriad_wire::{ContentBlock, Message, Role};
+use myriad_core::subagent::{SubagentModelResolver, SubagentTool};
+use myriad_swarm::{SwarmMode, SwarmTool, WorkerModelResolver, build_swarm_directive};
+use myriad_tools::checkpoint::{FileDiffStat, TreeDiff};
+use myriad_tools::{CheckpointStore, ToolContext, ToolRegistry};
+use myriad_wire::{ContentBlock, Message, Role, StopReason};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
@@ -53,11 +56,10 @@ pub async fn route(request: &Request, state: &Arc<Mutex<WebState>>) -> Response 
             Some(source) => Response::full("200 OK", "text/javascript; charset=utf-8", source),
             None => Response::error("404 Not Found", "unknown asset"),
         },
-        ("GET", ["favicon.svg"]) => {
-            Response::full("200 OK", "image/svg+xml", ui::FAVICON_SVG)
-        }
+        ("GET", ["favicon.svg"]) => Response::full("200 OK", "image/svg+xml", ui::FAVICON_SVG),
 
         // ---- status / models / orchestrator -------------------------------
+        ("GET", ["api", "events"]) => live_events(request, state).await,
         ("GET", ["api", "status"]) => status(state).await,
         ("GET", ["api", "models"]) => models(state).await,
         ("POST", ["api", "orch"]) => orch(request, state).await,
@@ -68,6 +70,7 @@ pub async fn route(request: &Request, state: &Arc<Mutex<WebState>>) -> Response 
         ("POST", ["api", "chat"]) => chat(request, state).await,
         ("POST", ["api", "chat", "stream"]) => chat_stream(request, state).await,
         ("POST", ["api", "chat", "cancel"]) => chat_cancel(state).await,
+        ("POST", ["api", "subagent", "continue"]) => subagent_continue(request, state).await,
 
         // ---- sessions -----------------------------------------------------
         ("GET", ["api", "sessions"]) => sessions(state).await,
@@ -80,6 +83,7 @@ pub async fn route(request: &Request, state: &Arc<Mutex<WebState>>) -> Response 
         ("POST", ["api", "session", "resume"]) => session_resume(request, state).await,
         ("POST", ["api", "session", "rename"]) => session_rename(request, state).await,
         ("POST", ["api", "session", "delete"]) => session_delete(request, state).await,
+        ("GET", ["api", "session", "diff"]) => session_diff(state).await,
 
         // ---- swarm --------------------------------------------------------
         ("GET", ["api", "swarm"]) => swarm_legacy(state).await,
@@ -101,6 +105,60 @@ pub async fn route(request: &Request, state: &Arc<Mutex<WebState>>) -> Response 
 
         _ => Response::error("404 Not Found", "not found"),
     }
+}
+
+async fn live_events(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
+    let since = request.query_u64("since").unwrap_or(0);
+    let (backlog, mut rx, bus) = {
+        let guard = state.lock().await;
+        let (backlog, rx) = guard.events.subscribe(since);
+        (backlog, rx, Arc::clone(&guard.events))
+    };
+    let (sender, receiver) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        let mut last_seq = since.saturating_sub(1);
+        for event in backlog {
+            last_seq = event
+                .get("seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(last_seq + 1);
+            if sender.send(sse_frame(&event)).is_err() {
+                return;
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let seq = event
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(last_seq + 1);
+                    if seq <= last_seq {
+                        continue;
+                    }
+                    last_seq = seq;
+                    if sender.send(sse_frame(&event)).is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let (backlog, next) = bus.subscribe(last_seq.saturating_add(1));
+                    rx = next;
+                    for event in backlog {
+                        last_seq = event
+                            .get("seq")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(last_seq + 1);
+                        if sender.send(sse_frame(&event)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    Response::stream("200 OK", "text/event-stream", receiver)
 }
 
 /// Buffered router used by tests and scripts (drains SSE into a byte body).
@@ -149,6 +207,7 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
         total_tokens,
         vault_providers,
         active_playbook,
+        event_cursor,
     ) = {
         let guard = state.lock().await;
         let orchestrator = Arc::clone(&guard.orchestrator);
@@ -186,10 +245,17 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
             swarm_active,
             guard.active_agent_name(),
             agents,
-            guard.provider_config.as_ref().map(|cfg| cfg.base_url.clone()),
+            guard
+                .provider_config
+                .as_ref()
+                .map(|cfg| cfg.base_url.clone()),
             guard.metrics.total_tokens,
             guard.vault().list().unwrap_or_default(),
             guard.playbook.active().map(|entry| entry.version),
+            guard
+                .events
+                .next_seq
+                .load(std::sync::atomic::Ordering::SeqCst),
         )
     };
 
@@ -220,6 +286,7 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
         "200 OK",
         json!({
             "workspace": workspace,
+            "event_cursor": event_cursor,
             "socket": socket_path.display().to_string(),
             "daemon": daemon_info,
             "version": env!("CARGO_PKG_VERSION"),
@@ -228,12 +295,18 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
             "orch_enabled": snapshot.orch_enabled,
             "mode": snapshot.mode,
             "planner": snapshot.planner,
+            "planner_provider": snapshot.planner_provider,
             "executor": snapshot.executor,
+            "executor_provider": snapshot.executor_provider,
             "last_plan": snapshot.last_plan,
             "steps": snapshot.steps,
             "max_steps": snapshot.max_steps,
             "max_consecutive_failures": snapshot.max_consecutive_failures,
             "model": snapshot.model,
+            "model_provider": snapshot.model_provider,
+            "model_effort": snapshot.model_effort,
+            "planner_effort": snapshot.planner_effort,
+            "executor_effort": snapshot.executor_effort,
             "context_limit": context_limit,
             "session_id": snapshot.session_id,
             "session_title": snapshot.session_title,
@@ -252,7 +325,7 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
 }
 
 async fn models(state: &Arc<Mutex<WebState>>) -> Response {
-    let (config, resilience, current) = {
+    let (config, resilience, current, refreshing) = {
         let guard = state.lock().await;
         let orchestrator = Arc::clone(&guard.orchestrator);
         let current = orchestrator
@@ -263,6 +336,7 @@ async fn models(state: &Arc<Mutex<WebState>>) -> Response {
             guard.provider_config.clone(),
             guard.resilience.clone(),
             current,
+            Arc::clone(&guard.catalog_refreshing),
         )
     };
     let Some(config) = config else {
@@ -271,6 +345,29 @@ async fn models(state: &Arc<Mutex<WebState>>) -> Response {
             json!({ "models": [], "current": current, "error": "no provider configured" }),
         );
     };
+    if state.lock().await.catalog.is_empty() {
+        let cached = config.cached_models();
+        if !cached.is_empty() {
+            // Single-flight: only the first stale response spawns the
+            // background refresh; concurrent callers reuse its result.
+            if !refreshing.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let st = Arc::clone(state);
+                let cfg = config.clone();
+                let res = resilience.clone();
+                let refreshing_bg = Arc::clone(&refreshing);
+                tokio::spawn(async move {
+                    if let Ok(models) = cfg.fetch_models(&res).await {
+                        st.lock().await.catalog = models;
+                    }
+                    refreshing_bg.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            return Response::json(
+                "200 OK",
+                json!({ "models": cached, "current": current, "stale": true }),
+            );
+        }
+    }
     match config.fetch_models(&resilience).await {
         Ok(models) => {
             state.lock().await.catalog = models.clone();
@@ -288,22 +385,99 @@ fn resolve_web_slot(
     base_pcfg: Option<&ProviderConfig>,
     catalog: &[myriad_wire::ModelInfo],
     resilience: &myriad_wire::resilience::Resilience,
-    raw: &str,
+    spec: &ModelSpec,
 ) -> anyhow::Result<ModelSlot> {
-    let spec = ModelSpec::parse(raw)?;
-    let pcfg = match spec.provider.as_deref() {
-        Some(pname) => config
-            .providers
-            .get(pname)
-            .cloned()
-            .or_else(|| ProviderConfig::preset(pname))
-            .ok_or_else(|| anyhow::anyhow!("unknown provider `{pname}`"))?,
-        None => base_pcfg
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("no base provider configured"))?,
+    let mut eff_spec = spec.clone().normalized()?;
+    let (pcfg, effective_catalog_owned);
+    let effective_catalog = match eff_spec.provider.as_deref() {
+        Some(pname) => {
+            pcfg = config
+                .providers
+                .get(pname)
+                .cloned()
+                .or_else(|| ProviderConfig::preset(pname))
+                .ok_or_else(|| anyhow::anyhow!("unknown provider `{pname}`"))?;
+            if base_pcfg.is_some_and(|b| b.base_url == pcfg.base_url) && !catalog.is_empty() {
+                catalog
+            } else {
+                effective_catalog_owned = pcfg.cached_models();
+                &effective_catalog_owned
+            }
+        }
+        None => {
+            pcfg = base_pcfg
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no base provider configured"))?;
+            if catalog.is_empty() {
+                effective_catalog_owned = pcfg.cached_models();
+                &effective_catalog_owned
+            } else {
+                catalog
+            }
+        }
     };
-    let (prov, _, _) = pcfg.build_for_model(&spec.model, catalog, resilience.clone())?;
-    Ok(ModelSlot::new(Arc::from(prov), spec.model).with_effort(spec.reasoning_effort))
+    eff_spec.validate_in_catalog(effective_catalog);
+    let context_limit = effective_catalog
+        .iter()
+        .find(|model| model.id == eff_spec.model)
+        .and_then(|model| model.context_limit);
+    let (prov, _, _) =
+        pcfg.build_for_model(&eff_spec.model, effective_catalog, resilience.clone())?;
+    Ok(ModelSlot::new(Arc::from(prov), eff_spec.model)
+        .with_effort(eff_spec.reasoning_effort)
+        .with_provider_name(eff_spec.provider)
+        .with_context_limit(context_limit))
+}
+
+fn apply_web_catalog_limits(
+    orch: &mut Orchestrator,
+    config: &Config,
+    base_pcfg: Option<&ProviderConfig>,
+    base_catalog: &[myriad_wire::ModelInfo],
+) {
+    let provider_name = orch
+        .active_slot()
+        .read()
+        .ok()
+        .and_then(|slot| slot.provider_name.clone());
+    let fallback_catalog;
+    let active_catalog = match provider_name.as_deref() {
+        Some(pname) => {
+            let pcfg = config
+                .providers
+                .get(pname)
+                .cloned()
+                .or_else(|| ProviderConfig::preset(pname));
+            match (pcfg, base_pcfg) {
+                (Some(p), Some(b)) if p.base_url == b.base_url && !base_catalog.is_empty() => {
+                    base_catalog
+                }
+                (Some(p), _) => {
+                    fallback_catalog = p.cached_models();
+                    fallback_catalog.as_slice()
+                }
+                (None, _) => base_catalog,
+            }
+        }
+        None if !base_catalog.is_empty() => base_catalog,
+        None => match base_pcfg {
+            Some(b) => {
+                fallback_catalog = b.cached_models();
+                fallback_catalog.as_slice()
+            }
+            None => base_catalog,
+        },
+    };
+    let model_id = orch.agent().model().to_string();
+    let (context_limit, effort_levels) = match active_catalog.iter().find(|m| m.id == model_id) {
+        Some(info) => (
+            info.context_limit,
+            Some(info.normalized_reasoning_efforts()),
+        ),
+        None => (None, None),
+    };
+    orch.agent_mut().set_context_limit(context_limit);
+    orch.agent_mut().set_effort_levels(effort_levels);
 }
 
 fn render_agent_system_for_web(def: &AgentDef, workspace: &std::path::Path) -> String {
@@ -324,9 +498,25 @@ fn rebind_session_swarm(guard: &WebState, orch: &mut Orchestrator) {
     let pcfg = guard.provider_config.clone();
     let cat = guard.catalog.clone();
     let res = guard.resilience.clone();
-    let resolver: WorkerModelResolver = Arc::new(move |raw: &str| {
-        resolve_web_slot(&cfg, pcfg.as_ref(), &cat, &res, raw)
-    });
+    let subagent_resolver: SubagentModelResolver =
+        Arc::new(move |spec: &ModelSpec| resolve_web_slot(&cfg, pcfg.as_ref(), &cat, &res, spec));
+    let subagent_tool = SubagentTool::new(Arc::clone(&provider), &model, profile_dirs.clone())
+        .with_active_slot(orch.active_slot())
+        .with_model_resolver(subagent_resolver)
+        .with_plan_mode(orch.plan_mode_flag())
+        .with_sessions(guard.store.clone())
+        .with_background_notifier(guard.background_notifier.clone())
+        .with_background_event_notifier(guard.background_event_notifier.clone());
+    orch.agent_mut()
+        .tools_mut()
+        .insert_or_replace(Box::new(subagent_tool));
+
+    let cfg = guard.config.clone();
+    let pcfg = guard.provider_config.clone();
+    let cat = guard.catalog.clone();
+    let res = guard.resilience.clone();
+    let resolver: WorkerModelResolver =
+        Arc::new(move |spec: &ModelSpec| resolve_web_slot(&cfg, pcfg.as_ref(), &cat, &res, spec));
     if let Ok(swarm_tool) = SwarmTool::new(
         &guard.workspace,
         provider,
@@ -358,6 +548,21 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
     let Some(orch) = slot.as_mut() else {
         return Response::error("503 Service Unavailable", "no provider configured");
     };
+
+    // The resident agent owns provider selection for daemon-backed turns.
+    // Don't acknowledge a local-only change if it rejects the new slot.
+    if guard.daemon_attached {
+        let client = DaemonClient::new(&guard.socket_path);
+        if let Err(error) = orch.agent_mut().session_mut().flush_meta() {
+            return Response::error("500 Internal Server Error", error.to_string());
+        }
+        if let Err(error) = client
+            .session_orch(&guard.workspace, orch.agent().session_id(), payload.clone())
+            .await
+        {
+            return daemon_response(Err(error));
+        }
+    }
 
     let persist_global = guard.vault_dir.is_none();
     let mut saved = if persist_global {
@@ -401,18 +606,19 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         }
     }
 
-    if let Some(planner_raw) = payload.get("planner").and_then(Value::as_str) {
+    if let Some(planner_spec) = payload.get("planner").and_then(ModelSpec::from_json) {
         match resolve_web_slot(
             &guard.config,
             guard.provider_config.as_ref(),
             &guard.catalog,
             &guard.resilience,
-            planner_raw,
+            &planner_spec,
         ) {
             Ok(new_slot) => {
                 let label = new_slot.display_label();
+                let recorded = new_slot.spec();
                 orch.set_planner(new_slot);
-                saved.planner = Some(planner_raw.to_string());
+                saved.planner = Some(recorded);
                 if persist_global {
                     let _ = saved.save_default();
                 }
@@ -422,18 +628,19 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         }
     }
 
-    if let Some(exec_raw) = payload.get("executor").and_then(Value::as_str) {
+    if let Some(exec_spec) = payload.get("executor").and_then(ModelSpec::from_json) {
         match resolve_web_slot(
             &guard.config,
             guard.provider_config.as_ref(),
             &guard.catalog,
             &guard.resilience,
-            exec_raw,
+            &exec_spec,
         ) {
             Ok(new_slot) => {
                 let label = new_slot.display_label();
+                let recorded = new_slot.spec();
                 orch.set_executor(new_slot);
-                saved.executor = Some(exec_raw.to_string());
+                saved.executor = Some(recorded);
                 if persist_global {
                     let _ = saved.save_default();
                 }
@@ -443,10 +650,8 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         }
     }
 
-    if let Some(target) = payload.get("model").and_then(Value::as_str) {
-        if guard.provider_config.is_none()
-            && ModelSpec::parse(target).is_ok_and(|s| s.provider.is_none())
-        {
+    if let Some(target) = payload.get("model").and_then(ModelSpec::from_json) {
+        if guard.provider_config.is_none() && target.provider.is_none() {
             return Response::error("503 Service Unavailable", "no provider configured");
         }
         match resolve_web_slot(
@@ -454,15 +659,16 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
             guard.provider_config.as_ref(),
             &guard.catalog,
             &guard.resilience,
-            target,
+            &target,
         ) {
             Ok(new_slot) => {
                 let label = new_slot.display_label();
+                let recorded = new_slot.spec();
                 orch.set_active_slot(new_slot);
                 if orch.is_enabled() {
                     match orch.mode() {
-                        Mode::Plan => saved.planner = Some(target.to_string()),
-                        Mode::Execute => saved.executor = Some(target.to_string()),
+                        Mode::Plan => saved.planner = Some(recorded),
+                        Mode::Execute => saved.executor = Some(recorded),
                     }
                     if persist_global {
                         let _ = saved.save_default();
@@ -473,6 +679,13 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
             Err(error) => return Response::error("400 Bad Request", error.to_string()),
         }
     }
+
+    apply_web_catalog_limits(
+        orch,
+        &guard.config,
+        guard.provider_config.as_ref(),
+        &guard.catalog,
+    );
 
     if let Some(agent_req) = payload.get("agent").and_then(Value::as_str) {
         let Some(idx) = guard
@@ -503,8 +716,14 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
                     "orch_enabled": snapshot.orch_enabled,
                     "mode": snapshot.mode,
                     "model": snapshot.model,
+                    "model_provider": snapshot.model_provider,
+                    "model_effort": snapshot.model_effort,
                     "planner": snapshot.planner,
+                    "planner_provider": snapshot.planner_provider,
+                    "planner_effort": snapshot.planner_effort,
                     "executor": snapshot.executor,
+                    "executor_provider": snapshot.executor_provider,
+                    "executor_effort": snapshot.executor_effort,
                     "agent": guard.active_agent_name(),
                 }),
             );
@@ -525,8 +744,14 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
             "orch_enabled": snapshot.orch_enabled,
             "mode": snapshot.mode,
             "model": snapshot.model,
+            "model_provider": snapshot.model_provider,
+            "model_effort": snapshot.model_effort,
             "planner": snapshot.planner,
+            "planner_provider": snapshot.planner_provider,
+            "planner_effort": snapshot.planner_effort,
             "executor": snapshot.executor,
+            "executor_provider": snapshot.executor_provider,
+            "executor_effort": snapshot.executor_effort,
             "agent": active_agent,
         }),
     )
@@ -574,19 +799,17 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         Err(error) => return Response::error("400 Bad Request", error.to_string()),
     };
     let provider_arc: Arc<dyn myriad_wire::Provider> = Arc::from(built);
-    let mut tools = ToolRegistry::core();
-    tools.push(Box::new(SubagentTool::new(
-        Arc::clone(&provider_arc),
-        &config.model,
-        vec![guard.workspace.join("profiles")],
-    )));
+    let tools = ToolRegistry::core();
     let mut options = AgentOptions::new(&config.model);
+    if let Some(rounds) = guard.config.agent.max_tool_rounds {
+        options.max_tool_rounds = rounds;
+    }
     options.system = SystemPrompt::new()
         .dynamic(format!("Workspace: {}", guard.workspace.display()))
         .render();
     let session = guard
         .store
-        .new_session()
+        .new_session_in(guard.session_workspace.as_deref())
         .unwrap_or_else(|_| SessionTree::in_memory());
     let agent = Agent::new(
         provider_arc,
@@ -595,11 +818,18 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         options,
     )
     .with_session(session);
-    let mut orchestrator = Orchestrator::new(agent, Guardrails::default());
-    let snapshot = OrchSnapshot::of(Some(&orchestrator));
+    let mut orchestrator =
+        Orchestrator::new(agent, Guardrails::default()).with_provider_name(provider.clone());
     guard.provider_config = Some(config.clone());
     guard.catalog.clear();
+    apply_web_catalog_limits(
+        &mut orchestrator,
+        &guard.config,
+        guard.provider_config.as_ref(),
+        &guard.catalog,
+    );
     rebind_session_swarm(&guard, &mut orchestrator);
+    let snapshot = OrchSnapshot::of(Some(&orchestrator));
     *slot = Some(orchestrator);
     drop(slot);
     guard.store_snapshot(snapshot.clone());
@@ -656,11 +886,53 @@ pub struct TurnReport {
     pub model: String,
 }
 
+async fn subagent_continue(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
+    let payload = request.json();
+    let id = string_field(&payload, "id");
+    let task = string_field(&payload, "task");
+    if id.is_empty() || task.is_empty() {
+        return Response::error("400 Bad Request", "subagent id and follow-up are required");
+    }
+
+    let guard = state.lock().await;
+    let orchestrator = Arc::clone(&guard.orchestrator);
+    let Ok(slot) = orchestrator.try_lock() else {
+        return Response::json(
+            "409 Conflict",
+            json!({ "error": "a turn is in progress", "busy": true }),
+        );
+    };
+    let Some(orch) = slot.as_ref() else {
+        return Response::error("503 Service Unavailable", "no provider configured");
+    };
+    let parent_id = orch.agent().session_id().to_string();
+    if guard.daemon_attached {
+        drop(slot);
+        let client = DaemonClient::new(&guard.socket_path);
+        let workspace = guard.workspace.clone();
+        drop(guard);
+        return match client
+            .subagent_continue(&workspace, &parent_id, &id, &task)
+            .await
+        {
+            Ok(value) => Response::json("202 Accepted", value),
+            Err(error) => daemon_response(Err(error)),
+        };
+    }
+    drop(guard);
+    let result = orch.agent().continue_subagent(&id, &task).await;
+    if result.is_error {
+        return Response::error("400 Bad Request", result.content);
+    }
+    Response::json("202 Accepted", json!({ "ok": true, "id": id }))
+}
+
 async fn chat_cancel(state: &Arc<Mutex<WebState>>) -> Response {
     let (daemon_attached, socket_path, session_id) = {
         let guard = state.lock().await;
-        let next = guard.cancel_tx.borrow().wrapping_add(1);
-        let _ = guard.cancel_tx.send(next);
+        guard
+            .cancel_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
         (
             guard.daemon_attached,
             guard.socket_path.clone(),
@@ -668,7 +940,9 @@ async fn chat_cancel(state: &Arc<Mutex<WebState>>) -> Response {
         )
     };
     if daemon_attached && !session_id.is_empty() && socket_path.exists() {
-        let _ = DaemonClient::new(&socket_path).turn_cancel(&session_id).await;
+        let _ = DaemonClient::new(&socket_path)
+            .turn_cancel(&session_id)
+            .await;
     }
     Response::json("200 OK", json!({ "ok": true }))
 }
@@ -682,9 +956,15 @@ async fn chat_cancel(state: &Arc<Mutex<WebState>>) -> Response {
 pub async fn run_turn(
     state: &Arc<Mutex<WebState>>,
     message: &str,
+    initial_cancel: u64,
     sink: &mut (dyn FnMut(TurnEvent) + Send),
 ) -> TurnReport {
-    let (orchestrator, workspace, active_agent, mut cancel_rx) = {
+    state.lock().await.emit_status(true);
+    // Snapshot everything the handoff loop needs BEFORE taking the
+    // orchestrator lock. The loop must never await the WebState lock while
+    // holding the orchestrator lock: `orch()`'s agent-switch path takes
+    // them in the opposite order and the two would deadlock the whole Hub.
+    let (orchestrator, workspace, active_agent, mut cancel_rx, catalog_snap) = {
         let guard = state.lock().await;
         let _ = guard.cancel_tx.borrow();
         (
@@ -692,15 +972,36 @@ pub async fn run_turn(
             guard.workspace.clone(),
             guard.active_agent_name(),
             guard.cancel_tx.subscribe(),
+            (
+                guard.config.clone(),
+                guard.provider_config.clone(),
+                guard.catalog.clone(),
+            ),
         )
     };
-    let _ = cancel_rx.borrow_and_update();
+    // Compare against the generation captured when the request entered the
+    // server. A cancel that arrives before the orchestrator lock is available
+    // must still abort this turn instead of being marked as "seen".
     let mut slot = orchestrator.lock().await;
+    if *cancel_rx.borrow_and_update() != initial_cancel {
+        drop(slot);
+        sink(TurnEvent::Error {
+            message: "Turn interrupted".into(),
+        });
+        state.lock().await.emit_status(false);
+        return TurnReport {
+            result: Err("Turn interrupted".into()),
+            mode: "interrupted".into(),
+            model: "-".into(),
+        };
+    }
     let Some(orch) = slot.as_mut() else {
+        drop(slot);
         let message = "no provider configured: add an API key in the Vault panel".to_string();
         sink(TurnEvent::Error {
             message: message.clone(),
         });
+        state.lock().await.emit_status(false);
         return TurnReport {
             result: Err(message),
             mode: "offline".into(),
@@ -709,6 +1010,7 @@ pub async fn run_turn(
     };
 
     orch.begin_user_turn();
+    orch.agent_mut().set_cancel(Some(cancel_rx.clone()));
     sink(TurnEvent::Mode {
         mode: orch.mode().to_string(),
     });
@@ -747,25 +1049,34 @@ pub async fn run_turn(
     let mut interrupted = false;
 
     for handoff_round in 0..=2 {
+        // Refresh catalog-derived limits per round (the active slot may have
+        // swapped in a handoff): context limit gates auto-folding, effort
+        // ladder gates effort selection (contract (c), mirroring the CLI driver).
+        // Uses the pre-lock snapshot — never await WebState here (see above).
+        {
+            let (config, provider_config, catalog) = &catalog_snap;
+            apply_web_catalog_limits(orch, config, provider_config.as_ref(), catalog);
+        }
         let round_res = {
             let mut forward = |event: AgentEvent| sink(TurnEvent::from_agent(event));
-            tokio::select! {
-                _ = cancel_rx.changed() => None,
-                res = async {
-                    if is_plan_prefix {
-                        orch.plan(&current_prompt, &mut forward).await
-                    } else {
-                        orch.turn(&current_prompt, &mut forward).await
-                    }
-                } => Some(res),
+            if is_plan_prefix {
+                orch.plan(&current_prompt, &mut forward).await
+            } else {
+                orch.turn(&current_prompt, &mut forward).await
             }
         };
-        let Some(res) = round_res else {
+        result = round_res;
+        if let Ok(outcome) = &result
+            && matches!(
+                &outcome.stop_reason,
+                StopReason::Other(reason) if reason == "interrupted"
+            )
+        {
+            orch.agent_mut().set_cancel(None);
             orch.on_user_interrupt();
             interrupted = true;
             break;
-        };
-        result = res;
+        }
         if let Err(err) = &result {
             let guardrail_tripped = matches!(
                 err,
@@ -802,6 +1113,7 @@ pub async fn run_turn(
         break;
     }
 
+    orch.agent_mut().set_cancel(None);
     if !interrupted {
         orch.finish_user_turn();
     }
@@ -812,20 +1124,44 @@ pub async fn run_turn(
     let snapshot = OrchSnapshot::of(Some(orch));
     let outcome = if interrupted {
         sink(TurnEvent::Mode { mode: mode.clone() });
-        sink(TurnEvent::Error {
-            message: "Turn interrupted".into(),
-        });
-        Err(OrchestratorError::Agent(anyhow::anyhow!("Turn interrupted")))
+        match result {
+            Ok(outcome) => {
+                sink(TurnEvent::Usage {
+                    input_tokens: outcome.usage.input_tokens,
+                    output_tokens: outcome.usage.output_tokens,
+                    cache_read_tokens: outcome.usage.cache_read_tokens,
+                    cache_write_tokens: outcome.usage.cache_write_tokens,
+                    elapsed_ms: outcome.elapsed_ms,
+                });
+                sink(TurnEvent::Done {
+                    stop_reason: "interrupted".into(),
+                    model: Some(outcome.model.clone()),
+                    reasoning_effort: outcome.reasoning_effort.clone(),
+                });
+                Ok(outcome)
+            }
+            Err(error) => {
+                sink(TurnEvent::Error {
+                    message: error.to_string(),
+                });
+                Err(error)
+            }
+        }
     } else {
         match result {
             Ok(outcome) => {
                 sink(TurnEvent::Usage {
                     input_tokens: outcome.usage.input_tokens,
                     output_tokens: outcome.usage.output_tokens,
+                    cache_read_tokens: outcome.usage.cache_read_tokens,
+                    cache_write_tokens: outcome.usage.cache_write_tokens,
+                    elapsed_ms: outcome.elapsed_ms,
                 });
                 sink(TurnEvent::Mode { mode: mode.clone() });
                 sink(TurnEvent::Done {
                     stop_reason: stop_reason_label(&outcome.stop_reason),
+                    model: Some(outcome.model.clone()),
+                    reasoning_effort: outcome.reasoning_effort.clone(),
                 });
                 Ok(outcome)
             }
@@ -881,8 +1217,12 @@ async fn chat(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
 
     let mut thinking = String::new();
     let mut tools = Vec::new();
+    let initial_cancel = {
+        let guard = state.lock().await;
+        *guard.cancel_tx.borrow()
+    };
     let mut sink = |event: TurnEvent| collect_event(event, &mut thinking, &mut tools);
-    let report = run_turn(state, &message, &mut sink).await;
+    let report = run_turn(state, &message, initial_cancel, &mut sink).await;
 
     match report.result {
         Ok(outcome) => Response::json(
@@ -892,11 +1232,14 @@ async fn chat(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
                 "thinking": thinking,
                 "tools": tools,
                 "mode": report.mode,
-                "model": report.model,
+                "model": outcome.model,
+                "reasoning_effort": outcome.reasoning_effort,
                 "stop_reason": stop_reason_label(&outcome.stop_reason),
                 "usage": {
                     "input_tokens": outcome.usage.input_tokens,
                     "output_tokens": outcome.usage.output_tokens,
+                    "cache_read_tokens": outcome.usage.cache_read_tokens,
+                    "cache_write_tokens": outcome.usage.cache_write_tokens,
                 },
             }),
         ),
@@ -933,45 +1276,112 @@ async fn chat_stream(request: &Request, state: &Arc<Mutex<WebState>>) -> Respons
     if message.is_empty() {
         return Response::error("400 Bad Request", "empty message");
     }
-
+    let interrupt = payload
+        .get("interrupt")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let initial_cancel = {
+        let guard = state.lock().await;
+        if interrupt {
+            guard
+                .cancel_tx
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        *guard.cancel_tx.borrow()
+    };
     let (sender, receiver) = mpsc::unbounded_channel::<String>();
     let state = Arc::clone(state);
     tokio::spawn(async move {
-        let (daemon_attached, socket_path, workspace, session_id) = {
+        let (daemon_attached, socket_path, workspace, session_workspace, session_id) = {
             let guard = state.lock().await;
             (
                 guard.daemon_attached,
                 guard.socket_path.clone(),
                 guard.workspace.clone(),
+                guard.session_workspace.clone(),
                 guard.cached_snapshot().session_id,
             )
         };
         if daemon_attached && !session_id.is_empty() && socket_path.exists() {
             let client = DaemonClient::new(&socket_path);
-            if let Ok(started) = client.turn_start(&workspace, &session_id, &message).await {
-                let since = started.get("since").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let _ = client.subscribe_session(&session_id, since, sender).await;
-                let guard = state.lock().await;
-                let orchestrator = Arc::clone(&guard.orchestrator);
-                let store = guard.store.clone();
-                drop(guard);
-                if let Ok(mut slot) = orchestrator.try_lock()
-                    && let Some(orch) = slot.as_mut()
-                    && let Ok(tree) = store.open(&session_id)
-                {
-                    orch.replace_session(tree);
-                    let snap = OrchSnapshot::of(Some(orch));
-                    drop(slot);
-                    state.lock().await.store_snapshot(snap);
+            if interrupt {
+                let _ = client.turn_cancel(&session_id).await;
+            }
+            let mut attempt = 0;
+            let started = loop {
+                match client.turn_start(&workspace, &session_id, &message).await {
+                    Ok(started) => break Ok(started),
+                    Err(error)
+                        if interrupt
+                            && attempt < 200
+                            && error.to_string().contains("already in progress") =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Err(error) => break Err(error),
                 }
-                return;
+            };
+            match started {
+                Ok(started) => {
+                    let since = started.get("since").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let error_sender = sender.clone();
+                    let event_bus = state.lock().await.events.clone();
+                    if let Err(error) = client
+                        .subscribe_session(&session_id, since, sender, Some(event_bus))
+                        .await
+                    {
+                        let _ = error_sender.send(sse_frame(&TurnEvent::Error {
+                            message: format!("daemon event stream failed: {error}"),
+                        }));
+                    }
+                    let guard = state.lock().await;
+                    let orchestrator = Arc::clone(&guard.orchestrator);
+                    let store = guard.store.clone();
+                    drop(guard);
+                    if let Ok(mut slot) = orchestrator.try_lock()
+                        && let Some(orch) = slot.as_mut()
+                        && orch.agent().session_id() == session_id
+                        && let Ok(tree) =
+                            store.open_for_workspace(&session_id, session_workspace.as_deref())
+                    {
+                        orch.replace_session(tree);
+                        let snap = OrchSnapshot::of(Some(orch));
+                        drop(slot);
+                        state.lock().await.store_snapshot(snap);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    let _ = sender.send(sse_frame(&TurnEvent::Error {
+                        message: format!("daemon refused the turn: {error}"),
+                    }));
+                    return;
+                }
             }
         }
-        // Fallback: in-process execution.
+        // Fallback: in-process execution. An unbounded frame queue keeps
+        // provider deltas lossless even when the browser reader is briefly
+        // slower than generation; the HTTP writer applies its own socket
+        // timeout while draining.
+        let (event_bus, event_session) = {
+            let guard = state.lock().await;
+            (
+                Arc::clone(&guard.events),
+                guard.cached_snapshot().session_id,
+            )
+        };
         let mut sink = |event: TurnEvent| {
+            event_bus.emit(
+                "foreground_turn",
+                json!({
+                    "session_id": event_session,
+                    "event": event.clone(),
+                }),
+            );
             let _ = sender.send(sse_frame(&event));
         };
-        let _ = run_turn(&state, &message, &mut sink).await;
+        let _ = run_turn(&state, &message, initial_cancel, &mut sink).await;
     });
     Response::stream("200 OK", "text/event-stream", receiver)
 }
@@ -989,7 +1399,10 @@ async fn sessions(state: &Arc<Mutex<WebState>>) -> Response {
             json!({ "error": "a turn is in progress", "busy": true }),
         );
     };
-    let list = guard.store.list().unwrap_or_default();
+    let list = guard
+        .store
+        .list_for_workspace(guard.session_workspace.as_deref())
+        .unwrap_or_default();
     let Some(orch) = slot.as_ref() else {
         return Response::json(
             "200 OK",
@@ -1031,7 +1444,7 @@ async fn session_fork(request: &Request, state: &Arc<Mutex<WebState>>) -> Respon
     let Some(orch) = slot.as_mut() else {
         return Response::error("503 Service Unavailable", "no provider configured");
     };
-    if let Err(error) = orch.agent_mut().session_mut().fork_to(&node_id) {
+    if let Err(error) = orch.agent_mut().fork_to(&node_id) {
         return Response::error("400 Bad Request", error.to_string());
     }
     let snapshot = OrchSnapshot::of(Some(orch));
@@ -1042,7 +1455,7 @@ async fn session_fork(request: &Request, state: &Arc<Mutex<WebState>>) -> Respon
 }
 
 async fn session_clear(state: &Arc<Mutex<WebState>>) -> Response {
-    let mut guard = state.lock().await;
+    let guard = state.lock().await;
     let orchestrator = Arc::clone(&guard.orchestrator);
     let Ok(mut slot) = orchestrator.try_lock() else {
         return Response::json(
@@ -1059,13 +1472,12 @@ async fn session_clear(state: &Arc<Mutex<WebState>>) -> Response {
     rebind_session_swarm(&guard, orch);
     let snapshot = OrchSnapshot::of(Some(orch));
     drop(slot);
-    guard.compaction = myriad_core::compaction::CompactionIndex::new();
     guard.store_snapshot(snapshot);
     Response::json("200 OK", json!({ "ok": true }))
 }
 
 async fn session_new(state: &Arc<Mutex<WebState>>) -> Response {
-    let mut guard = state.lock().await;
+    let guard = state.lock().await;
     let orchestrator = Arc::clone(&guard.orchestrator);
     let Ok(mut slot) = orchestrator.try_lock() else {
         return Response::json(
@@ -1076,28 +1488,57 @@ async fn session_new(state: &Arc<Mutex<WebState>>) -> Response {
     let Some(orch) = slot.as_mut() else {
         return Response::error("503 Service Unavailable", "no provider configured");
     };
-    let mut tree = match guard.store.new_session() {
+    let mut tree = match guard
+        .store
+        .new_session_in(guard.session_workspace.as_deref())
+    {
         Ok(tree) => tree,
         Err(error) => return Response::error("500 Internal Server Error", error.to_string()),
     };
     let active_agent = guard.active_agent_name();
-    if guard.vault_dir.is_none() {
-        let saved = SavedOrchConfig::load_default();
-        let _ = tree.update_meta(|m| {
-            m.orch_enabled = saved.enabled;
-            m.planner = saved.planner.clone();
-            m.executor = saved.executor.clone();
-            m.agent = Some(active_agent);
-        });
+    let saved = if guard.vault_dir.is_none() {
+        SavedOrchConfig::load_default()
     } else {
-        let _ = tree.update_meta(|m| m.agent = Some(active_agent));
+        SavedOrchConfig::default()
+    };
+    if let Err(error) = tree.update_meta(|m| {
+        m.orch_enabled = saved.enabled;
+        m.agent = Some(active_agent.clone());
+    }) {
+        return Response::error("500 Internal Server Error", error.to_string());
+    }
+    if let Err(error) = tree.flush_meta() {
+        return Response::error("500 Internal Server Error", error.to_string());
     }
     orch.replace_session(tree);
+    orch.set_enabled(saved.enabled);
+    if let Some(spec) = saved.planner.as_ref()
+        && let Ok(slot) = resolve_web_slot(
+            &guard.config,
+            guard.provider_config.as_ref(),
+            &guard.catalog,
+            &guard.resilience,
+            spec,
+        )
+    {
+        orch.set_planner(slot);
+    }
+    if let Some(spec) = saved.executor.as_ref()
+        && let Ok(slot) = resolve_web_slot(
+            &guard.config,
+            guard.provider_config.as_ref(),
+            &guard.catalog,
+            &guard.resilience,
+            spec,
+        )
+    {
+        orch.set_executor(slot);
+    }
+    let _ = orch.sync_session_meta(Some(&active_agent), None);
     rebind_session_swarm(&guard, orch);
     let snapshot = OrchSnapshot::of(Some(orch));
     let payload = session_payload(&guard, orch);
     drop(slot);
-    guard.compaction = myriad_core::compaction::CompactionIndex::new();
     guard.store_snapshot(snapshot);
     Response::json("200 OK", payload)
 }
@@ -1117,7 +1558,10 @@ async fn session_resume(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
             json!({ "error": "a turn is in progress", "busy": true }),
         );
     };
-    let tree = match guard.store.open(&session_id) {
+    let tree = match guard
+        .store
+        .open_for_workspace(&session_id, guard.session_workspace.as_deref())
+    {
         Ok(tree) => tree,
         Err(error) => return Response::error("404 Not Found", error.to_string()),
     };
@@ -1143,45 +1587,50 @@ async fn session_resume(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
         orch.agent_mut().set_system(sys);
     }
     orch.replace_session(tree);
-    if let Some(raw) = meta.planner.as_deref()
+    if let Some(spec) = meta.planner.as_ref()
         && let Ok(s) = resolve_web_slot(
             &guard.config,
             guard.provider_config.as_ref(),
             &guard.catalog,
             &guard.resilience,
-            raw,
+            spec,
         )
     {
         orch.set_planner(s);
     }
-    if let Some(raw) = meta.executor.as_deref()
+    if let Some(spec) = meta.executor.as_ref()
         && let Ok(s) = resolve_web_slot(
             &guard.config,
             guard.provider_config.as_ref(),
             &guard.catalog,
             &guard.resilience,
-            raw,
+            spec,
         )
     {
         orch.set_executor(s);
     }
     if !orch.is_enabled()
-        && let Some(raw) = meta.model.as_deref()
+        && let Some(spec) = meta.model.as_ref()
         && let Ok(s) = resolve_web_slot(
             &guard.config,
             guard.provider_config.as_ref(),
             &guard.catalog,
             &guard.resilience,
-            raw,
+            spec,
         )
     {
         orch.set_active_slot(s);
     }
+    apply_web_catalog_limits(
+        orch,
+        &guard.config,
+        guard.provider_config.as_ref(),
+        &guard.catalog,
+    );
     rebind_session_swarm(&guard, orch);
     let snapshot = OrchSnapshot::of(Some(orch));
     let mut response = session_payload(&guard, orch);
     drop(slot);
-    guard.compaction = myriad_core::compaction::CompactionIndex::new();
     guard.store_snapshot(snapshot.clone());
     if let Some(obj) = response.as_object_mut() {
         obj.insert("orch_enabled".into(), json!(snapshot.orch_enabled));
@@ -1240,7 +1689,10 @@ async fn session_rename(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
     let snapshot = OrchSnapshot::of(slot.as_ref());
     drop(slot);
     guard.store_snapshot(snapshot);
-    let list = guard.store.list().unwrap_or_default();
+    let list = guard
+        .store
+        .list_for_workspace(guard.session_workspace.as_deref())
+        .unwrap_or_default();
     Response::json(
         "200 OK",
         json!({ "ok": true, "summary": summary, "sessions": list }),
@@ -1253,7 +1705,7 @@ async fn session_delete(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
     if session_id.is_empty() {
         return Response::error("400 Bad Request", "session_id is required");
     }
-    let mut guard = state.lock().await;
+    let guard = state.lock().await;
     let orchestrator = Arc::clone(&guard.orchestrator);
     let Ok(mut slot) = orchestrator.try_lock() else {
         return Response::json(
@@ -1265,13 +1717,18 @@ async fn session_delete(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
         .as_ref()
         .map(|o| o.agent().session_id().to_string())
         .unwrap_or_default();
-    if session_id == active_id
-        && let Some(orch) = slot.as_mut()
-        && let Ok(tree) = guard.store.new_session()
-    {
-        orch.replace_session(tree);
-        rebind_session_swarm(&guard, orch);
-        guard.compaction = myriad_core::compaction::CompactionIndex::new();
+    if session_id == active_id {
+        let tree = match guard
+            .store
+            .new_session_in(guard.session_workspace.as_deref())
+        {
+            Ok(tree) => tree,
+            Err(error) => return Response::error("500 Internal Server Error", error.to_string()),
+        };
+        if let Some(orch) = slot.as_mut() {
+            orch.replace_session(tree);
+            rebind_session_swarm(&guard, orch);
+        }
     }
     let deleted = match guard.store.delete(&session_id) {
         Ok(deleted) => deleted,
@@ -1281,7 +1738,14 @@ async fn session_delete(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
     let payload = slot
         .as_ref()
         .map(|orch| session_payload(&guard, orch))
-        .unwrap_or_else(|| json!({ "sessions": guard.store.list().unwrap_or_default() }));
+        .unwrap_or_else(|| {
+            json!({
+                "sessions": guard
+                    .store
+                    .list_for_workspace(guard.session_workspace.as_deref())
+                    .unwrap_or_default()
+            })
+        });
     drop(slot);
     guard.store_snapshot(snapshot);
     Response::json(
@@ -1311,7 +1775,7 @@ async fn session_fork_clone(request: &Request, state: &Arc<Mutex<WebState>>) -> 
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let mut guard = state.lock().await;
+    let guard = state.lock().await;
     let orchestrator = Arc::clone(&guard.orchestrator);
     let Ok(mut slot) = orchestrator.try_lock() else {
         return Response::json(
@@ -1322,20 +1786,19 @@ async fn session_fork_clone(request: &Request, state: &Arc<Mutex<WebState>>) -> 
     let Some(orch) = slot.as_mut() else {
         return Response::error("503 Service Unavailable", "no provider configured");
     };
-    let forked = match guard.store.fork_clone(
-        orch.agent().session(),
-        node_id.as_deref(),
-        title.as_deref(),
-    ) {
-        Ok(tree) => tree,
-        Err(error) => return Response::error("400 Bad Request", error.to_string()),
-    };
+    let forked =
+        match guard
+            .store
+            .fork_clone(orch.agent().session(), node_id.as_deref(), title.as_deref())
+        {
+            Ok(tree) => tree,
+            Err(error) => return Response::error("400 Bad Request", error.to_string()),
+        };
     orch.replace_session(forked);
     rebind_session_swarm(&guard, orch);
     let snapshot = OrchSnapshot::of(Some(orch));
     let response = session_payload(&guard, orch);
     drop(slot);
-    guard.compaction = myriad_core::compaction::CompactionIndex::new();
     guard.store_snapshot(snapshot);
     Response::json("200 OK", response)
 }
@@ -1443,15 +1906,44 @@ fn session_payload(guard: &WebState, orch: &Orchestrator) -> Value {
         .map(|leaf| branch_payload(session, leaf, &active))
         .collect();
 
-    let sessions = guard.store.list().unwrap_or_default();
-    let transcript = history_to_transcript(&orch.agent().history());
+    let sessions = guard
+        .store
+        .list_for_workspace(guard.session_workspace.as_deref())
+        .unwrap_or_default();
+    let mut transcript = session_to_transcript(orch.agent().session());
+    attach_subagent_transcripts(&mut transcript, &guard.store, orch.agent().session_id());
     let turns = orch.agent().session().user_turns();
     let can_unrevert = orch.agent().can_unrevert();
+    let last_usage = turns
+        .iter()
+        .rev()
+        .find_map(|turn| session.checkpoint_for(&turn.node_id))
+        .and_then(|checkpoint| checkpoint.usage.as_ref())
+        .map(|usage| {
+            json!({
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+                "cache_read_tokens": usage.cache_read_tokens,
+                "cache_write_tokens": usage.cache_write_tokens,
+            })
+        });
 
+    let model_provider = orch
+        .active_slot()
+        .read()
+        .ok()
+        .and_then(|s| s.provider_name.clone());
     json!({
         "configured": true,
         "session_id": orch.agent().session_id(),
         "title": session.summary().title,
+        "model": orch.agent().model(),
+        "model_provider": model_provider,
+        "model_effort": orch.agent().reasoning_effort(),
+        "planner_provider": orch.planner_slot().provider_name,
+        "planner_effort": orch.planner_slot().reasoning_effort,
+        "executor_provider": orch.executor_slot().provider_name,
+        "executor_effort": orch.executor_slot().reasoning_effort,
         "cursor": session.cursor(),
         "nodes": nodes,
         "branches": branches,
@@ -1459,7 +1951,285 @@ fn session_payload(guard: &WebState, orch: &Orchestrator) -> Value {
         "transcript": transcript,
         "turns": turns,
         "can_unrevert": can_unrevert,
+        "last_usage": last_usage,
     })
+}
+
+/// Aggregate session-wide diff for the Web review panel.
+///
+/// Uses the Git shadow-tree snapshots recorded on each turn when available
+/// (baseline before the first turn vs. the current workspace) and falls back to
+/// the per-turn file backups otherwise, so non-Git workspaces still get a diff.
+async fn session_diff(state: &Arc<Mutex<WebState>>) -> Response {
+    let (workspace, session_id, turns, checkpoints) = {
+        let guard = state.lock().await;
+        let orchestrator = Arc::clone(&guard.orchestrator);
+        let workspace = guard.workspace.clone();
+        drop(guard);
+
+        let Ok(slot) = orchestrator.try_lock() else {
+            return Response::json(
+                "409 Conflict",
+                json!({ "error": "a turn is in progress", "busy": true }),
+            );
+        };
+        let Some(orch) = slot.as_ref() else {
+            return Response::error("503 Service Unavailable", "no provider configured");
+        };
+        let session = orch.agent().session();
+        let turns = session.user_turns();
+        let checkpoints: Vec<TurnCheckpoint> = turns
+            .iter()
+            .filter_map(|turn| session.checkpoint_for(&turn.node_id).cloned())
+            .collect();
+        (
+            workspace,
+            orch.agent().session_id().to_string(),
+            turns,
+            checkpoints,
+        )
+    };
+
+    let scratch = myriad_core::session::default_home().join("checkpoints");
+    let base_tree = checkpoints.iter().find_map(|c| c.git_tree.clone());
+    // Git capture/diff and backup reads are blocking filesystem work: keep
+    // them off the async runtime and never hold a lock across them. All
+    // state they need was cloned out of the locks above.
+    let base_tree_blocking = base_tree.clone();
+    let (head_tree, source, diff) = tokio::task::spawn_blocking(move || {
+        let head_tree = CheckpointStore::capture_git_tree(&workspace, &scratch);
+        let mut source = "checkpoint";
+        let mut diff = TreeDiff::default();
+        if let (Some(from), Some(to)) = (base_tree_blocking.as_deref(), head_tree.as_deref()) {
+            if from == to {
+                source = "git_tree";
+            } else if let Ok(tree) = CheckpointStore::diff_git_trees(&workspace, from, to) {
+                source = "git_tree";
+                diff = tree;
+            }
+        }
+        if source != "git_tree" {
+            diff = backup_diff(&workspace, &checkpoints);
+        }
+        (head_tree, source, diff)
+    })
+    .await
+    .unwrap_or((None, "checkpoint", TreeDiff::default()));
+
+    let added: usize = diff.files.iter().map(|file| file.added).sum();
+    let removed: usize = diff.files.iter().map(|file| file.removed).sum();
+    let stat = if diff.files.is_empty() {
+        "No session changes".to_string()
+    } else {
+        format!(
+            "{} file{} changed, +{added} \u{2212}{removed}",
+            diff.files.len(),
+            if diff.files.len() == 1 { "" } else { "s" }
+        )
+    };
+
+    Response::json(
+        "200 OK",
+        json!({
+            "session_id": session_id,
+            "source": source,
+            "base_tree": base_tree,
+            "head_tree": head_tree,
+            "stat": stat,
+            "files": diff.files,
+            "diff": diff.patch,
+            "turns": turns.len(),
+        }),
+    )
+}
+
+/// Largest backup/current file whose content is read into a session diff.
+const MAX_DIFF_READ_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A recorded relative path is only usable when every component is a plain
+/// name: no `..`, no `.`, no root/prefix, never absolute.
+fn valid_rel_path(rel: &str) -> bool {
+    use std::path::Component;
+    if rel.is_empty() {
+        return false;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut any = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => any = true,
+            _ => return false,
+        }
+    }
+    any
+}
+
+/// Checkpoint backups are only trusted below a checkpoints root: the global
+/// `~/.myriad/checkpoints` store root, or a workspace-local
+/// `.myriad/checkpoints` root. The backup must canonicalize (symlinks
+/// resolved) under one of them; anything else is rejected.
+fn backup_under_checkpoints_root(workspace: &Path, backup: &Path) -> bool {
+    if !backup.is_absolute() {
+        return false;
+    }
+    let Ok(canonical) = backup.canonicalize() else {
+        return false;
+    };
+    let roots = [
+        myriad_core::session::default_home().join("checkpoints"),
+        workspace.join(".myriad").join("checkpoints"),
+    ];
+    roots.iter().any(|root| {
+        root.canonicalize()
+            .map(|root| canonical.starts_with(root))
+            .unwrap_or(false)
+    })
+}
+
+enum CappedRead {
+    Text(String),
+    TooLarge,
+    Unreadable,
+}
+
+fn read_capped(path: &Path) -> CappedRead {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return CappedRead::Unreadable;
+    };
+    if metadata.len() > MAX_DIFF_READ_BYTES {
+        return CappedRead::TooLarge;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => CappedRead::Text(text),
+        Err(_) => CappedRead::Unreadable,
+    }
+}
+
+/// Added/removed line counts computed from the full texts. `text_diff`
+/// returns a render-truncated patch, so counting its `+`/`-` lines would
+/// undercount large diffs; count from the raw contents instead (LCS for
+/// modest inputs, multiset difference as the large-input fallback).
+fn count_line_changes(old: &str, new: &str) -> (usize, usize) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    if old_lines.len().saturating_mul(new_lines.len()) <= 400 * 400 {
+        let cols = new_lines.len() + 1;
+        let mut table = vec![0u32; (old_lines.len() + 1) * cols];
+        for i in (0..old_lines.len()).rev() {
+            for j in (0..new_lines.len()).rev() {
+                table[i * cols + j] = if old_lines[i] == new_lines[j] {
+                    table[(i + 1) * cols + j + 1] + 1
+                } else {
+                    table[(i + 1) * cols + j].max(table[i * cols + j + 1])
+                };
+            }
+        }
+        let common = table[0] as usize;
+        return (new_lines.len() - common, old_lines.len() - common);
+    }
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for line in &old_lines {
+        *counts.entry(line).or_default() += 1;
+    }
+    let mut common = 0usize;
+    for line in &new_lines {
+        if let Some(remaining) = counts.get_mut(line)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            common += 1;
+        }
+    }
+    (new_lines.len() - common, old_lines.len() - common)
+}
+
+/// Rebuild a session diff from per-turn file backups when no Git tree exists.
+fn backup_diff(workspace: &Path, checkpoints: &[TurnCheckpoint]) -> TreeDiff {
+    use std::collections::BTreeMap;
+
+    let mut originals: BTreeMap<String, Option<std::path::PathBuf>> = BTreeMap::new();
+    for checkpoint in checkpoints {
+        for file in &checkpoint.files {
+            originals
+                .entry(file.rel_path.clone())
+                .or_insert_with(|| file.backup.clone());
+        }
+    }
+
+    let mut diff = TreeDiff::default();
+    for (path, backup) in originals {
+        if !valid_rel_path(&path) {
+            continue;
+        }
+        if let Some(backup_path) = backup.as_ref()
+            && !backup_under_checkpoints_root(workspace, backup_path)
+        {
+            continue;
+        }
+        let abs = workspace.join(&path);
+        let old_exists = backup.as_ref().is_some_and(|path| path.is_file());
+        let new_exists = abs.is_file();
+        if !old_exists && !new_exists {
+            continue;
+        }
+        let status = match (old_exists, new_exists) {
+            (false, true) => "added",
+            (true, false) => "deleted",
+            _ => "modified",
+        };
+        let old = match backup.as_ref() {
+            Some(backup_path) => read_capped(backup_path),
+            None => CappedRead::Text(String::new()),
+        };
+        let new = if new_exists {
+            read_capped(&abs)
+        } else {
+            CappedRead::Text(String::new())
+        };
+        if matches!(old, CappedRead::TooLarge) || matches!(new, CappedRead::TooLarge) {
+            diff.patch.push_str(&format!(
+                "\\ {path}: content exceeds the 2 MiB diff limit; diff skipped\n"
+            ));
+            diff.files.push(FileDiffStat {
+                path,
+                added: 0,
+                removed: 0,
+                status: status.into(),
+            });
+            continue;
+        }
+        match (old, new) {
+            (CappedRead::Text(old), CappedRead::Text(new))
+                if old_exists && new_exists && old == new =>
+            {
+                continue;
+            }
+            (CappedRead::Text(old), CappedRead::Text(new)) => {
+                let patch = text_diff(&path, &old, &new);
+                let (added, removed) = count_line_changes(&old, &new);
+                diff.patch.push_str(&patch);
+                diff.files.push(FileDiffStat {
+                    path,
+                    added,
+                    removed,
+                    status: status.into(),
+                });
+            }
+            _ => {
+                // Binary or unreadable content still belongs in the review list.
+                diff.files.push(FileDiffStat {
+                    path,
+                    added: 0,
+                    removed: 0,
+                    status: status.into(),
+                });
+            }
+        }
+    }
+    diff
 }
 
 struct NodeView {
@@ -1546,7 +2316,9 @@ fn message_preview(message: &Message) -> String {
     let mut text = String::new();
     for block in &message.content {
         match block {
-            ContentBlock::Text(chunk) | ContentBlock::Thinking(chunk) => {
+            ContentBlock::Text(chunk)
+            | ContentBlock::Thinking(chunk)
+            | ContentBlock::ThinkingSigned { text: chunk, .. } => {
                 if !text.is_empty() {
                     text.push(' ');
                 }
@@ -1558,7 +2330,7 @@ fn message_preview(message: &Message) -> String {
                 }
                 text.push_str(&call.name);
             }
-            ContentBlock::ToolResult(_) => {}
+            ContentBlock::ToolResult(_) | ContentBlock::RedactedThinking { .. } => {}
         }
     }
     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1594,11 +2366,7 @@ async fn swarm_legacy(state: &Arc<Mutex<WebState>>) -> Response {
 }
 
 fn in_process_snapshot(state: &WebState, since: u64) -> Option<Value> {
-    let mon = state
-        .swarm_monitor
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())?;
+    let mon = state.swarm_monitor.lock().ok().and_then(|g| g.clone())?;
     let snap = mon.snapshot();
     if snap.workers.is_empty() && snap.board.is_empty() {
         return None;
@@ -1609,10 +2377,7 @@ fn in_process_snapshot(state: &WebState, since: u64) -> Option<Value> {
         .iter()
         .map(|w| {
             let status_str = w.status.as_str();
-            let prev = counts
-                .get(status_str)
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let prev = counts.get(status_str).and_then(Value::as_u64).unwrap_or(0);
             counts.insert(status_str.into(), json!(prev + 1));
             json!({
                 "id": w.id,
@@ -1687,7 +2452,10 @@ async fn swarm_task_add(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
     let client = daemon(state).await;
     daemon_response(
         client
-            .call("task.add", json!({ "id": id, "title": title, "deps": deps }))
+            .call(
+                "task.add",
+                json!({ "id": id, "title": title, "deps": deps }),
+            )
             .await,
     )
 }
@@ -1711,19 +2479,23 @@ async fn swarm_task_transition(
 }
 
 async fn worker_log(request: &Request, state: &Arc<Mutex<WebState>>, id: &str) -> Response {
-    let since = request.query_u64("since").unwrap_or(0) as usize;
+    let since = request.query_u64("since").unwrap_or(0);
     {
         let guard = state.lock().await;
         if let Some(mon) = guard.swarm_monitor.lock().ok().and_then(|g| g.clone()) {
             let snap = mon.snapshot();
             if let Some(worker) = snap.workers.into_iter().find(|w| w.id == id) {
-                let total = worker.log.len();
-                let slice: Vec<String> = worker.log.into_iter().skip(since).collect();
+                // `since` is a seq cursor; the snapshot's retained lines are
+                // the consecutive seqs ending at `log_cursor`.
+                let retained = worker.log.len() as u64;
+                let first_seq = worker.log_cursor + 1 - retained.min(worker.log_cursor + 1);
+                let skip = (since + 1).saturating_sub(first_seq) as usize;
+                let slice: Vec<String> = worker.log.into_iter().skip(skip).collect();
                 return Response::json(
                     "200 OK",
                     json!({
                         "lines": slice,
-                        "next": total,
+                        "next": worker.log_cursor,
                         "model": worker.model,
                         "paused": worker.paused,
                     }),
@@ -1842,14 +2614,15 @@ async fn optimize(state: &Arc<Mutex<WebState>>) -> Response {
     let slot = orchestrator.try_lock().ok();
     let orch = slot.as_ref().and_then(|slot| slot.as_ref());
 
-    let (guardrails, history) = match orch {
+    let (guardrails, compaction, folds) = match orch {
         Some(orch) => (
             json!({
                 "max_steps": orch.guardrails().max_steps,
                 "max_consecutive_failures": orch.guardrails().max_consecutive_failures,
                 "read_only_tools": orch.guardrails().read_only_tools,
             }),
-            orch.agent().history(),
+            orch.agent().compaction().status(&orch.agent().history()),
+            orch.agent().compaction().folds().to_vec(),
         ),
         None => (
             json!({
@@ -1857,6 +2630,7 @@ async fn optimize(state: &Arc<Mutex<WebState>>) -> Response {
                 "max_consecutive_failures": Guardrails::default().max_consecutive_failures,
                 "read_only_tools": Guardrails::default().read_only_tools,
             }),
+            CompactionIndex::new().status(&[]),
             Vec::new(),
         ),
     };
@@ -1881,8 +2655,8 @@ async fn optimize(state: &Arc<Mutex<WebState>>) -> Response {
             "tuning": guard.metrics.suggest_tuning(max_steps, max_failures),
             "friction": friction,
             "refine_prompt_patch": guard.friction.propose_profile_patch("", 1),
-            "compaction": guard.compaction.status(&history),
-            "folds": guard.compaction.folds(),
+            "compaction": compaction,
+            "folds": folds,
             "playbook": {
                 "active": guard.playbook.active(),
                 "versions": guard.playbook.entries().len(),
@@ -1902,27 +2676,49 @@ async fn compaction_fold(request: &Request, state: &Arc<Mutex<WebState>>) -> Res
         .unwrap_or("earlier context folded from the web hub")
         .to_string();
 
-    let mut guard = state.lock().await;
+    let guard = state.lock().await;
     let orchestrator = Arc::clone(&guard.orchestrator);
-    let Ok(slot) = orchestrator.try_lock() else {
+    let Ok(mut slot) = orchestrator.try_lock() else {
         return Response::json(
             "409 Conflict",
             json!({ "error": "a turn is in progress", "busy": true }),
         );
     };
-    let Some(orch) = slot.as_ref() else {
+    let Some(orch) = slot.as_mut() else {
         return Response::error("503 Service Unavailable", "no provider configured");
     };
     let history = orch.agent().history();
-    match guard.compaction.fold(&history, start, end, summary) {
-        Ok(fold_id) => Response::json(
-            "200 OK",
-            json!({
-                "fold_id": fold_id,
-                "compaction": guard.compaction.status(&history),
-                "folds": guard.compaction.folds(),
-            }),
-        ),
+    let Some((raw_start, raw_end)) =
+        orch.agent()
+            .compaction()
+            .projected_range_to_raw(history.len(), start, end)
+    else {
+        return Response::error(
+            "400 Bad Request",
+            format!(
+                "fold range {start}..={end} is outside the {} visible messages",
+                orch.agent().compaction().project(&history).len()
+            ),
+        );
+    };
+    match orch
+        .agent_mut()
+        .compaction_mut()
+        .fold(&history, raw_start, raw_end, summary)
+    {
+        Ok(fold_id) => {
+            if let Err(error) = orch.agent_mut().persist_compaction() {
+                return Response::error("500 Internal Server Error", error.to_string());
+            }
+            Response::json(
+                "200 OK",
+                json!({
+                    "fold_id": fold_id,
+                    "compaction": orch.agent().compaction().status(&history),
+                    "folds": orch.agent().compaction().folds(),
+                }),
+            )
+        }
         Err(error) => Response::error("400 Bad Request", error.to_string()),
     }
 }
@@ -1933,26 +2729,31 @@ async fn compaction_unfold(request: &Request, state: &Arc<Mutex<WebState>>) -> R
     if fold_id.is_empty() {
         return Response::error("400 Bad Request", "fold_id is required");
     }
-    let mut guard = state.lock().await;
+    let guard = state.lock().await;
     let orchestrator = Arc::clone(&guard.orchestrator);
-    let Ok(slot) = orchestrator.try_lock() else {
+    let Ok(mut slot) = orchestrator.try_lock() else {
         return Response::json(
             "409 Conflict",
             json!({ "error": "a turn is in progress", "busy": true }),
         );
     };
-    let history = slot
-        .as_ref()
-        .map(|orch| orch.agent().history())
-        .unwrap_or_default();
-    match guard.compaction.unfold(&fold_id) {
-        Ok(()) => Response::json(
-            "200 OK",
-            json!({
-                "compaction": guard.compaction.status(&history),
-                "folds": guard.compaction.folds(),
-            }),
-        ),
+    let Some(orch) = slot.as_mut() else {
+        return Response::error("503 Service Unavailable", "no provider configured");
+    };
+    let history = orch.agent().history();
+    match orch.agent_mut().compaction_mut().unfold(&fold_id) {
+        Ok(()) => {
+            if let Err(error) = orch.agent_mut().persist_compaction() {
+                return Response::error("500 Internal Server Error", error.to_string());
+            }
+            Response::json(
+                "200 OK",
+                json!({
+                    "compaction": orch.agent().compaction().status(&history),
+                    "folds": orch.agent().compaction().folds(),
+                }),
+            )
+        }
         Err(error) => Response::error("400 Bad Request", error.to_string()),
     }
 }

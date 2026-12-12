@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -71,11 +72,11 @@ pub(crate) fn extract_written_paths(patch: &str) -> Vec<String> {
     let mut paths = Vec::new();
     for hunk in hunks {
         let path = match hunk {
-            Hunk::AddFile { path, .. } => Some(path),
-            Hunk::UpdateFile {
+            Hunk::Add { path, .. } => Some(path),
+            Hunk::Update {
                 path, move_path, ..
             } => Some(move_path.unwrap_or(path)),
-            Hunk::DeleteFile { .. } => None,
+            Hunk::Delete { .. } => None,
         };
         if let Some(p) = path
             && seen.insert(p.clone())
@@ -88,14 +89,14 @@ pub(crate) fn extract_written_paths(patch: &str) -> Vec<String> {
 
 #[derive(Debug, PartialEq, Clone)]
 enum Hunk {
-    AddFile {
+    Add {
         path: String,
         contents: String,
     },
-    DeleteFile {
+    Delete {
         path: String,
     },
-    UpdateFile {
+    Update {
         path: String,
         move_path: Option<String>,
         chunks: Vec<UpdateChunk>,
@@ -169,7 +170,7 @@ fn parse_patch(patch: &str) -> Result<Vec<Hunk>, String> {
                 s.push('\n');
                 s
             };
-            hunks.push(Hunk::AddFile {
+            hunks.push(Hunk::Add {
                 path: path.to_string(),
                 contents,
             });
@@ -181,7 +182,7 @@ fn parse_patch(patch: &str) -> Result<Vec<Hunk>, String> {
                 ));
             }
             idx += 1;
-            hunks.push(Hunk::DeleteFile {
+            hunks.push(Hunk::Delete {
                 path: path.to_string(),
             });
         } else if let Some(path) = trimmed.strip_prefix(UPDATE_FILE_MARKER) {
@@ -305,7 +306,7 @@ fn parse_patch(patch: &str) -> Result<Vec<Hunk>, String> {
                 ));
             }
 
-            hunks.push(Hunk::UpdateFile {
+            hunks.push(Hunk::Update {
                 path: path.to_string(),
                 move_path,
                 chunks,
@@ -347,9 +348,9 @@ async fn load_staged<'a>(
     path: &PathBuf,
 ) -> Result<&'a StagedState, String> {
     if !staged.contains_key(path) {
-        let content = tokio::fs::read_to_string(path).await.map_err(|err| {
-            format!("cannot read `{}`: {err}", ctx.display(path))
-        })?;
+        let content = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|err| format!("cannot read `{}`: {err}", ctx.display(path)))?;
         staged.insert(path.clone(), StagedState::Present(content));
     }
     Ok(staged.get(path).expect("inserted above"))
@@ -363,18 +364,15 @@ async fn apply_hunks(ctx: &ToolContext, hunks: &[Hunk]) -> Result<String, String
 
     for hunk in hunks {
         match hunk {
-            Hunk::AddFile { path, contents } => {
+            Hunk::Add { path, contents } => {
                 let resolved = ctx.resolve(path).map_err(|e| e.to_string())?;
-                if tokio::fs::try_exists(&resolved)
-                    .await
-                    .unwrap_or(false)
-                {
+                if tokio::fs::try_exists(&resolved).await.unwrap_or(false) {
                     existing_on_disk.insert(resolved.clone());
                 }
                 staged.insert(resolved.clone(), StagedState::Present(contents.clone()));
                 operations.push(format!("A {}", ctx.display(&resolved)));
             }
-            Hunk::DeleteFile { path } => {
+            Hunk::Delete { path } => {
                 let resolved = ctx.resolve(path).map_err(|e| e.to_string())?;
                 if !staged.contains_key(&resolved) {
                     let meta = tokio::fs::metadata(&resolved).await.map_err(|err| {
@@ -396,7 +394,7 @@ async fn apply_hunks(ctx: &ToolContext, hunks: &[Hunk]) -> Result<String, String
                 staged.insert(resolved.clone(), StagedState::Deleted);
                 operations.push(format!("D {}", ctx.display(&resolved)));
             }
-            Hunk::UpdateFile {
+            Hunk::Update {
                 path,
                 move_path,
                 chunks,
@@ -410,9 +408,7 @@ async fn apply_hunks(ctx: &ToolContext, hunks: &[Hunk]) -> Result<String, String
                 if !staged.contains_key(&src) {
                     existing_on_disk.insert(src.clone());
                 }
-                if dest != src
-                    && tokio::fs::try_exists(&dest).await.unwrap_or(false)
-                {
+                if dest != src && tokio::fs::try_exists(&dest).await.unwrap_or(false) {
                     existing_on_disk.insert(dest.clone());
                 }
 
@@ -435,11 +431,7 @@ async fn apply_hunks(ctx: &ToolContext, hunks: &[Hunk]) -> Result<String, String
                 if dest != src {
                     staged.insert(src.clone(), StagedState::Deleted);
                     staged.insert(dest.clone(), StagedState::Present(updated_text));
-                    operations.push(format!(
-                        "R {} -> {}",
-                        ctx.display(&src),
-                        ctx.display(&dest)
-                    ));
+                    operations.push(format!("R {} -> {}", ctx.display(&src), ctx.display(&dest)));
                 } else {
                     staged.insert(src.clone(), StagedState::Present(updated_text));
                     operations.push(format!("M {}", ctx.display(&src)));
@@ -448,41 +440,127 @@ async fn apply_hunks(ctx: &ToolContext, hunks: &[Hunk]) -> Result<String, String
         }
     }
 
-    // Phase 2: Save checkpoints for all pre-existing affected files, then commit writes/deletes.
+    // Phase 2: Save checkpoints for all pre-existing affected files, then
+    // commit atomically: write every payload to a temp file beside its
+    // target first (any failure leaves the workspace untouched), rename
+    // all into place, and only then delete. A mid-rename failure rolls the
+    // already-renamed files back from their checkpoints.
     let mut checkpoint_count = 0usize;
+    let mut backups: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
     for path in &existing_on_disk {
         if let Some(StagedState::Present(_) | StagedState::Deleted) = staged.get(path) {
             match ctx.checkpoints().save(path) {
-                Ok(Some(_)) => checkpoint_count += 1,
-                Ok(None) => {}
-                Err(err) => return Err(format!("checkpoint failed for `{}`: {err}", ctx.display(path))),
+                Ok(saved) => {
+                    if saved.is_some() {
+                        checkpoint_count += 1;
+                    }
+                    backups.insert(path.clone(), saved);
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "checkpoint failed for `{}`: {err}",
+                        ctx.display(path)
+                    ));
+                }
             }
         }
     }
 
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut temps: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (path, state) in &staged {
-        match state {
-            StagedState::Present(contents) => {
-                if let Some(parent) = path.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                        format!("cannot create `{}`: {err}", parent.display())
-                    })?;
-                }
-                tokio::fs::write(path, contents).await.map_err(|err| {
-                    format!("cannot write `{}`: {err}", ctx.display(path))
-                })?;
-            }
-            StagedState::Deleted => {
-                if tokio::fs::try_exists(path).await.unwrap_or(false) {
-                    tokio::fs::remove_file(path).await.map_err(|err| {
-                        format!("cannot delete `{}`: {err}", ctx.display(path))
-                    })?;
+        if let StagedState::Present(contents) = state {
+            if let Some(parent) = path.parent() {
+                if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                    for (_, temp) in &temps {
+                        let _ = tokio::fs::remove_file(temp).await;
+                    }
+                    return Err(format!("cannot create `{}`: {err}", parent.display()));
                 }
             }
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let temp = path.with_extension(format!("myriad-tmp-{}-{seq}", std::process::id()));
+            if let Err(err) = tokio::fs::write(&temp, contents).await {
+                for (_, temp) in &temps {
+                    let _ = tokio::fs::remove_file(temp).await;
+                }
+                return Err(format!("cannot write `{}`: {err}", ctx.display(path)));
+            }
+            if let Ok(metadata) = tokio::fs::metadata(path).await
+                && let Err(err) = tokio::fs::set_permissions(&temp, metadata.permissions()).await
+            {
+                let _ = tokio::fs::remove_file(&temp).await;
+                for (_, temp) in &temps {
+                    let _ = tokio::fs::remove_file(temp).await;
+                }
+                return Err(format!(
+                    "cannot preserve permissions for `{}`: {err}",
+                    ctx.display(path)
+                ));
+            }
+            temps.push((path.clone(), temp));
         }
     }
 
-    let mut out = format!("Success. Updated the following files:\n{}", operations.join("\n"));
+    let mut renamed: Vec<PathBuf> = Vec::new();
+    for (target, temp) in &temps {
+        if let Err(err) = tokio::fs::rename(temp, target).await {
+            // Roll back targets already renamed in this batch.
+            for done in &renamed {
+                match backups.get(done) {
+                    Some(Some(backup)) => {
+                        let _ = tokio::fs::copy(backup, done).await;
+                    }
+                    _ => {
+                        let _ = tokio::fs::remove_file(done).await;
+                    }
+                }
+            }
+            for (_, temp) in &temps {
+                let _ = tokio::fs::remove_file(temp).await;
+            }
+            return Err(format!(
+                "cannot write `{}`: {err} (rolled back {})",
+                ctx.display(target),
+                renamed.len()
+            ));
+        }
+        renamed.push(target.clone());
+    }
+
+    let mut deleted: Vec<PathBuf> = Vec::new();
+    for (path, state) in &staged {
+        if matches!(state, StagedState::Deleted)
+            && tokio::fs::try_exists(path).await.unwrap_or(false)
+        {
+            if let Err(err) = tokio::fs::remove_file(path).await {
+                // Renames have already committed at this point. Restore both
+                // renamed targets and deletes completed earlier in this pass.
+                for done in renamed.iter().chain(deleted.iter()) {
+                    match backups.get(done) {
+                        Some(Some(backup)) => {
+                            let _ = tokio::fs::copy(backup, done).await;
+                        }
+                        _ => {
+                            let _ = tokio::fs::remove_file(done).await;
+                        }
+                    }
+                }
+                return Err(format!(
+                    "cannot delete `{}`: {err} (rolled back {} renamed, {} deleted files)",
+                    ctx.display(path),
+                    renamed.len(),
+                    deleted.len()
+                ));
+            }
+            deleted.push(path.clone());
+        }
+    }
+
+    let mut out = format!(
+        "Success. Updated the following files:\n{}",
+        operations.join("\n")
+    );
     if checkpoint_count > 0 {
         out.push_str(&format!("\n({checkpoint_count} checkpoint(s) saved)"));
     }
@@ -510,12 +588,9 @@ fn apply_chunks(
 
     for chunk in chunks {
         if let Some(ctx_line) = &chunk.change_context {
-            if let Some(idx) = seek_sequence(
-                &lines,
-                std::slice::from_ref(ctx_line),
-                line_index,
-                false,
-            ) {
+            if let Some(idx) =
+                seek_sequence(&lines, std::slice::from_ref(ctx_line), line_index, false)
+            {
                 line_index = idx + 1;
             } else {
                 return Err(format!(
@@ -525,7 +600,15 @@ fn apply_chunks(
         }
 
         if chunk.old_lines.is_empty() {
-            replacements.push((lines.len(), 0, chunk.new_lines.clone()));
+            // Pure-insertion chunk: land at the chunk cursor (right after
+            // `change_context` when given), NOT silently at EOF. Only an
+            // explicit end-of-file chunk appends.
+            let at = if chunk.is_end_of_file {
+                lines.len()
+            } else {
+                line_index.min(lines.len())
+            };
+            replacements.push((at, 0, chunk.new_lines.clone()));
             continue;
         }
 
@@ -607,37 +690,42 @@ fn seek_from(lines: &[String], pattern: &[String], search_start: usize) -> Optio
         }
     }
 
-    // 2. Trailing whitespace trimmed
-    for i in search_start..=last_start {
-        if pattern
-            .iter()
-            .enumerate()
-            .all(|(p, pat)| lines[i + p].trim_end() == pat.trim_end())
-        {
-            return Some(i);
+    // Passes 2-4 are deliberately fuzzy: a short pattern (`}`) matches
+    // everywhere under trimming. Only accept a fuzzy hit when it is unique
+    // in the search window — an ambiguous fuzzy match is reported as not
+    // found rather than silently editing the first look-alike region.
+    let unique_match = |matches_line: &dyn Fn(&str, &str) -> bool| -> Option<usize> {
+        let mut found: Option<usize> = None;
+        for i in search_start..=last_start {
+            if pattern
+                .iter()
+                .enumerate()
+                .all(|(p, pat)| matches_line(&lines[i + p], pat))
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(i);
+            }
         }
+        found
+    };
+
+    // 2. Trailing whitespace trimmed
+    if let Some(pos) = unique_match(&|line: &str, pat: &str| line.trim_end() == pat.trim_end()) {
+        return Some(pos);
     }
 
     // 3. Both sides trimmed
-    for i in search_start..=last_start {
-        if pattern
-            .iter()
-            .enumerate()
-            .all(|(p, pat)| lines[i + p].trim() == pat.trim())
-        {
-            return Some(i);
-        }
+    if let Some(pos) = unique_match(&|line: &str, pat: &str| line.trim() == pat.trim()) {
+        return Some(pos);
     }
 
     // 4. Unicode punctuation normalised + trimmed
-    for i in search_start..=last_start {
-        if pattern
-            .iter()
-            .enumerate()
-            .all(|(p, pat)| normalise_unicode(&lines[i + p]) == normalise_unicode(pat))
-        {
-            return Some(i);
-        }
+    if let Some(pos) =
+        unique_match(&|line: &str, pat: &str| normalise_unicode(line) == normalise_unicode(pat))
+    {
+        return Some(pos);
     }
 
     None
@@ -670,7 +758,10 @@ mod tests {
     #[test]
     fn seek_sequence_handles_exact_ws_unicode_and_eof() {
         let lines = to_vec(&["alpha", "  beta  ", "gamma — delta", "tail"]);
-        assert_eq!(seek_sequence(&lines, &to_vec(&["alpha"]), 0, false), Some(0));
+        assert_eq!(
+            seek_sequence(&lines, &to_vec(&["alpha"]), 0, false),
+            Some(0)
+        );
         assert_eq!(seek_sequence(&lines, &to_vec(&["beta"]), 0, false), Some(1));
         assert_eq!(
             seek_sequence(&lines, &to_vec(&["gamma - delta"]), 0, false),
@@ -681,6 +772,37 @@ mod tests {
             seek_sequence(&lines, &to_vec(&["a", "b", "c", "d", "e"]), 0, false),
             None
         );
+    }
+
+    #[test]
+    fn insert_only_chunk_lands_after_its_context_not_eof() {
+        let chunks = vec![UpdateChunk {
+            change_context: Some("alpha".into()),
+            old_lines: vec![],
+            new_lines: vec!["inserted".into()],
+            is_end_of_file: false,
+        }];
+        let out = apply_chunks("alpha\nbeta\ngamma\n", "f.txt", &chunks).unwrap();
+        assert_eq!(out, "alpha\ninserted\nbeta\ngamma\n");
+
+        // Explicit EOF chunks still append.
+        let chunks = vec![UpdateChunk {
+            change_context: None,
+            old_lines: vec![],
+            new_lines: vec!["tail".into()],
+            is_end_of_file: true,
+        }];
+        let out = apply_chunks("alpha\nbeta\n", "f.txt", &chunks).unwrap();
+        assert_eq!(out, "alpha\nbeta\ntail\n");
+    }
+
+    #[test]
+    fn fuzzy_match_rejects_ambiguous_single_line_pattern() {
+        // Trimmed '}' matches two regions: fuzzy passes must not pick one.
+        let lines = to_vec(&["fn a() {", "}", "fn b() {", "}"]);
+        assert_eq!(seek_sequence(&lines, &to_vec(&[" } "]), 0, false), None);
+        // Exact match still resolves to the first occurrence.
+        assert_eq!(seek_sequence(&lines, &to_vec(&["}"]), 0, false), Some(1));
     }
 
     #[test]
@@ -706,14 +828,14 @@ EOF";
         assert_eq!(hunks.len(), 3);
         assert!(matches!(
             &hunks[0],
-            Hunk::AddFile { path, contents } if path == "new.txt" && contents == "hello\nworld\n"
+            Hunk::Add { path, contents } if path == "new.txt" && contents == "hello\nworld\n"
         ));
         assert!(matches!(
             &hunks[1],
-            Hunk::UpdateFile { path, move_path: Some(m), chunks }
+            Hunk::Update { path, move_path: Some(m), chunks }
                 if path == "old.txt" && m == "renamed.txt" && chunks.len() == 1 && chunks[0].is_end_of_file
         ));
-        assert!(matches!(&hunks[2], Hunk::DeleteFile { path } if path == "dead.txt"));
+        assert!(matches!(&hunks[2], Hunk::Delete { path } if path == "dead.txt"));
     }
 
     #[test]

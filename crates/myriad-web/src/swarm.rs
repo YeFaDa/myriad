@@ -5,6 +5,7 @@
 //! reported as data (`connected: false`) instead of an HTTP error.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -156,7 +157,7 @@ impl DaemonClient {
     }
 
     /// Worker log slice plus its live model / pause state.
-    pub async fn worker_log(&self, task_id: &str, since: usize) -> Result<Value, DaemonError> {
+    pub async fn worker_log(&self, task_id: &str, since: u64) -> Result<Value, DaemonError> {
         let result = self
             .call("swarm.log", json!({ "task_id": task_id, "since": since }))
             .await?;
@@ -165,7 +166,10 @@ impl DaemonClient {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let next = since + lines.len();
+        let next = result
+            .get("cursor")
+            .and_then(Value::as_u64)
+            .unwrap_or(since + lines.len() as u64);
         Ok(json!({
             "task_id": task_id,
             "lines": lines,
@@ -260,12 +264,32 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn subagent_continue(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        subagent_id: &str,
+        task: &str,
+    ) -> Result<Value, DaemonError> {
+        self.call(
+            "session.subagent.continue",
+            json!({
+                "workspace": workspace.display().to_string(),
+                "session_id": session_id,
+                "subagent_id": subagent_id,
+                "task": task,
+            }),
+        )
+        .await
+    }
+
     /// Subscribe to live `TurnEvent` JSON frames from `myriadd` (`session.subscribe`).
     pub async fn subscribe_session(
         &self,
         session_id: &str,
         since: usize,
         sender: tokio::sync::mpsc::UnboundedSender<String>,
+        event_bus: Option<Arc<crate::EventBus>>,
     ) -> Result<(), DaemonError> {
         let stream = UnixStream::connect(&self.socket)
             .await
@@ -310,6 +334,19 @@ impl DaemonClient {
             if value.get("method").and_then(Value::as_str) == Some("session.event")
                 && let Some(event) = value.pointer("/params/event")
             {
+                if let Some(bus) = &event_bus {
+                    bus.emit(
+                        "foreground_turn",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "event": event,
+                        }),
+                    );
+                }
+                let mut event = event.clone();
+                if let Some(seq) = value.pointer("/params/seq") {
+                    event["daemon_seq"] = seq.clone();
+                }
                 let frame = format!("data: {event}\n\n");
                 if sender.send(frame).is_err() {
                     break;

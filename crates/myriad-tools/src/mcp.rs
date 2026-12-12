@@ -159,61 +159,6 @@ impl McpClient {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Write a tiny MCP server and return its path.
-    fn mock_server(dir: &std::path::Path) -> std::path::PathBuf {
-        let path = dir.join("mock_mcp.py");
-        std::fs::write(
-            &path,
-            r#"
-import sys, json
-for line in sys.stdin:
-    msg = json.loads(line)
-    method, mid = msg.get("method"), msg.get("id")
-    if method == "initialize":
-        result = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "mock", "version": "0"}}
-    elif method == "tools/list":
-        result = {"tools": [{"name": "echo", "description": "echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}
-    elif method == "tools/call":
-        result = {"content": [{"type": "text", "text": msg["params"]["arguments"].get("text", "")}]}
-    else:
-        result = {}
-    if mid is not None:
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
-"#,
-        )
-        .unwrap();
-        path
-    }
-
-    #[tokio::test]
-    async fn speaks_mcp_lifecycle() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = mock_server(dir.path());
-        let mut client = McpClient::spawn("python3", &[script.to_str().unwrap()])
-            .await
-            .unwrap();
-
-        let info = client.initialize().await.unwrap();
-        assert_eq!(info["serverInfo"]["name"], "mock");
-
-        let tools = client.list_tools().await.unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "echo");
-        assert_eq!(tools[0].input_schema["type"], "object");
-
-        let result = client
-            .call_tool("echo", json!({"text": "hi"}))
-            .await
-            .unwrap();
-        assert_eq!(result["content"][0]["text"], "hi");
-        client.shutdown().await.unwrap();
-    }
-}
-
 /// Adapts one MCP tool into the native [`Tool`] interface.
 pub struct McpToolAdapter {
     tool: McpTool,
@@ -276,4 +221,59 @@ pub async fn register_mcp_tools(
         registry.push(Box::new(McpToolAdapter::new(tool, client.clone())));
     }
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Write a tiny MCP server and return its path.
+    fn mock_server(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("mock_mcp.py");
+        std::fs::write(
+            &path,
+            r#"
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, mid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "mock", "version": "0"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "echo", "description": "echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": msg["params"]["arguments"].get("text", "")}]}
+    else:
+        result = {}
+    if mid is not None:
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+"#,
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn speaks_mcp_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = mock_server(dir.path());
+        let mut client = McpClient::spawn("python3", &[script.to_str().unwrap()])
+            .await
+            .unwrap();
+
+        let info = client.initialize().await.unwrap();
+        assert_eq!(info["serverInfo"]["name"], "mock");
+
+        let tools = client.list_tools().await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
+        assert_eq!(tools[0].input_schema["type"], "object");
+
+        let result = client
+            .call_tool("echo", json!({"text": "hi"}))
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "hi");
+        client.shutdown().await.unwrap();
+    }
 }

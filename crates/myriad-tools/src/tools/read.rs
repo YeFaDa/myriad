@@ -2,12 +2,14 @@
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 
 use crate::context::ToolContext;
 use crate::registry::{Tool, ToolResult, ToolSpec};
 
 const DEFAULT_LIMIT: usize = 2000;
 const MAX_LINE_LEN: usize = 2000;
+const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct Read;
 
@@ -34,16 +36,30 @@ impl Tool for Read {
         let Some(path) = input.get("path").and_then(Value::as_str) else {
             return ToolResult::error("missing `path`");
         };
-        let path = match ctx.resolve(path) {
+        let path = match ctx.resolve_read(path) {
             Ok(path) => path,
             Err(error) => return ToolResult::error(error.to_string()),
         };
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
+        // Single open + capped read: a metadata-then-read sequence races a
+        // concurrently growing file past the size limit (whole file into
+        // memory). Reading at most MAX+1 bytes from the opened handle makes
+        // the limit hold regardless of what happens after the open.
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
             Err(error) => {
                 return ToolResult::error(format!("cannot read `{}`: {error}", ctx.display(&path)));
             }
         };
+        let mut bytes = Vec::new();
+        if let Err(error) = file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes).await {
+            return ToolResult::error(format!("cannot read `{}`: {error}", ctx.display(&path)));
+        }
+        if bytes.len() as u64 > MAX_READ_BYTES {
+            return ToolResult::error(format!(
+                "cannot read `{}`: file exceeds the 16 MiB read limit",
+                ctx.display(&path)
+            ));
+        }
         let text = String::from_utf8_lossy(&bytes);
         let offset = input
             .get("offset")
@@ -64,12 +80,20 @@ impl Tool for Read {
                 lines.len()
             ));
         }
-        let end = (offset - 1 + limit).min(lines.len());
+        // Saturating arithmetic: a hostile limit (u64::MAX) must not wrap
+        // `end` below `offset - 1` and panic the slice.
+        let end = (offset - 1).saturating_add(limit).min(lines.len());
         let mut out = String::new();
         for (index, line) in lines[offset - 1..end].iter().enumerate() {
             let number = offset + index;
             if line.len() > MAX_LINE_LEN {
-                out.push_str(&format!("{number:>6}\t{}\u{2026}\n", &line[..MAX_LINE_LEN]));
+                // Cut on a char boundary: byte 2000 can land inside a
+                // multi-byte character.
+                let mut cut = MAX_LINE_LEN;
+                while cut > 0 && !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&format!("{number:>6}\t{}\u{2026}\n", &line[..cut]));
             } else {
                 out.push_str(&format!("{number:>6}\t{line}\n"));
             }
@@ -82,5 +106,24 @@ impl Tool for Read {
             ));
         }
         ToolResult::ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hostile_limit_and_multibyte_line_do_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1000 × 3-byte '€' = 3000 bytes; the 2000-byte cut lands inside a
+        // char. limit = u64::MAX must saturate instead of wrapping `end`.
+        std::fs::write(dir.path().join("multi.txt"), "\u{20ac}".repeat(1000)).unwrap();
+        let ctx = ToolContext::new(dir.path());
+        let result = Read
+            .run(&ctx, json!({ "path": "multi.txt", "limit": u64::MAX }))
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains('\u{2026}'), "{}", result.content);
     }
 }

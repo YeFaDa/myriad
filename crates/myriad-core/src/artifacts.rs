@@ -1,8 +1,8 @@
 //! External storage for oversized tool output.
 //!
-//! Large results are written into the workspace (`.myriad/artifacts`) and the
-//! conversation keeps a short preview plus the path, so the model can `Read`
-//! the full output on demand without blowing up the context window.
+//! Large results are written into the global data directory (`~/.myriad/artifacts`)
+//! and the conversation keeps a short preview plus the path, so the model can
+//! `Read` the full output on demand without blowing up the context window.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

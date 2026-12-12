@@ -50,7 +50,11 @@ async fn serves_the_shell_over_http() {
     assert!(response.contains("Content-Type: text/html"));
     assert!(body_of(&response).contains("Myriad Hub"));
 
-    let response = raw(port, "GET /assets/app.css HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    let response = raw(
+        port,
+        "GET /assets/app.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
     assert!(response.starts_with("HTTP/1.1 200 OK"));
     assert!(response.contains("text/css"));
 
@@ -76,7 +80,10 @@ async fn streams_sse_frames_over_http() {
     let response = raw(port, &request).await;
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
     assert!(response.contains("Content-Type: text/event-stream"));
-    assert!(!response.contains("Content-Length"), "SSE must not be length-delimited");
+    assert!(
+        !response.contains("Content-Length"),
+        "SSE must not be length-delimited"
+    );
 
     let frames: Vec<Value> = body_of(&response)
         .split("\n\n")
@@ -85,5 +92,10 @@ async fn streams_sse_frames_over_http() {
         .collect();
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(frames[0]["type"], "error");
-    assert!(frames[0]["message"].as_str().unwrap().contains("no provider"));
+    assert!(
+        frames[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no provider")
+    );
 }

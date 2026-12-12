@@ -19,6 +19,12 @@ pub enum ContentBlock {
     Text(String),
     /// Model reasoning (DeepSeek `reasoning_content`, Anthropic thinking).
     Thinking(String),
+    /// Anthropic thinking block with its provider signature (required to
+    /// round-trip thinking blocks verbatim on tool-use turns).
+    ThinkingSigned { text: String, signature: String },
+    /// Anthropic redacted thinking block: opaque encrypted `data` that must
+    /// be returned verbatim on the next turn (no plaintext to show).
+    RedactedThinking { data: String },
     /// A request from the model to run a tool.
     ToolCall(ToolCall),
     /// The output of a previously requested tool.
@@ -56,15 +62,40 @@ pub struct ToolSpec {
 }
 
 /// Token accounting reported by a provider.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Prompt tokens served from the provider's cache.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to the provider's cache.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
 }
 
 impl Usage {
     pub fn total(&self) -> u64 {
-        self.input_tokens + self.output_tokens
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// Prompt cache hit rate (`read / input`) when the provider reported any
+    /// cache activity.
+    ///
+    /// Invariant: `input_tokens` is the total prompt size including cache
+    /// reads (and writes) — i.e. cache reads, cache writes, and uncached
+    /// input. Adapters normalize provider counters into this shape (the
+    /// Anthropic adapter sums its disjoint counters) so the formula is
+    /// provider-independent. If a caller violates the invariant
+    /// (`cache_read_tokens > input_tokens`), the rate is clamped to `1.0`
+    /// via `.max()` rather than exceeding 1.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let hit = self.cache_read_tokens;
+        if hit == 0 && self.cache_write_tokens == 0 {
+            return None;
+        }
+        let total = self.input_tokens.max(hit);
+        (total > 0).then(|| hit as f64 / total as f64)
     }
 }
 
@@ -85,6 +116,22 @@ pub enum StreamEvent {
     },
     ThinkingDelta {
         text: String,
+    },
+    /// Anthropic `signature_delta` for the open thinking block.
+    ThinkingSignature {
+        signature: String,
+    },
+    /// Complete block for history, not an additional display delta. Unsigned
+    /// reasoning uses an empty signature. Anthropic signatures must remain
+    /// paired with the exact text of their individual blocks.
+    ThinkingBlockComplete {
+        text: String,
+        signature: String,
+    },
+    /// Anthropic `redacted_thinking` block started; `data` must round-trip
+    /// verbatim on the next request.
+    RedactedThinking {
+        data: String,
     },
     ToolCallStart {
         id: String,
@@ -131,6 +178,13 @@ enum ContentBlockRepr {
     Thinking {
         text: String,
     },
+    ThinkingSigned {
+        text: String,
+        signature: String,
+    },
+    RedactedThinking {
+        data: String,
+    },
     ToolCall {
         id: String,
         name: String,
@@ -148,6 +202,13 @@ impl From<&ContentBlock> for ContentBlockRepr {
         match block {
             ContentBlock::Text(text) => Self::Text { text: text.clone() },
             ContentBlock::Thinking(text) => Self::Thinking { text: text.clone() },
+            ContentBlock::ThinkingSigned { text, signature } => Self::ThinkingSigned {
+                text: text.clone(),
+                signature: signature.clone(),
+            },
+            ContentBlock::RedactedThinking { data } => {
+                Self::RedactedThinking { data: data.clone() }
+            }
             ContentBlock::ToolCall(call) => Self::ToolCall {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -167,6 +228,10 @@ impl From<ContentBlockRepr> for ContentBlock {
         match repr {
             ContentBlockRepr::Text { text } => Self::Text(text),
             ContentBlockRepr::Thinking { text } => Self::Thinking(text),
+            ContentBlockRepr::ThinkingSigned { text, signature } => {
+                ContentBlock::ThinkingSigned { text, signature }
+            }
+            ContentBlockRepr::RedactedThinking { data } => ContentBlock::RedactedThinking { data },
             ContentBlockRepr::ToolCall {
                 id,
                 name,
@@ -224,5 +289,55 @@ mod tests {
         let json = serde_json::to_string(&message).unwrap();
         let back: Message = serde_json::from_str(&json).unwrap();
         assert_eq!(message, back);
+    }
+
+    #[test]
+    fn usage_cache_fields_default_and_roundtrip() {
+        let back: Usage = serde_json::from_str(r#"{"input_tokens":10,"output_tokens":2}"#).unwrap();
+        assert_eq!(back.cache_read_tokens, 0);
+        assert_eq!(back.cache_write_tokens, 0);
+
+        let usage = Usage {
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_read_tokens: 6,
+            cache_write_tokens: 2,
+        };
+        let json = serde_json::to_string(&usage).unwrap();
+        assert_eq!(serde_json::from_str::<Usage>(&json).unwrap(), usage);
+    }
+
+    #[test]
+    fn cache_hit_rate_counts_reads_as_hits_and_uncached_or_written_as_misses() {
+        assert_eq!(Usage::default().cache_hit_rate(), None);
+        // OpenAI style: input includes cached tokens.
+        let usage = Usage {
+            input_tokens: 10,
+            cache_read_tokens: 4,
+            ..Usage::default()
+        };
+        assert_eq!(usage.cache_hit_rate(), Some(0.4));
+        // Total prompt includes reads and writes, so 6 hits out of 10.
+        let usage = Usage {
+            input_tokens: 10,
+            cache_read_tokens: 6,
+            cache_write_tokens: 2,
+            ..Usage::default()
+        };
+        assert_eq!(usage.cache_hit_rate(), Some(0.6));
+        // cache_read > input (invariant violated) clamps to 1.0, never above.
+        let usage = Usage {
+            input_tokens: 4,
+            cache_read_tokens: 10,
+            ..Usage::default()
+        };
+        assert_eq!(usage.cache_hit_rate(), Some(1.0));
+        // total() saturates instead of overflowing.
+        let usage = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: 1,
+            ..Usage::default()
+        };
+        assert_eq!(usage.total(), u64::MAX);
     }
 }

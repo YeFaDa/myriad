@@ -17,7 +17,9 @@ pub mod worktree;
 
 pub use agent_worker::AgentWorker;
 pub use board::{Board, BoardEvent};
-pub use cyber::{Finding, Refutation, Severity, Verification, build_audit_graph, surviving_findings};
+pub use cyber::{
+    Finding, Refutation, Severity, Verification, build_audit_graph, surviving_findings,
+};
 pub use mailbox::{Envelope, Mailbox, MessageKind};
 pub use playbook::{PlaybookEntry, PlaybookStore, TrajectoryRecord};
 pub use runtime::{SwarmRuntime, WorkerContext};

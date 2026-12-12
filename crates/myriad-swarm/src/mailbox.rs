@@ -41,6 +41,12 @@ impl Mailbox {
     }
 
     /// Create (or replace) the inbox for `worker`.
+    ///
+    /// The inbox is unbounded on purpose: workers drain their mailbox only
+    /// between turns, so a bounded channel silently dropped steers issued
+    /// during a long turn (`try_send` on a full queue returned 0, which
+    /// callers misread as "no such worker"). Senders are the local lead
+    /// only, so the queue is bounded in practice by steer count per turn.
     pub fn register(&self, worker: &str) -> UnboundedReceiver<Envelope> {
         let (tx, rx) = unbounded_channel();
         self.inboxes.lock().unwrap().insert(worker.to_string(), tx);

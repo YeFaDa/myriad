@@ -89,8 +89,18 @@ impl Default for SystemPrompt {
     }
 }
 
+/// A profile/role name must be a simple file stem: non-empty, with no path
+/// separators or parent-directory traversal, before it is joined onto a
+/// profile directory.
+fn is_simple_profile_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")
+}
+
 /// Load `profiles/<name>.md` from `dir`.
 pub fn load_profile(dir: impl AsRef<Path>, name: &str) -> anyhow::Result<String> {
+    if !is_simple_profile_name(name) {
+        anyhow::bail!("cannot load profile `{name}`: invalid profile name");
+    }
     let path = dir.as_ref().join(format!("{name}.md"));
     std::fs::read_to_string(&path)
         .map_err(|error| anyhow::anyhow!("cannot load profile `{}`: {error}", path.display()))
@@ -98,6 +108,18 @@ pub fn load_profile(dir: impl AsRef<Path>, name: &str) -> anyhow::Result<String>
 
 /// Load a profile from the first directory that contains it.
 pub fn load_profile_from(dirs: &[std::path::PathBuf], name: &str) -> anyhow::Result<String> {
+    if !is_simple_profile_name(name) {
+        // Fall through the existing not-found path: callers treat this
+        // exactly like a profile that simply is not installed.
+        let tried: Vec<String> = dirs
+            .iter()
+            .map(|dir| dir.join(format!("{name}.md")).display().to_string())
+            .collect();
+        anyhow::bail!(
+            "cannot load profile `{name}`; looked in: {}",
+            tried.join(", ")
+        );
+    }
     let mut tried = Vec::new();
     for dir in dirs {
         let path = dir.join(format!("{name}.md"));
@@ -198,7 +220,11 @@ pub fn discover_primary_agents_in(dirs: &[PathBuf]) -> Vec<AgentDef> {
             if path.extension().and_then(|s| s.to_str()) != Some("md") {
                 continue;
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+            let Some(stem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+            else {
                 continue;
             };
             if seen.contains(&stem) {
@@ -326,6 +352,27 @@ mod tests {
             "verify everything"
         );
         assert!(load_profile(dir.path(), "missing").is_err());
+    }
+
+    #[test]
+    fn rejects_profile_names_with_path_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret.md"), "should not load").unwrap();
+        for bad in ["", "../secret", "..\\secret", "a/b", "a\\b", ".."] {
+            assert!(
+                load_profile(dir.path(), bad).is_err(),
+                "load_profile must reject {bad:?}"
+            );
+            assert!(
+                load_profile_from(&[dir.path().to_path_buf()], bad).is_err(),
+                "load_profile_from must reject {bad:?}"
+            );
+        }
+        // A plain stem still loads.
+        assert_eq!(
+            load_profile(dir.path(), "secret").unwrap(),
+            "should not load"
+        );
     }
 
     #[test]

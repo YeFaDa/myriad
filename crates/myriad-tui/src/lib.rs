@@ -16,12 +16,12 @@ pub mod theme;
 pub mod wrap;
 
 pub use app::{
-    App, COMMANDS, EFFORT_LEVELS, Effect, FilePicker, Focus, HitAction, Input, Item,
+    App, COMMANDS, DEFAULT_EFFORT, Effect, FilePicker, Focus, HitAction, Input, Item,
     LOGIN_PROVIDERS, Modal, NoticeLevel, ORCH_SUBCOMMANDS, Palette, PaletteItem, PickerTarget,
     Rail, ScrollZone, ToolState, TurnPickerMode, UiEvent, UiKey, WorkerStatus, WorkerView,
 };
 pub use client::{DaemonClient, WorkerLogUpdate};
 pub use render::HitMap;
-pub use run::{Session, run};
+pub use run::{Session, SessionCommand, run};
 
 pub const CRATE_NAME: &str = "myriad-tui";

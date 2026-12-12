@@ -1,8 +1,8 @@
 //! Live resident sessions inside `myriadd` with pub/sub TurnEvent streaming.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use myriad_core::agent::{Agent, AgentEvent, AgentOptions};
@@ -11,21 +11,68 @@ use myriad_core::orchestrator::{
     Guardrails, Mode, ModelSlot, ModelSpec, Orchestrator, OrchestratorError,
 };
 use myriad_core::prompt::{SystemPrompt, discover_primary_agents, discover_project_rules};
-use myriad_core::session::{SessionStore, SessionTree};
+use myriad_core::session::SessionStore;
 use myriad_core::stream::{TurnEvent, stop_reason_label};
-use myriad_core::subagent::SubagentTool;
+use myriad_core::subagent::{
+    BackgroundEventNotifier, BackgroundNotifier, BackgroundSubagentEvent,
+    BackgroundSubagentNotification, SubagentModelResolver, SubagentTool,
+};
 use myriad_swarm::{
     SwarmMode, SwarmMonitor, SwarmSnapshot, SwarmTool, WorkerModelResolver, build_swarm_directive,
 };
 use myriad_tools::{ToolContext, ToolRegistry};
-use myriad_wire::Provider;
+use myriad_wire::{Provider, StopReason, normalize_reasoning_effort, validate_reasoning_effort};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 const MAX_BUFFERED_EVENTS: usize = 4000;
 
+/// Compare two workspace paths: canonicalized when possible, lexical
+/// absolute-path normalization as fallback.
+pub(crate) fn paths_same(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
+        return ca == cb;
+    }
+    lexical_absolute(a) == lexical_absolute(b)
+}
+
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Persisted specs whose slot resolution failed at load time; syncing the
+/// default-fallback slot would overwrite them, so they are re-restored
+/// after every `sync_session_meta`.
+#[derive(Debug, Clone, Default)]
+pub struct UnresolvedSpecs {
+    pub planner: Option<ModelSpec>,
+    pub executor: Option<ModelSpec>,
+    pub model: Option<ModelSpec>,
+}
+
 /// One active resident session hosted by `myriadd`.
 pub struct LiveSession {
+    pub session_id: String,
+    store: SessionStore,
     pub workspace: PathBuf,
     pub config: Config,
     pub provider_config: ProviderConfig,
@@ -33,41 +80,126 @@ pub struct LiveSession {
     pub swarm_monitor: Arc<StdMutex<Option<SwarmMonitor>>>,
     pub cancel_tx: watch::Sender<u64>,
     pub busy: Arc<AtomicBool>,
-    pub events: Arc<StdMutex<Vec<TurnEvent>>>,
+    pub events: Arc<StdMutex<Vec<(u64, TurnEvent)>>>,
+    pub next_seq: Arc<AtomicU64>,
+    pub unresolved: Arc<StdMutex<UnresolvedSpecs>>,
     pub tx: broadcast::Sender<(usize, TurnEvent)>,
 }
 
 impl LiveSession {
+    // A local client may have reverted or forked the persisted conversation
+    // since our last turn. Keep the resident tools, not a stale branch.
+    fn refresh_session(&self, orch: &mut Orchestrator) -> anyhow::Result<()> {
+        let tree = self
+            .store
+            .open_for_workspace(&self.session_id, Some(&self.workspace))?;
+        let cached = orch.agent().session();
+        if cached.cursor() != tree.cursor() || cached.len() != tree.len() {
+            orch.replace_session(tree);
+        } else if cached.meta() != tree.meta()
+            || tree.saved_compaction() != orch.agent().compaction()
+        {
+            orch.agent_mut().replace_session(tree);
+        }
+        Ok(())
+    }
+
     fn emit(&self, event: TurnEvent) {
-        let seq = {
-            let mut buf = self.events.lock().unwrap();
-            let seq = buf.len();
-            buf.push(event.clone());
-            if buf.len() > MAX_BUFFERED_EVENTS {
-                let excess = buf.len() - MAX_BUFFERED_EVENTS;
-                buf.drain(..excess);
+        let mut buf = self.events.lock().unwrap();
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        buf.push((seq, event.clone()));
+        if buf.len() > MAX_BUFFERED_EVENTS {
+            let excess = buf.len() - MAX_BUFFERED_EVENTS;
+            buf.drain(..excess);
+        }
+        let _ = self.tx.send((seq as usize, event));
+    }
+
+    /// Sync meta, then restore any slot specs that failed to resolve at
+    /// load time so a default-fallback slot never overwrites them.
+    fn sync_preserving_unresolved(
+        &self,
+        orch: &mut Orchestrator,
+        agent_name: Option<&str>,
+        swarm_active: Option<bool>,
+    ) -> anyhow::Result<()> {
+        let unresolved = self.unresolved.lock().unwrap().clone();
+        orch.sync_session_meta(agent_name, swarm_active)?;
+        if unresolved.planner.is_none()
+            && unresolved.executor.is_none()
+            && unresolved.model.is_none()
+        {
+            return Ok(());
+        }
+        let planner = unresolved.planner.clone();
+        let executor = unresolved.executor.clone();
+        let model = unresolved.model.clone();
+        orch.agent_mut().session_mut().update_meta(|meta| {
+            if let Some(spec) = planner {
+                meta.planner = Some(spec);
             }
-            seq
-        };
-        let _ = self.tx.send((seq, event));
+            if let Some(spec) = executor {
+                meta.executor = Some(spec);
+            }
+            if let Some(spec) = model {
+                meta.model = Some(spec);
+            }
+        })?;
+        Ok(())
     }
 }
 
 /// Manages resident live sessions across workspaces.
-#[derive(Default)]
 pub struct SessionManager {
+    store: SessionStore,
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
+    /// Per-session turn guards shared between the live-turn path
+    /// (`session.turn.start`) and the one-shot `agent.turn` RPC, which
+    /// builds its own orchestrator and would otherwise write the same
+    /// session JSONL concurrently with a live turn.
+    turn_guards: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl SessionManager {
-    pub fn new() -> Self {
+    pub fn new(store: SessionStore) -> Self {
         Self {
+            store,
             sessions: Mutex::new(HashMap::new()),
+            turn_guards: Mutex::new(HashMap::new()),
         }
+    }
+
+    async fn turn_guard_arc(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guards = self.turn_guards.lock().await;
+        Arc::clone(
+            guards
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Acquire the per-session turn guard without waiting. Returns `None`
+    /// when a turn is already running for this session on either path.
+    pub async fn try_turn_guard(
+        &self,
+        session_id: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        if let Some(live) = self.get(session_id).await
+            && live.busy.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        self.turn_guard_arc(session_id).await.try_lock_owned().ok()
     }
 
     pub async fn get(&self, session_id: &str) -> Option<Arc<LiveSession>> {
         self.sessions.lock().await.get(session_id).cloned()
+    }
+
+    pub async fn is_busy(&self, session_id: &str) -> bool {
+        self.get(session_id)
+            .await
+            .is_some_and(|live| live.busy.load(Ordering::SeqCst))
     }
 
     pub async fn evict(&self, session_id: &str) {
@@ -80,12 +212,23 @@ impl SessionManager {
         session_id: &str,
     ) -> anyhow::Result<Arc<LiveSession>> {
         if let Some(existing) = self.sessions.lock().await.get(session_id).cloned() {
+            if !paths_same(&existing.workspace, workspace) {
+                anyhow::bail!(
+                    "workspace mismatch: session `{session_id}` belongs to a different workspace"
+                );
+            }
             return Ok(existing);
         }
 
-        let live = build_live_session(workspace, session_id)?;
+        let guard = self.turn_guard_arc(session_id).await;
+        let live = build_live_session(&self.store, workspace, session_id, guard)?;
         let mut map = self.sessions.lock().await;
         if let Some(existing) = map.get(session_id).cloned() {
+            if !paths_same(&existing.workspace, workspace) {
+                anyhow::bail!(
+                    "workspace mismatch: session `{session_id}` belongs to a different workspace"
+                );
+            }
             return Ok(existing);
         }
         map.insert(session_id.to_string(), Arc::clone(&live));
@@ -98,7 +241,14 @@ impl SessionManager {
         session_id: &str,
         message: String,
     ) -> anyhow::Result<usize> {
+        let turn_guard = self
+            .try_turn_guard(session_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("session `{session_id}` turn already in progress"))?;
         let live = self.get_or_load(workspace, session_id).await?;
+        // Capture before publishing busy=true: a cancel issued immediately
+        // after start_turn returns must not be mistaken for a later turn.
+        let initial_cancel = *live.cancel_tx.borrow();
         if live
             .busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -107,10 +257,11 @@ impl SessionManager {
             anyhow::bail!("session `{session_id}` turn already in progress");
         }
 
-        let start_seq = live.events.lock().unwrap().len();
+        let start_seq = live.next_seq.load(Ordering::SeqCst) as usize;
         let live_bg = Arc::clone(&live);
         tokio::spawn(async move {
-            run_live_turn(live_bg, message).await;
+            let _turn_guard = turn_guard;
+            run_live_turn(live_bg, message, initial_cancel).await;
         });
         Ok(start_seq)
     }
@@ -122,8 +273,10 @@ impl SessionManager {
         if !live.busy.load(Ordering::SeqCst) {
             return false;
         }
-        let next = live.cancel_tx.borrow().wrapping_add(1);
-        let _ = live.cancel_tx.send(next);
+        // send() discards the value before the spawned task subscribes.
+        live.cancel_tx.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
         true
     }
 
@@ -131,61 +284,108 @@ impl SessionManager {
         let live = self.get(session_id).await?;
         let (slice, next) = {
             let buf = live.events.lock().unwrap();
-            let start = since.min(buf.len());
-            (buf[start..].to_vec(), buf.len())
+            let since_u64 = since as u64;
+            let slice: Vec<TurnEvent> = buf
+                .iter()
+                .filter(|(seq, _)| *seq >= since_u64)
+                .map(|(_, ev)| ev.clone())
+                .collect();
+            (slice, live.next_seq.load(Ordering::SeqCst) as usize)
         };
         let busy = live.busy.load(Ordering::SeqCst);
-        let (mode, model, orch_enabled, planner, executor) = match live.orchestrator.try_lock() {
-            Ok(orch) => (
-                orch.mode().to_string(),
-                orch.agent().model().to_string(),
-                orch.is_enabled(),
-                orch.planner_slot().display_label(),
-                orch.executor_slot().display_label(),
-            ),
-            Err(_) => (
-                "busy".to_string(),
-                String::new(),
-                false,
-                String::new(),
-                String::new(),
-            ),
+        let state_json = match live.orchestrator.try_lock() {
+            Ok(orch) => {
+                let model_provider = orch
+                    .active_slot()
+                    .read()
+                    .ok()
+                    .and_then(|s| s.provider_name.clone());
+                json!({
+                    "session_id": session_id,
+                    "events": slice,
+                    "next": next,
+                    "busy": busy,
+                    "mode": orch.mode().to_string(),
+                    "model": orch.agent().model(),
+                    "model_provider": model_provider,
+                    "model_effort": orch.agent().reasoning_effort(),
+                    "orch_enabled": orch.is_enabled(),
+                    "planner": orch.planner_slot().display_label(),
+                    "planner_model": orch.planner_slot().model,
+                    "planner_provider": orch.planner_slot().provider_name,
+                    "planner_effort": orch.planner_slot().reasoning_effort,
+                    "executor": orch.executor_slot().display_label(),
+                    "executor_model": orch.executor_slot().model,
+                    "executor_provider": orch.executor_slot().provider_name,
+                    "executor_effort": orch.executor_slot().reasoning_effort,
+                })
+            }
+            Err(_) => json!({
+                "session_id": session_id,
+                "events": slice,
+                "next": next,
+                "busy": busy,
+                "mode": "busy",
+                "model": "",
+                "model_provider": Value::Null,
+                "model_effort": Value::Null,
+                "orch_enabled": false,
+                "planner": "",
+                "planner_model": "",
+                "planner_provider": Value::Null,
+                "planner_effort": Value::Null,
+                "executor": "",
+                "executor_model": "",
+                "executor_provider": Value::Null,
+                "executor_effort": Value::Null,
+            }),
         };
-        Some(json!({
-            "session_id": session_id,
-            "events": slice,
-            "next": next,
-            "busy": busy,
-            "mode": mode,
-            "model": model,
-            "orch_enabled": orch_enabled,
-            "planner": planner,
-            "executor": executor,
-        }))
+        Some(state_json)
     }
 
     pub async fn subscribe(
         &self,
         session_id: &str,
         since: usize,
+        workspace: Option<&str>,
     ) -> Option<(
         Vec<(usize, TurnEvent)>,
         broadcast::Receiver<(usize, TurnEvent)>,
         bool,
     )> {
         let live = self.get(session_id).await?;
+        if workspace.is_some_and(|ws| !paths_same(&live.workspace, Path::new(ws.trim()))) {
+            return None;
+        }
         let rx = live.tx.subscribe();
         let backlog = {
             let buf = live.events.lock().unwrap();
-            let start = since.min(buf.len());
+            let since_u64 = since as u64;
             buf.iter()
-                .enumerate()
-                .skip(start)
-                .map(|(i, ev)| (i, ev.clone()))
+                .filter(|(seq, _)| *seq >= since_u64)
+                .map(|(seq, ev)| (*seq as usize, ev.clone()))
                 .collect::<Vec<_>>()
         };
         let busy = live.busy.load(Ordering::SeqCst);
         Some((backlog, rx, busy))
+    }
+
+    pub async fn continue_subagent(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        child: &str,
+        task: &str,
+    ) -> anyhow::Result<()> {
+        let live = self.get_or_load(workspace, session_id).await?;
+        let mut orch = live
+            .orchestrator
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("session turn in progress"))?;
+        live.refresh_session(&mut orch)?;
+        let result = orch.agent().continue_subagent(child, task).await;
+        anyhow::ensure!(!result.is_error, "{}", result.content);
+        Ok(())
     }
 
     pub async fn configure_orch(
@@ -195,39 +395,95 @@ impl SessionManager {
         params: &Value,
     ) -> anyhow::Result<Value> {
         let live = self.get_or_load(workspace, session_id).await?;
+        self.apply_config_to_live(&live, workspace, session_id, params)
+            .await
+    }
+
+    /// Apply session configuration to an already-resident [`LiveSession`],
+    /// returning `Ok(None)` when the session is not currently loaded in memory.
+    pub async fn apply_config_if_loaded(
+        &self,
+        workspace: &Path,
+        session_id: &str,
+        params: &Value,
+    ) -> anyhow::Result<Option<myriad_core::session::SessionSummary>> {
+        let Some(live) = self.get(session_id).await else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            paths_same(workspace, &live.workspace),
+            "workspace mismatch: session `{session_id}` belongs to a different workspace"
+        );
+        self.apply_config_to_live(&live, workspace, session_id, params)
+            .await?;
+        let orch = live
+            .orchestrator
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("session turn in progress"))?;
+        Ok(Some(orch.agent().session().summary()))
+    }
+
+    async fn apply_config_to_live(
+        &self,
+        live: &Arc<LiveSession>,
+        workspace: &Path,
+        session_id: &str,
+        params: &Value,
+    ) -> anyhow::Result<Value> {
         let mut orch = live
             .orchestrator
             .try_lock()
             .map_err(|_| anyhow::anyhow!("session turn in progress"))?;
+        live.refresh_session(&mut orch)?;
         let resilience = live.config.limits.resilience();
 
-        if let Some(enabled) = params.get("enabled").and_then(Value::as_bool) {
-            orch.set_enabled(enabled);
-            if enabled {
-                orch.set_mode(Mode::Plan);
-            }
+        // Prepare phase: parse and resolve EVERYTHING fallible up front.
+        // The previous code mutated `orch` field-by-field and bailed
+        // mid-way (unknown mode/agent/provider), leaving a half-applied
+        // config in memory that the next successful sync would persist —
+        // despite the old comment claiming nothing changed on error.
+        let planner_spec = validated_spec(params, "planner")?;
+        let executor_spec = validated_spec(params, "executor")?;
+        let model_spec = validated_spec(params, "model")?;
+        let enabled = params
+            .get("enabled")
+            .or_else(|| params.get("orch_enabled"))
+            .and_then(Value::as_bool);
+        let mode_param = params.get("mode").and_then(Value::as_str);
+        if let Some(mode) = mode_param
+            && !matches!(mode, "plan" | "execute")
+        {
+            anyhow::bail!("unknown mode `{mode}`");
         }
-        if let Some(mode) = params.get("mode").and_then(Value::as_str) {
-            match mode {
-                "plan" => orch.set_mode(Mode::Plan),
-                "execute" => orch.approve_plan(),
-                other => anyhow::bail!("unknown mode `{other}`"),
-            }
-        }
-        if let Some(raw) = params.get("planner").and_then(Value::as_str) {
-            let slot = resolve_slot(&live.config, &live.provider_config, &resilience, raw)?;
-            orch.set_planner(slot);
-        }
-        if let Some(raw) = params.get("executor").and_then(Value::as_str) {
-            let slot = resolve_slot(&live.config, &live.provider_config, &resilience, raw)?;
-            orch.set_executor(slot);
-        }
-        if let Some(raw) = params.get("model").and_then(Value::as_str) {
-            let slot = resolve_slot(&live.config, &live.provider_config, &resilience, raw)?;
-            orch.set_active_slot(slot);
-        }
+        let planner_slot = match &planner_spec {
+            Some(spec) => Some(resolve_slot(
+                &live.config,
+                &live.provider_config,
+                &resilience,
+                spec,
+            )?),
+            None => None,
+        };
+        let executor_slot = match &executor_spec {
+            Some(spec) => Some(resolve_slot(
+                &live.config,
+                &live.provider_config,
+                &resilience,
+                spec,
+            )?),
+            None => None,
+        };
+        let model_slot = match &model_spec {
+            Some(spec) => Some(resolve_slot(
+                &live.config,
+                &live.provider_config,
+                &resilience,
+                spec,
+            )?),
+            None => None,
+        };
         let mut agent_name = orch.agent().session().meta().agent.clone();
-        if let Some(req_agent) = params.get("agent").and_then(Value::as_str) {
+        let agent_system = if let Some(req_agent) = params.get("agent").and_then(Value::as_str) {
             let agents = discover_primary_agents(workspace);
             let def = agents
                 .into_iter()
@@ -238,18 +494,69 @@ impl SessionManager {
                 sys = sys.project_rules(rules);
             }
             sys = sys.dynamic(format!("Workspace: {}", workspace.display()));
-            orch.agent_mut().set_system(sys.render());
             agent_name = Some(def.name);
+            Some(sys.render())
+        } else {
+            None
+        };
+        let swarm_active = params.get("swarm_active").and_then(Value::as_bool);
+
+        // Apply phase: everything below is infallible by construction.
+        if let Some(enabled) = enabled {
+            orch.set_enabled(enabled);
+            if enabled {
+                orch.set_mode(Mode::Plan);
+            }
         }
-        let _ = orch.sync_session_meta(agent_name.as_deref(), None);
+        match mode_param {
+            Some("plan") => orch.set_mode(Mode::Plan),
+            Some("execute") => {
+                if orch.is_enabled() {
+                    orch.approve_plan();
+                } else {
+                    orch.set_mode(Mode::Execute);
+                }
+            }
+            _ => {}
+        }
+        if let Some(slot) = planner_slot {
+            orch.set_planner(slot);
+            live.unresolved.lock().unwrap().planner = None;
+        }
+        if let Some(slot) = executor_slot {
+            orch.set_executor(slot);
+            live.unresolved.lock().unwrap().executor = None;
+        }
+        if let Some(slot) = model_slot {
+            orch.set_active_slot(slot);
+            live.unresolved.lock().unwrap().model = None;
+        }
+        if let Some(system) = agent_system {
+            orch.agent_mut().set_system(system);
+        }
+        apply_catalog_limits_for_active_slot(&mut orch, &live.config, &live.provider_config);
+        live.sync_preserving_unresolved(&mut orch, agent_name.as_deref(), swarm_active)?;
+        let model_provider = orch
+            .active_slot()
+            .read()
+            .ok()
+            .and_then(|s| s.provider_name.clone());
         Ok(json!({
             "ok": true,
             "session_id": session_id,
             "orch_enabled": orch.is_enabled(),
             "mode": orch.mode().to_string(),
             "model": orch.agent().model(),
+            "model_provider": model_provider,
+            "model_effort": orch.agent().reasoning_effort(),
             "planner": orch.planner_slot().display_label(),
+            "planner_model": orch.planner_slot().model,
+            "planner_provider": orch.planner_slot().provider_name,
+            "planner_effort": orch.planner_slot().reasoning_effort,
             "executor": orch.executor_slot().display_label(),
+            "executor_model": orch.executor_slot().model,
+            "executor_provider": orch.executor_slot().provider_name,
+            "executor_effort": orch.executor_slot().reasoning_effort,
             "agent": agent_name.unwrap_or_else(|| "build".into()),
         }))
     }
@@ -261,29 +568,32 @@ impl SessionManager {
     }
 }
 
-fn build_live_session(workspace: &Path, session_id: &str) -> anyhow::Result<Arc<LiveSession>> {
+fn build_live_session(
+    store: &SessionStore,
+    workspace: &Path,
+    session_id: &str,
+    turn_guard: Arc<Mutex<()>>,
+) -> anyhow::Result<Arc<LiveSession>> {
+    let tree = store.open_for_workspace(session_id, Some(workspace))?;
+    let meta = tree.meta().clone();
     let config = Config::load_default()?;
-    let (_pname, provider_config) = config.selected_provider_or_preset()?;
+    let (pname, provider_config) = config.selected_provider_or_preset()?;
     let resilience = config.limits.resilience();
-    let provider: Arc<dyn Provider> = Arc::from(provider_config.build_with(resilience.clone())?);
     let model = config
         .agent
         .model
         .clone()
         .unwrap_or_else(|| provider_config.model.clone());
 
-    let store = SessionStore::for_workspace(workspace);
-    let path = store.path_for(session_id)?;
-    let tree = SessionTree::open(path)?;
-    let meta = tree.meta().clone();
+    let (provider, _, _) = provider_config.build_for_model(
+        &model,
+        &provider_config.cached_models(),
+        resilience.clone(),
+    )?;
+    let provider: Arc<dyn Provider> = Arc::from(provider);
 
     let profile_dirs = vec![workspace.join("profiles")];
-    let mut tools = ToolRegistry::core();
-    tools.push(Box::new(SubagentTool::new(
-        Arc::clone(&provider),
-        &model,
-        profile_dirs.clone(),
-    )));
+    let tools = ToolRegistry::core();
 
     let mut system = SystemPrompt::new();
     if let Some(agent_name) = meta.agent.as_deref()
@@ -299,6 +609,9 @@ fn build_live_session(workspace: &Path, session_id: &str) -> anyhow::Result<Arc<
     system = system.dynamic(format!("Workspace: {}", workspace.display()));
 
     let mut options = AgentOptions::new(&model);
+    if let Some(rounds) = config.agent.max_tool_rounds {
+        options.max_tool_rounds = rounds;
+    }
     options.system = system.render();
     let agent = Agent::new(
         Arc::clone(&provider),
@@ -308,29 +621,84 @@ fn build_live_session(workspace: &Path, session_id: &str) -> anyhow::Result<Arc<
     )
     .with_session(tree);
 
-    let mut orch = Orchestrator::new(agent, Guardrails::default()).with_enabled(meta.orch_enabled);
-    if let Some(raw) = meta.planner.as_deref()
-        && let Ok(slot) = resolve_slot(&config, &provider_config, &resilience, raw)
-    {
-        orch.set_planner(slot);
+    let mut orch = Orchestrator::new(agent, Guardrails::default())
+        .with_enabled(meta.orch_enabled)
+        .with_provider_name(pname);
+    if !meta.orch_enabled && meta.mode.as_deref() == Some("plan") {
+        orch.set_mode(Mode::Plan);
     }
-    if let Some(raw) = meta.executor.as_deref()
-        && let Ok(slot) = resolve_slot(&config, &provider_config, &resilience, raw)
-    {
-        orch.set_executor(slot);
+    let mut unresolved = UnresolvedSpecs::default();
+    if let Some(spec) = meta.planner.as_ref() {
+        match resolve_slot(&config, &provider_config, &resilience, spec) {
+            Ok(slot) => orch.set_planner(slot),
+            Err(error) => {
+                eprintln!(
+                    "warn: failed to resolve planner spec `{}` for session `{session_id}`: {error}",
+                    spec.label()
+                );
+                unresolved.planner = Some(spec.clone());
+            }
+        }
+    }
+    if let Some(spec) = meta.executor.as_ref() {
+        match resolve_slot(&config, &provider_config, &resilience, spec) {
+            Ok(slot) => orch.set_executor(slot),
+            Err(error) => {
+                eprintln!(
+                    "warn: failed to resolve executor spec `{}` for session `{session_id}`: {error}",
+                    spec.label()
+                );
+                unresolved.executor = Some(spec.clone());
+            }
+        }
     }
     if !orch.is_enabled()
-        && let Some(raw) = meta.model.as_deref()
-        && let Ok(slot) = resolve_slot(&config, &provider_config, &resilience, raw)
+        && let Some(spec) = meta.model.as_ref()
     {
-        orch.set_active_slot(slot);
+        match resolve_slot(&config, &provider_config, &resilience, spec) {
+            Ok(slot) => orch.set_active_slot(slot),
+            Err(error) => {
+                eprintln!(
+                    "warn: failed to resolve model spec `{}` for session `{session_id}`: {error}",
+                    spec.label()
+                );
+                unresolved.model = Some(spec.clone());
+            }
+        }
     }
+    apply_catalog_limits_for_active_slot(&mut orch, &config, &provider_config);
+    let (background_tx, background_rx) =
+        mpsc::unbounded_channel::<BackgroundSubagentNotification>();
+    let (background_event_tx, background_event_rx) =
+        mpsc::unbounded_channel::<BackgroundSubagentEvent>();
+    let background_notifier: BackgroundNotifier = Arc::new(move |notification| {
+        let _ = background_tx.send(notification);
+    });
+    let background_event_notifier: BackgroundEventNotifier = Arc::new(move |event| {
+        let _ = background_event_tx.send(event);
+    });
+
+    let r_cfg = config.clone();
+    let r_pcfg = provider_config.clone();
+    let r_res = resilience.clone();
+    let subagent_resolver: SubagentModelResolver =
+        Arc::new(move |spec: &ModelSpec| resolve_slot(&r_cfg, &r_pcfg, &r_res, spec));
+    let subagent_tool = SubagentTool::new(Arc::clone(&provider), &model, profile_dirs.clone())
+        .with_sessions(store.clone())
+        .with_active_slot(orch.active_slot())
+        .with_model_resolver(subagent_resolver)
+        .with_plan_mode(orch.plan_mode_flag())
+        .with_background_notifier(background_notifier.clone())
+        .with_background_event_notifier(background_event_notifier.clone());
+    orch.agent_mut()
+        .tools_mut()
+        .insert_or_replace(Box::new(subagent_tool));
 
     let r_cfg = config.clone();
     let r_pcfg = provider_config.clone();
     let r_res = resilience.clone();
     let resolver: WorkerModelResolver =
-        Arc::new(move |raw: &str| resolve_slot(&r_cfg, &r_pcfg, &r_res, raw));
+        Arc::new(move |spec: &ModelSpec| resolve_slot(&r_cfg, &r_pcfg, &r_res, spec));
     let swarm_tool = SwarmTool::new(
         workspace,
         provider,
@@ -347,7 +715,9 @@ fn build_live_session(workspace: &Path, session_id: &str) -> anyhow::Result<Arc<
 
     let (cancel_tx, _) = watch::channel(0u64);
     let (tx, _) = broadcast::channel(512);
-    Ok(Arc::new(LiveSession {
+    let live = Arc::new(LiveSession {
+        store: store.clone(),
+        session_id: session_id.to_string(),
         workspace: workspace.to_path_buf(),
         config,
         provider_config,
@@ -356,17 +726,131 @@ fn build_live_session(workspace: &Path, session_id: &str) -> anyhow::Result<Arc<
         cancel_tx,
         busy: Arc::new(AtomicBool::new(false)),
         events: Arc::new(StdMutex::new(Vec::new())),
+        next_seq: Arc::new(AtomicU64::new(0)),
+        unresolved: Arc::new(StdMutex::new(unresolved)),
         tx,
-    }))
+    });
+    tokio::spawn(live_background_worker(
+        Arc::downgrade(&live),
+        background_rx,
+        turn_guard,
+    ));
+    tokio::spawn(live_background_event_worker(
+        Arc::downgrade(&live),
+        background_event_rx,
+    ));
+    Ok(live)
 }
 
-fn resolve_slot(
+async fn live_background_worker(
+    live: std::sync::Weak<LiveSession>,
+    mut receiver: mpsc::UnboundedReceiver<BackgroundSubagentNotification>,
+    turn_guard: Arc<Mutex<()>>,
+) {
+    while let Some(notification) = receiver.recv().await {
+        let _guard = turn_guard.lock().await;
+        let Some(live) = live.upgrade() else { break };
+        if notification.parent_session != live.session_id {
+            continue;
+        }
+        let initial_cancel = *live.cancel_tx.borrow();
+        live.busy.store(true, Ordering::SeqCst);
+        run_live_turn(live, notification.parent_prompt(), initial_cancel).await;
+    }
+}
+
+async fn live_background_event_worker(
+    live: std::sync::Weak<LiveSession>,
+    mut receiver: mpsc::UnboundedReceiver<BackgroundSubagentEvent>,
+) {
+    while let Some(event) = receiver.recv().await {
+        let Some(live) = live.upgrade() else { break };
+        if event.parent_session != live.session_id {
+            continue;
+        }
+        live.emit(TurnEvent::Subagent {
+            id: event.subagent_id,
+            role: event.role,
+            event: Box::new(event.event),
+        });
+    }
+}
+
+/// Trim `model`/`provider` and normalize `reasoning_effort` (trim +
+/// `normalize_reasoning_effort`) before persisting. Blank model is invalid.
+pub(crate) fn normalize_spec(spec: ModelSpec, field: &str) -> anyhow::Result<ModelSpec> {
+    let mut spec = spec;
+    spec.model = spec.model.trim().to_string();
+    anyhow::ensure!(
+        !spec.model.is_empty(),
+        "invalid model spec for `{field}`: model cannot be empty"
+    );
+    spec.provider = spec
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    spec.reasoning_effort = spec
+        .reasoning_effort
+        .as_deref()
+        .and_then(normalize_reasoning_effort);
+    Ok(spec)
+}
+
+/// Parse an optional model-spec field: absent/`null` => `None`; present but
+/// unparseable (or blank model) => invalid-request error.
+pub(crate) fn validated_spec(params: &Value, field: &str) -> anyhow::Result<Option<ModelSpec>> {
+    let Some(value) = params.get(field) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(spec) = ModelSpec::from_json(value) else {
+        anyhow::bail!("invalid model spec for `{field}`");
+    };
+    Ok(Some(normalize_spec(spec, field)?))
+}
+
+pub(crate) fn apply_catalog_limits_for_active_slot(
+    orch: &mut Orchestrator,
+    config: &Config,
+    base_pcfg: &ProviderConfig,
+) {
+    let provider_name = orch
+        .active_slot()
+        .read()
+        .ok()
+        .and_then(|slot| slot.provider_name.clone());
+    let pcfg = match provider_name.as_deref() {
+        Some(pname) => config
+            .providers
+            .get(pname)
+            .cloned()
+            .or_else(|| ProviderConfig::preset(pname))
+            .unwrap_or_else(|| base_pcfg.clone()),
+        None => base_pcfg.clone(),
+    };
+    let catalog = pcfg.cached_models();
+    let model_id = orch.agent().model().to_string();
+    let (context_limit, effort_levels) = match catalog.iter().find(|m| m.id == model_id) {
+        Some(info) => (
+            info.context_limit,
+            Some(info.normalized_reasoning_efforts()),
+        ),
+        None => (None, None),
+    };
+    orch.agent_mut().set_context_limit(context_limit);
+    orch.agent_mut().set_effort_levels(effort_levels);
+}
+
+pub(crate) fn resolve_slot(
     config: &Config,
     base_pcfg: &ProviderConfig,
     resilience: &myriad_wire::resilience::Resilience,
-    raw: &str,
+    spec: &ModelSpec,
 ) -> anyhow::Result<ModelSlot> {
-    let spec = ModelSpec::parse(raw)?;
     let pcfg = match spec.provider.as_deref() {
         Some(pname) => config
             .providers
@@ -376,16 +860,44 @@ fn resolve_slot(
             .ok_or_else(|| anyhow::anyhow!("unknown provider `{pname}`"))?,
         None => base_pcfg.clone(),
     };
-    let (prov, _, _) = pcfg.build_for_model(&spec.model, &[], resilience.clone())?;
-    Ok(ModelSlot::new(Arc::from(prov), spec.model).with_effort(spec.reasoning_effort))
+    let catalog = pcfg.cached_models();
+    let clamped =
+        validate_reasoning_effort(spec.reasoning_effort.as_deref(), &catalog, &spec.model);
+    let context_limit = catalog
+        .iter()
+        .find(|model| model.id == spec.model)
+        .and_then(|model| model.context_limit);
+    let (prov, _, _) = pcfg.build_for_model(&spec.model, &catalog, resilience.clone())?;
+    Ok(ModelSlot::new(Arc::from(prov), spec.model.clone())
+        .with_effort(clamped)
+        .with_provider_name(spec.provider.clone())
+        .with_context_limit(context_limit))
 }
 
-async fn run_live_turn(live: Arc<LiveSession>, message: String) {
-    let mut cancel_rx = live.cancel_tx.subscribe();
-    let _ = cancel_rx.borrow_and_update();
-
+async fn run_live_turn(live: Arc<LiveSession>, message: String, initial_cancel: u64) {
+    let cancel_rx = live.cancel_tx.subscribe();
     let mut orch = live.orchestrator.lock().await;
+    if let Err(error) = live.refresh_session(&mut orch) {
+        live.emit(TurnEvent::Error {
+            message: error.to_string(),
+        });
+        live.busy.store(false, Ordering::SeqCst);
+        return;
+    }
+    // Cancelled before this task even started (generation captured in
+    // `start_turn`): do not run the turn at all.
+    if *cancel_rx.borrow() != initial_cancel {
+        live.emit(TurnEvent::Done {
+            stop_reason: "interrupted".into(),
+            model: None,
+            reasoning_effort: None,
+        });
+        live.busy.store(false, Ordering::SeqCst);
+        return;
+    }
+
     orch.begin_user_turn();
+    orch.agent_mut().set_cancel(Some(cancel_rx.clone()));
     live.emit(TurnEvent::Mode {
         mode: orch.mode().to_string(),
     });
@@ -424,26 +936,34 @@ async fn run_live_turn(live: Arc<LiveSession>, message: String) {
     let mut interrupted = false;
 
     for handoff_round in 0..=2 {
+        apply_catalog_limits_for_active_slot(&mut orch, &live.config, &live.provider_config);
         let round_res = {
             let live_ref = Arc::clone(&live);
             let mut forward = move |event: AgentEvent| live_ref.emit(TurnEvent::from_agent(event));
-            tokio::select! {
-                _ = cancel_rx.changed() => None,
-                res = async {
-                    if is_plan_prefix {
-                        orch.plan(&current_prompt, &mut forward).await
-                    } else {
-                        orch.turn(&current_prompt, &mut forward).await
-                    }
-                } => Some(res),
+            if is_plan_prefix {
+                orch.plan(&current_prompt, &mut forward).await
+            } else {
+                orch.turn(&current_prompt, &mut forward).await
             }
         };
-        let Some(res) = round_res else {
+        result = round_res;
+        // Cancel/interrupt wins over guardrail handling and handoffs: an
+        // interrupted turn never auto-continues, whatever the outcome was.
+        let cancel_changed = *cancel_rx.borrow() != initial_cancel;
+        let outcome_interrupted = matches!(
+            &result,
+            Ok(outcome)
+                if matches!(
+                    &outcome.stop_reason,
+                    StopReason::Other(reason) if reason == "interrupted"
+                )
+        );
+        if cancel_changed || outcome_interrupted {
+            orch.agent_mut().set_cancel(None);
             orch.on_user_interrupt();
             interrupted = true;
             break;
-        };
-        result = res;
+        }
         if let Err(err) = &result {
             let guardrail_tripped = matches!(
                 err,
@@ -480,28 +1000,58 @@ async fn run_live_turn(live: Arc<LiveSession>, message: String) {
         break;
     }
 
+    orch.agent_mut().set_cancel(None);
     if !interrupted {
         orch.finish_user_turn();
     }
     let agent_name = orch.agent().session().meta().agent.clone();
-    let _ = orch.sync_session_meta(agent_name.as_deref(), swarm_flag);
+    if let Err(error) =
+        live.sync_preserving_unresolved(&mut orch, agent_name.as_deref(), swarm_flag)
+    {
+        live.emit(TurnEvent::Error {
+            message: format!("cannot persist session metadata: {error}"),
+        });
+    }
 
     let mode = orch.mode().to_string();
     if interrupted {
         live.emit(TurnEvent::Mode { mode });
-        live.emit(TurnEvent::Error {
-            message: "Turn interrupted".into(),
-        });
+        match result {
+            Ok(outcome) => {
+                live.emit(TurnEvent::Usage {
+                    input_tokens: outcome.usage.input_tokens,
+                    output_tokens: outcome.usage.output_tokens,
+                    cache_read_tokens: outcome.usage.cache_read_tokens,
+                    cache_write_tokens: outcome.usage.cache_write_tokens,
+                    elapsed_ms: outcome.elapsed_ms,
+                });
+                live.emit(TurnEvent::Done {
+                    stop_reason: "interrupted".into(),
+                    model: Some(outcome.model.clone()),
+                    reasoning_effort: outcome.reasoning_effort.clone(),
+                });
+            }
+            Err(error) => {
+                live.emit(TurnEvent::Error {
+                    message: error.to_string(),
+                });
+            }
+        }
     } else {
         match result {
             Ok(outcome) => {
                 live.emit(TurnEvent::Usage {
                     input_tokens: outcome.usage.input_tokens,
                     output_tokens: outcome.usage.output_tokens,
+                    cache_read_tokens: outcome.usage.cache_read_tokens,
+                    cache_write_tokens: outcome.usage.cache_write_tokens,
+                    elapsed_ms: outcome.elapsed_ms,
                 });
                 live.emit(TurnEvent::Mode { mode });
                 live.emit(TurnEvent::Done {
                     stop_reason: stop_reason_label(&outcome.stop_reason),
+                    model: Some(outcome.model.clone()),
+                    reasoning_effort: outcome.reasoning_effort.clone(),
                 });
             }
             Err(error) => {
@@ -514,4 +1064,222 @@ async fn run_live_turn(live: Arc<LiveSession>, message: String) {
     }
     drop(orch);
     live.busy.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use myriad_wire::ModelInfo;
+
+    use super::*;
+
+    // No transport: run a real Write against the active checkpoint, then
+    // hold the generation open until the daemon delivers cancellation.
+    struct PendingWrite {
+        ctx: ToolContext,
+        written: tokio::sync::Notify,
+    }
+
+    impl Provider for PendingWrite {
+        fn name(&self) -> &str {
+            "pending-write"
+        }
+
+        fn stream<'a, 'f>(
+            &'a self,
+            _: myriad_wire::ChatRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = myriad_wire::Result<myriad_wire::EventStream>>
+                    + Send
+                    + 'f,
+            >,
+        >
+        where
+            'a: 'f,
+            Self: 'f,
+        {
+            Box::pin(async move {
+                let result = ToolRegistry::core()
+                    .execute(
+                        &self.ctx,
+                        "Write",
+                        json!({"path":"note.txt","content":"after"}),
+                    )
+                    .await;
+                assert!(!result.is_error, "{}", result.content);
+                self.written.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_live_turn_reverts_after_reopen_and_next_turn_follows_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let file = ws.join("note.txt");
+        std::fs::write(&file, "before").unwrap();
+        let store = SessionStore::new(ws.join("sessions"));
+        let mut tree = store.new_session_in(Some(ws)).unwrap();
+        let parent = tree.append(myriad_wire::Message::user("keep")).unwrap();
+        let sid = tree.id().to_owned();
+        let ctx = ToolContext::new(ws)
+            .with_checkpoints(myriad_tools::CheckpointStore::new(ws.join("checkpoints")));
+        let provider = Arc::new(PendingWrite {
+            ctx: ctx.clone(),
+            written: Default::default(),
+        });
+        let make_agent = |tree| {
+            Agent::new(
+                provider.clone(),
+                ToolRegistry::core(),
+                ctx.clone(),
+                AgentOptions::new("test"),
+            )
+            .with_session(tree)
+        };
+        let live = Arc::new(LiveSession {
+            session_id: sid.clone(),
+            store: store.clone(),
+            workspace: ws.to_owned(),
+            config: Config::default(),
+            provider_config: ProviderConfig::preset("deepseek").unwrap(),
+            orchestrator: Arc::new(Mutex::new(Orchestrator::new(
+                make_agent(tree),
+                Guardrails::default(),
+            ))),
+            swarm_monitor: Default::default(),
+            cancel_tx: watch::channel(0).0,
+            busy: Default::default(),
+            events: Default::default(),
+            next_seq: Default::default(),
+            unresolved: Default::default(),
+            tx: broadcast::channel(16).0,
+        });
+        let manager = SessionManager::new(store.clone());
+        manager
+            .sessions
+            .lock()
+            .await
+            .insert(sid.clone(), live.clone());
+        let wait_idle = || async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while manager.is_busy(&sid).await {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(live.events.lock().unwrap().last(),
+                Some((_, TurnEvent::Done { stop_reason, .. })) if stop_reason == "interrupted"));
+        };
+
+        // No yield between start and cancel: the receiver does not yet exist.
+        manager.start_turn(ws, &sid, "skip".into()).await.unwrap();
+        assert!(manager.cancel_turn(&sid).await);
+        wait_idle().await;
+        assert_eq!(store.open(&sid).unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+
+        let write_then_cancel = |message: &'static str| async {
+            manager.start_turn(ws, &sid, message.into()).await.unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                provider.written.notified(),
+            )
+            .await
+            .unwrap();
+            assert!(manager.cancel_turn(&sid).await);
+            wait_idle().await;
+        };
+        write_then_cancel("change note").await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+        let mut local = make_agent(store.open(&sid).unwrap());
+        let id = local.session().user_turns().last().unwrap().node_id.clone();
+        assert_eq!(local.session().checkpoint_for(&id).unwrap().files.len(), 1);
+        local.revert_to_user_node(&id).unwrap();
+        assert_eq!(store.open(&sid).unwrap().cursor(), Some(parent.as_str()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+        local.unrevert().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+        assert_eq!(store.open(&sid).unwrap().user_turns().len(), 2);
+        local.revert_to_user_node(&id).unwrap();
+
+        write_then_cancel("new branch").await;
+        let mut local = make_agent(store.open(&sid).unwrap());
+        let turns = local.session().user_turns();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].parent_id.as_deref(), Some(parent.as_str()));
+        assert_eq!(turns[1].prompt, "new branch");
+        let history = local.history();
+        local
+            .compaction_mut()
+            .fold(&history, 0, 0, "summary")
+            .unwrap();
+        local.persist_compaction().unwrap();
+        let mut orch = live.orchestrator.lock().await;
+        live.refresh_session(&mut orch).unwrap();
+        assert_eq!(orch.agent().compaction(), local.compaction());
+    }
+
+    #[test]
+    fn validate_retains_effort_on_empty_catalog() {
+        assert_eq!(
+            validate_reasoning_effort(Some(" HIGH "), &[], "any-model").as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn validate_retains_effort_when_model_not_in_catalog() {
+        let catalog = vec![ModelInfo::new("other").with_reasoning_efforts(["low"])];
+        assert_eq!(
+            validate_reasoning_effort(Some("high"), &catalog, "missing").as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn validate_drops_effort_when_listed_model_has_empty_efforts() {
+        let catalog = vec![ModelInfo::new("m")];
+        assert_eq!(validate_reasoning_effort(Some("high"), &catalog, "m"), None);
+    }
+
+    #[test]
+    fn validate_drops_unsupported_effort_and_keeps_supported() {
+        let catalog = vec![ModelInfo::new("m").with_reasoning_efforts(["low", "high"])];
+        assert_eq!(validate_reasoning_effort(Some("max"), &catalog, "m"), None);
+        assert_eq!(
+            validate_reasoning_effort(Some(" High "), &catalog, "m").as_deref(),
+            Some("high")
+        );
+        assert_eq!(validate_reasoning_effort(None, &catalog, "m"), None);
+    }
+
+    #[test]
+    fn validated_spec_rejects_blank_model_and_normalizes_effort() {
+        let blank = json!({ "model": "  ", "reasoning_effort": "high" });
+        let mut params = serde_json::Map::new();
+        params.insert("planner".into(), blank);
+        let params = Value::Object(params);
+        assert!(validated_spec(&params, "planner").is_err());
+
+        let ok = json!({ "model": " m ", "reasoning_effort": " HIGH " });
+        let mut params = serde_json::Map::new();
+        params.insert("planner".into(), ok);
+        let params = Value::Object(params);
+        let spec = validated_spec(&params, "planner").unwrap().unwrap();
+        assert_eq!(spec.model, "m");
+        assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
+        assert!(validated_spec(&params, "executor").unwrap().is_none());
+    }
+
+    #[test]
+    fn paths_same_handles_dot_segments() {
+        assert!(paths_same(
+            Path::new("/tmp/ws/a/../b"),
+            Path::new("/tmp/ws/b")
+        ));
+        assert!(!paths_same(Path::new("/tmp/ws-a"), Path::new("/tmp/ws-b")));
+    }
 }

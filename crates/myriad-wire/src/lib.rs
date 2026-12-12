@@ -12,7 +12,10 @@ pub mod resilience;
 pub mod sse;
 
 pub use error::{Result, WireError};
-pub use models::{CatalogAuth, ModelInfo, fetch_models};
+pub use models::{
+    CatalogAuth, ModelInfo, fetch_models, normalize_reasoning_effort, normalize_reasoning_efforts,
+    validate_effort_against_levels, validate_reasoning_effort,
+};
 pub use protocol::{
     ContentBlock, Message, Role, StopReason, StreamEvent, ToolCall, ToolResult, ToolSpec, Usage,
 };

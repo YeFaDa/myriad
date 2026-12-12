@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 use async_trait::async_trait;
 use myriad_core::agent::{Agent, AgentOptions};
 use myriad_core::orchestrator::{Guardrails, Orchestrator};
-use myriad_tools::{ToolContext, ToolRegistry};
+use myriad_core::session::{SessionStore, TurnCheckpoint};
+use myriad_tools::{FileBackup, ToolContext, ToolRegistry};
 use myriad_wire::resilience::Resilience;
 use myriad_wire::{
-    ChatRequest, EventStream, Provider, Result as WireResult, StopReason, StreamEvent, Usage,
+    ChatRequest, EventStream, Message, Provider, Result as WireResult, StopReason, StreamEvent,
+    Usage,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -18,6 +20,32 @@ use tokio::net::UnixListener;
 use tokio::sync::Mutex;
 
 use crate::{WebState, dispatch};
+
+#[test]
+fn event_bus_replays_backlog_and_fans_out_live_events() {
+    let bus = crate::EventBus::new();
+    bus.emit("status", json!({ "busy": true }));
+    let (backlog, mut live) = bus.subscribe(0);
+    assert_eq!(backlog.len(), 1);
+    assert_eq!(backlog[0]["kind"], "status");
+    bus.emit("turn", json!({ "event": { "type": "text", "text": "hi" } }));
+    assert_eq!(live.try_recv().unwrap()["kind"], "turn");
+    assert!(bus.subscribe(3).0.is_empty());
+}
+
+#[tokio::test]
+async fn live_event_endpoint_returns_sse_backlog() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path(), None);
+    state
+        .lock()
+        .await
+        .events
+        .emit("status", json!({ "busy": false }));
+    let request = crate::Request::new("GET", "/api/events?since=0", Vec::new());
+    let response = crate::api::route(&request, &state).await;
+    assert!(matches!(response, crate::Response::Stream { .. }));
+}
 
 /// Provider that replays scripted event sequences.
 struct ScriptedProvider {
@@ -31,12 +59,7 @@ impl Provider for ScriptedProvider {
     }
 
     async fn stream(&self, _request: ChatRequest) -> WireResult<EventStream> {
-        let events = self
-            .scripts
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_default();
+        let events = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
         Ok(Box::pin(futures_util::stream::iter(
             events.into_iter().map(Ok),
         )))
@@ -58,6 +81,8 @@ fn orchestrator(scripts: Vec<Vec<StreamEvent>>, dir: &Path) -> Orchestrator {
 
 fn state(dir: &Path, orchestrator: Option<Orchestrator>) -> Arc<Mutex<WebState>> {
     let mut state = WebState::new(dir, orchestrator, None, Resilience::new());
+    // Keep tests off the real ~/.myriad store.
+    state.store = myriad_core::session::SessionStore::new(dir.join("sessions"));
     state.vault_dir = Some(dir.join("vault"));
     state.socket_path = dir.join("myriadd.sock");
     Arc::new(Mutex::new(state))
@@ -71,6 +96,7 @@ fn text_round(text: &str) -> Vec<StreamEvent> {
             usage: Usage {
                 input_tokens: 7,
                 output_tokens: 3,
+                ..Usage::default()
             },
         },
     ]
@@ -224,8 +250,7 @@ async fn streams_turn_events_over_sse() {
     let state = state(dir.path(), Some(orchestrator));
 
     let payload = serde_json::to_vec(&json!({ "message": "read a.txt" })).unwrap();
-    let (status, content_type, body) =
-        dispatch("POST", "/api/chat/stream", &payload, &state).await;
+    let (status, content_type, body) = dispatch("POST", "/api/chat/stream", &payload, &state).await;
     assert_eq!(status, "200 OK");
     assert_eq!(content_type, "text/event-stream");
     let text = String::from_utf8(body).unwrap();
@@ -240,6 +265,7 @@ async fn streams_turn_events_over_sse() {
         kinds,
         vec![
             "mode",
+            "usage",
             "tool_started",
             "tool_finished",
             "text",
@@ -250,14 +276,16 @@ async fn streams_turn_events_over_sse() {
         "{events:?}"
     );
     assert_eq!(events[0]["mode"], "execute");
-    assert_eq!(events[1]["name"], "Read");
-    assert_eq!(events[1]["summary"], "Read(a.txt)");
-    assert_eq!(events[2]["is_error"], false);
-    assert!(events[2]["preview"].as_str().unwrap().contains("hello"));
-    assert_eq!(events[3]["text"], "done");
-    assert_eq!(events[4]["input_tokens"], 7);
-    assert_eq!(events[5]["mode"], "execute");
-    assert_eq!(events[6]["stop_reason"], "end_turn");
+    assert_eq!(events[1]["type"], "usage");
+    assert_eq!(events[1]["input_tokens"], 0);
+    assert_eq!(events[2]["name"], "Read");
+    assert_eq!(events[2]["summary"], "Read(a.txt)");
+    assert_eq!(events[3]["is_error"], false);
+    assert!(events[3]["preview"].as_str().unwrap().contains("hello"));
+    assert_eq!(events[4]["text"], "done");
+    assert_eq!(events[5]["input_tokens"], 7);
+    assert_eq!(events[6]["mode"], "execute");
+    assert_eq!(events[7]["stop_reason"], "end_turn");
 }
 
 #[tokio::test]
@@ -291,7 +319,10 @@ async fn plan_prefix_switches_mode_and_streams_diff_events() {
         .iter()
         .find(|event| event["type"] == "tool_finished")
         .unwrap();
-    assert_eq!(finished["is_error"], true, "write tools are blocked in plan mode");
+    assert_eq!(
+        finished["is_error"], true,
+        "write tools are blocked in plan mode"
+    );
     let last_mode = events
         .iter()
         .rev()
@@ -328,11 +359,23 @@ async fn orch_enabled_always_routes_user_messages_to_planner() {
     );
     let state = state(dir.path(), Some(orch));
 
-    let (_, _, resp1) = call("POST", "/api/chat", json!({ "message": "build feature" }), &state).await;
+    let (_, _, resp1) = call(
+        "POST",
+        "/api/chat",
+        json!({ "message": "build feature" }),
+        &state,
+    )
+    .await;
     assert_eq!(resp1["reply"], "executor done");
     assert_eq!(resp1["mode"], "plan", "returns to plan mode after execute");
 
-    let (_, _, resp2) = call("POST", "/api/chat", json!({ "message": "follow up" }), &state).await;
+    let (_, _, resp2) = call(
+        "POST",
+        "/api/chat",
+        json!({ "message": "follow up" }),
+        &state,
+    )
+    .await;
     assert_eq!(resp2["reply"], "planner reply 2");
     assert_eq!(resp2["model"], "planner-m");
 }
@@ -343,14 +386,18 @@ async fn streaming_without_a_provider_reports_an_error_event() {
     let state = state(dir.path(), None);
 
     let payload = serde_json::to_vec(&json!({ "message": "hello" })).unwrap();
-    let (status, content_type, body) =
-        dispatch("POST", "/api/chat/stream", &payload, &state).await;
+    let (status, content_type, body) = dispatch("POST", "/api/chat/stream", &payload, &state).await;
     assert_eq!(status, "200 OK");
     assert_eq!(content_type, "text/event-stream");
     let events = parse_sse(&String::from_utf8(body).unwrap());
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["type"], "error");
-    assert!(events[0]["message"].as_str().unwrap().contains("no provider"));
+    assert!(
+        events[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no provider")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -401,13 +448,71 @@ async fn sessions_expose_branches_and_fork_moves_the_cursor() {
     )
     .await;
     assert_eq!(status, "400 Bad Request");
-    assert!(value["error"].as_str().unwrap().contains("unknown session node"));
+    assert!(
+        value["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown session node")
+    );
 
     let (status, _, value) = call("POST", "/api/session/clear", json!({}), &state).await;
     assert_eq!(status, "200 OK");
     assert_eq!(value["ok"], true);
     let (_, _, value) = call("GET", "/api/sessions", json!({}), &state).await;
     assert_eq!(value["cursor"], Value::Null);
+}
+
+#[tokio::test]
+async fn attached_orch_forwards_effort_before_acknowledging_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().join("sessions"));
+    let tree = store.new_session_in(Some(dir.path())).unwrap();
+    let id = tree.id().to_string();
+    let mut orch = orchestrator(vec![], dir.path());
+    orch.replace_session(tree);
+    let state = state(dir.path(), Some(orch));
+    let socket = state.lock().await.socket_path.clone();
+    state.lock().await.daemon_attached = true;
+    let listener = UnixListener::bind(socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let line = BufReader::new(read)
+            .lines()
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "session.orch");
+        assert_eq!(req["params"]["session_id"], id);
+        assert_eq!(req["params"]["executor"]["reasoning_effort"], "high");
+        assert!(store.open(&id).is_ok());
+        write
+            .write_all(b"{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"busy\"}}\n")
+            .await
+            .unwrap();
+    });
+    let (status, _, _) = call(
+        "POST",
+        "/api/orch",
+        json!({"enabled":true,"executor":{"model":"test-model","reasoning_effort":"high"}}),
+        &state,
+    )
+    .await;
+    assert_ne!(status, "200 OK");
+    assert!(
+        !state
+            .lock()
+            .await
+            .orchestrator
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .is_enabled()
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -431,7 +536,10 @@ async fn orch_switches_mode_and_reports_busy_state() {
         &state,
     )
     .await;
-    assert_eq!(status, "503 Service Unavailable", "no provider config: {value}");
+    assert_eq!(
+        status, "503 Service Unavailable",
+        "no provider config: {value}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -462,9 +570,7 @@ async fn fake_daemon(socket: PathBuf) -> tokio::task::JoinHandle<()> {
                             "error": { "code": code, "message": message },
                         }),
                     };
-                    let _ = writer
-                        .write_all(format!("{response}\n").as_bytes())
-                        .await;
+                    let _ = writer.write_all(format!("{response}\n").as_bytes()).await;
                     let _ = writer.flush().await;
                 }
             });
@@ -533,13 +639,8 @@ async fn swarm_proxy_endpoints_talk_to_the_daemon() {
     assert_eq!(value["cursor"], 2);
 
     // log + diff
-    let (status, _, value) = call(
-        "GET",
-        "/api/swarm/worker/a/log?since=1",
-        json!({}),
-        &state,
-    )
-    .await;
+    let (status, _, value) =
+        call("GET", "/api/swarm/worker/a/log?since=1", json!({}), &state).await;
     assert_eq!(status, "200 OK");
     assert_eq!(value["lines"].as_array().unwrap().len(), 2);
     assert_eq!(value["next"], 3);
@@ -618,13 +719,7 @@ async fn swarm_proxy_endpoints_talk_to_the_daemon() {
     assert_eq!(value["id"], "b");
 
     // daemon-side errors surface as 502 with the daemon message
-    let (status, _, value) = call(
-        "GET",
-        "/api/swarm/worker/missing/log",
-        json!({}),
-        &state,
-    )
-    .await;
+    let (status, _, value) = call("GET", "/api/swarm/worker/missing/log", json!({}), &state).await;
     assert_eq!(status, "502 Bad Gateway");
     assert!(value["error"].as_str().unwrap().contains("no worker"));
 
@@ -704,17 +799,27 @@ async fn compaction_fold_and_unfold_roundtrip() {
 #[tokio::test]
 async fn session_new_resume_rename_delete_and_transcript_hydration() {
     let dir = tempfile::tempdir().unwrap();
-    let store = myriad_core::session::SessionStore::for_workspace(dir.path());
-    let s1 = store.new_session().unwrap();
-    let mut orch = orchestrator(vec![text_round("first reply"), text_round("second reply")], dir.path());
+    let store = myriad_core::session::SessionStore::new(dir.path().join("sessions"));
+    let s1 = store.new_session_in(Some(dir.path())).unwrap();
+    let mut orch = orchestrator(
+        vec![text_round("first reply"), text_round("second reply")],
+        dir.path(),
+    );
     orch.replace_session(s1);
     let state = state(dir.path(), Some(orch));
 
-    let (status, _, _) = call("POST", "/api/chat", json!({ "message": "first question" }), &state).await;
+    let (status, _, _) = call(
+        "POST",
+        "/api/chat",
+        json!({ "message": "first question" }),
+        &state,
+    )
+    .await;
     assert_eq!(status, "200 OK");
     let (_, _, sess1) = call("GET", "/api/sessions", json!({}), &state).await;
     let id1 = sess1["session_id"].as_str().unwrap().to_string();
-    assert_eq!(sess1["transcript"].as_array().unwrap().len(), 2);
+    assert_eq!(sess1["transcript"].as_array().unwrap().len(), 3);
+    assert_eq!(sess1["transcript"][2]["type"], "turn_footer");
 
     let (status, _, renamed) = call(
         "POST",
@@ -742,7 +847,8 @@ async fn session_new_resume_rename_delete_and_transcript_hydration() {
     assert_eq!(status, "200 OK");
     assert_eq!(resumed["session_id"], id1);
     assert_eq!(resumed["title"], "Renamed Session");
-    assert_eq!(resumed["transcript"].as_array().unwrap().len(), 2);
+    assert_eq!(resumed["transcript"].as_array().unwrap().len(), 3);
+    assert_eq!(resumed["transcript"][2]["type"], "turn_footer");
 
     let (status, _, deleted) = call(
         "POST",
@@ -766,7 +872,7 @@ async fn orch_toggle_planner_executor_and_agent_switch_persist_in_session() {
     )
     .unwrap();
 
-    let store = myriad_core::session::SessionStore::for_workspace(dir.path());
+    let store = myriad_core::session::SessionStore::new(dir.path().join("sessions"));
     let s1 = store.new_session().unwrap();
     let mut orch = orchestrator(vec![text_round("ok")], dir.path());
     orch.replace_session(s1);
@@ -777,7 +883,8 @@ async fn orch_toggle_planner_executor_and_agent_switch_persist_in_session() {
     assert_eq!(toggled["orch_enabled"], true);
     assert_eq!(toggled["mode"], "plan");
 
-    let (status, _, switched) = call("POST", "/api/orch", json!({ "agent": "reviewer" }), &state).await;
+    let (status, _, switched) =
+        call("POST", "/api/orch", json!({ "agent": "reviewer" }), &state).await;
     assert_eq!(status, "200 OK");
     assert_eq!(switched["agent"], "reviewer");
 
@@ -815,7 +922,10 @@ async fn in_process_swarm_monitor_populates_snapshot_when_daemon_offline() {
     use myriad_tools::registry::Tool;
     let ctx = ToolContext::new(dir.path());
     let _ = swarm_tool
-        .run(&ctx, json!({ "action": "task_add", "task_id": "t1", "title": "Inspect API" }))
+        .run(
+            &ctx,
+            json!({ "action": "task_add", "task_id": "t1", "title": "Inspect API" }),
+        )
         .await;
 
     let (status, _, snap) = call("GET", "/api/swarm/snapshot?since=0", json!({}), &state).await;
@@ -832,7 +942,7 @@ async fn fork_clone_and_revert_unrevert_roundtrip() {
     let target = dir.path().join("demo.txt");
     std::fs::write(&target, "v1").unwrap();
 
-    let store = myriad_core::session::SessionStore::for_workspace(dir.path());
+    let store = myriad_core::session::SessionStore::new(dir.path().join("sessions"));
     let s1 = store.new_session().unwrap();
     let mut orch = orchestrator(
         vec![
@@ -848,7 +958,13 @@ async fn fork_clone_and_revert_unrevert_roundtrip() {
     orch.replace_session(s1);
     let state = state(dir.path(), Some(orch));
 
-    let (status, _, _) = call("POST", "/api/chat", json!({ "message": "write v2" }), &state).await;
+    let (status, _, _) = call(
+        "POST",
+        "/api/chat",
+        json!({ "message": "write v2" }),
+        &state,
+    )
+    .await;
     assert_eq!(status, "200 OK");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
 
@@ -870,10 +986,17 @@ async fn fork_clone_and_revert_unrevert_roundtrip() {
     assert_eq!(status, "200 OK");
     let fork_id = forked["session_id"].as_str().unwrap().to_string();
     assert_ne!(orig_id, fork_id);
-    assert_eq!(forked["transcript"].as_array().unwrap().len(), 3);
+    assert_eq!(forked["transcript"].as_array().unwrap().len(), 4);
+    assert_eq!(forked["transcript"][3]["type"], "turn_footer");
 
     // Resume original session and test /revert + /unrevert
-    call("POST", "/api/session/resume", json!({ "session_id": orig_id }), &state).await;
+    call(
+        "POST",
+        "/api/session/resume",
+        json!({ "session_id": orig_id }),
+        &state,
+    )
+    .await;
     let (status, _, rev) = call("POST", "/api/session/revert", json!({ "steps": 1 }), &state).await;
     assert_eq!(status, "200 OK");
     assert_eq!(rev["prefill_prompt"], "write v2");
@@ -884,4 +1007,252 @@ async fn fork_clone_and_revert_unrevert_roundtrip() {
     assert_eq!(status, "200 OK");
     assert_eq!(unrev["can_unrevert"], false);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+}
+
+#[tokio::test]
+async fn session_diff_aggregates_checkpoint_changes_with_per_file_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Tester"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(ws)
+                .args(&args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(ws)
+            .args(["add", "-A"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(ws)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let scratch = ws.join(".myriad/checkpoints");
+    let base = myriad_tools::CheckpointStore::capture_git_tree(ws, &scratch).expect("base tree");
+    let store = myriad_core::session::SessionStore::for_workspace(ws);
+    let mut tree = store.new_session().unwrap();
+    let user = tree
+        .append(myriad_wire::Message::user("edit a.txt"))
+        .unwrap();
+    tree.record_checkpoint(myriad_core::session::TurnCheckpoint {
+        user_node_id: user,
+        timestamp_ms: 0,
+        git_tree: Some(base),
+        files: Vec::new(),
+        ..TurnCheckpoint::default()
+    })
+    .unwrap();
+    let mut orch = orchestrator(vec![], ws);
+    orch.replace_session(tree);
+    let state = state(ws, Some(orch));
+
+    std::fs::write(ws.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(ws.join("b.txt"), "new\n").unwrap();
+
+    let (status, _, value) = call("GET", "/api/session/diff", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["source"], "git_tree");
+    assert!(value["diff"].as_str().unwrap().contains("+two"), "{value}");
+    assert!(value["diff"].as_str().unwrap().contains("+new"), "{value}");
+    let files = value["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{value}");
+    let a = files.iter().find(|f| f["path"] == "a.txt").unwrap();
+    assert_eq!(a["added"], 1);
+    assert_eq!(a["removed"], 0);
+    let b = files.iter().find(|f| f["path"] == "b.txt").unwrap();
+    assert_eq!(b["status"], "added");
+    assert!(value["stat"].as_str().unwrap().contains("2 files changed"));
+}
+
+#[tokio::test]
+async fn session_and_status_payloads_expose_reasoning_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut orch = orchestrator(vec![], dir.path());
+    orch.agent_mut().set_reasoning_effort(Some(" HIGH ".into()));
+    let state = state(dir.path(), Some(orch));
+
+    let (status, _, sessions) = call("GET", "/api/sessions", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(sessions["model_effort"], "high");
+    assert!(sessions.get("model_provider").is_some());
+    assert!(sessions.get("planner_effort").is_some());
+    assert!(sessions.get("executor_effort").is_some());
+    assert!(sessions.get("planner_provider").is_some());
+    assert!(sessions.get("executor_provider").is_some());
+
+    let (status, _, status_body) = call("GET", "/api/status", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(status_body["model_effort"], "high");
+    assert!(status_body.get("model_provider").is_some());
+    assert!(status_body.get("planner_effort").is_some());
+    assert!(status_body.get("executor_effort").is_some());
+    assert!(status_body.get("planner_provider").is_some());
+    assert!(status_body.get("executor_provider").is_some());
+}
+
+#[tokio::test]
+async fn session_diff_handles_empty_and_binary_files_without_misreporting() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    // Backups must live under a checkpoints root (workspace-local here).
+    let backups = ws.join(".myriad").join("checkpoints");
+    std::fs::create_dir_all(&backups).unwrap();
+
+    std::fs::write(ws.join("empty.txt"), "now nonempty").unwrap();
+    std::fs::write(backups.join("empty.txt"), "").unwrap();
+    std::fs::write(ws.join("bin.dat"), [0xff, 0x00]).unwrap();
+    std::fs::write(backups.join("bin.dat"), [0xfe, 0x00]).unwrap();
+    std::fs::write(ws.join("new-empty.txt"), "local sample\n").unwrap();
+    std::fs::write(backups.join("gone.txt"), "old").unwrap();
+
+    let store = SessionStore::for_workspace(ws);
+    let mut tree = store.new_session().unwrap();
+    let user = tree.append(Message::user("edit files")).unwrap();
+    tree.record_checkpoint(TurnCheckpoint {
+        user_node_id: user,
+        timestamp_ms: 0,
+        git_tree: None,
+        files: vec![
+            FileBackup {
+                rel_path: "empty.txt".into(),
+                backup: Some(backups.join("empty.txt")),
+            },
+            FileBackup {
+                rel_path: "bin.dat".into(),
+                backup: Some(backups.join("bin.dat")),
+            },
+            FileBackup {
+                rel_path: "new-empty.txt".into(),
+                backup: None,
+            },
+            FileBackup {
+                rel_path: "gone.txt".into(),
+                backup: Some(backups.join("gone.txt")),
+            },
+        ],
+        ..TurnCheckpoint::default()
+    })
+    .unwrap();
+    let mut orch = orchestrator(vec![], ws);
+    orch.replace_session(tree);
+    let state = state(ws, Some(orch));
+
+    let (status, _, value) = call("GET", "/api/session/diff", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["source"], "checkpoint");
+    let files = value["files"].as_array().unwrap();
+    let file = |path: &str| files.iter().find(|file| file["path"] == path).unwrap();
+    assert_eq!(file("empty.txt")["status"], "modified");
+    assert_eq!(file("bin.dat")["status"], "modified");
+    assert_eq!(file("new-empty.txt")["status"], "added");
+    assert_eq!(file("new-empty.txt")["added"], 1);
+    assert_eq!(file("new-empty.txt")["removed"], 0);
+    assert_eq!(file("gone.txt")["status"], "deleted");
+    assert_eq!(file("gone.txt")["added"], 0);
+    assert_eq!(file("gone.txt")["removed"], 1);
+    assert!(value["diff"].as_str().unwrap().contains("+local sample"));
+    assert!(value["diff"].as_str().unwrap().contains("-old"));
+}
+
+#[tokio::test]
+async fn session_diff_rejects_traversal_and_foreign_backups_and_counts_full_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let backups = ws.join(".myriad").join("checkpoints");
+    std::fs::create_dir_all(&backups).unwrap();
+
+    // Legitimate entry: backup under the checkpoints root, 300 appended
+    // lines (past the 240-line render truncation, counts must stay exact).
+    let mut old = String::from("head\n");
+    let mut new = String::from("head\n");
+    for i in 0..300 {
+        new.push_str(&format!("line{i}\n"));
+    }
+    old.truncate(5);
+    std::fs::write(ws.join("big.txt"), &new).unwrap();
+    std::fs::write(backups.join("big.txt"), &old).unwrap();
+
+    // Traversal rel_path must be rejected outright.
+    std::fs::write(backups.join("evil.txt"), "secret\n").unwrap();
+    std::fs::write(dir.path().join("evil.txt"), "changed\n").unwrap();
+
+    // Backup outside any checkpoints root must be rejected.
+    std::fs::write(ws.join("foreign.txt"), "new\n").unwrap();
+    std::fs::write(ws.join("outside.txt"), "old\n").unwrap();
+
+    // Oversized backup: listed, but content skipped with a note.
+    std::fs::write(ws.join("huge.txt"), "tiny\n").unwrap();
+    let huge = "x".repeat(2 * 1024 * 1024 + 1);
+    std::fs::write(backups.join("huge.txt"), &huge).unwrap();
+
+    let store = SessionStore::for_workspace(ws);
+    let mut tree = store.new_session().unwrap();
+    let user = tree.append(Message::user("edit files")).unwrap();
+    tree.record_checkpoint(TurnCheckpoint {
+        user_node_id: user,
+        timestamp_ms: 0,
+        git_tree: None,
+        files: vec![
+            FileBackup {
+                rel_path: "big.txt".into(),
+                backup: Some(backups.join("big.txt")),
+            },
+            FileBackup {
+                rel_path: "../evil.txt".into(),
+                backup: Some(backups.join("evil.txt")),
+            },
+            FileBackup {
+                rel_path: "foreign.txt".into(),
+                backup: Some(ws.join("outside.txt")),
+            },
+            FileBackup {
+                rel_path: "huge.txt".into(),
+                backup: Some(backups.join("huge.txt")),
+            },
+        ],
+        ..TurnCheckpoint::default()
+    })
+    .unwrap();
+    let mut orch = orchestrator(vec![], ws);
+    orch.replace_session(tree);
+    let state = state(ws, Some(orch));
+
+    let (status, _, value) = call("GET", "/api/session/diff", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    let files = value["files"].as_array().unwrap();
+    let paths: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).collect();
+    assert!(paths.contains(&"big.txt"), "{value}");
+    assert!(!paths.contains(&"../evil.txt"), "{value}");
+    assert!(!paths.contains(&"foreign.txt"), "{value}");
+    let big = files.iter().find(|f| f["path"] == "big.txt").unwrap();
+    assert_eq!(big["added"], 300, "{value}");
+    assert_eq!(big["removed"], 0, "{value}");
+    let huge_file = files.iter().find(|f| f["path"] == "huge.txt").unwrap();
+    assert_eq!(huge_file["status"], "modified");
+    assert_eq!(huge_file["added"], 0);
+    assert!(value["diff"].as_str().unwrap().contains("2 MiB"), "{value}");
 }
