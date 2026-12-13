@@ -286,6 +286,19 @@ function applyTheme(theme) {
     btn.innerHTML = ICON.theme;
     btn.title = theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme';
   }
+  for (const pick of $$('[data-theme-pick]')) {
+    const on = pick.dataset.themePick === theme;
+    pick.classList.toggle('active', on);
+    pick.setAttribute('aria-pressed', String(on));
+  }
+}
+
+function setTheme(theme) {
+  if (theme !== 'light' && theme !== 'dark') return;
+  try {
+    localStorage.setItem(THEME_KEY, theme);
+  } catch {}
+  applyTheme(theme);
 }
 
 function initTheme() {
@@ -304,10 +317,7 @@ function initTheme() {
 
 function toggleTheme() {
   const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
-  try {
-    localStorage.setItem(THEME_KEY, next);
-  } catch {}
-  applyTheme(next);
+  setTheme(next);
 }
 
 // A dialog owns the focus while it is up. `inert` on the shell both keeps Tab
@@ -396,10 +406,35 @@ function closeVaultProviderPicker() {
   $('#btn-vault-provider')?.setAttribute('aria-expanded', 'false');
 }
 
+function openSettingsTab(tab = 'keys') {
+  for (const button of $$('.settings-nav button')) {
+    const on = button.dataset.settingsTab === tab;
+    button.classList.toggle('active', on);
+    button.setAttribute('aria-selected', String(on));
+    button.tabIndex = on ? 0 : -1;
+  }
+  for (const pane of $$('.settings-pane')) {
+    pane.hidden = pane.dataset.settingsPane !== tab;
+  }
+}
+
+function renderSettingsSummary() {
+  const status = state.status;
+  const wsEl = $('#settings-ws-val');
+  const daemonEl = $('#settings-daemon-val');
+  const keysEl = $('#settings-keys-val');
+  const boundWs = status?.session_workspace ?? state.sessions?.active_workspace ?? null;
+  if (wsEl) wsEl.textContent = boundWs || 'Standalone (no workspace)';
+  if (daemonEl) daemonEl.textContent = status?.daemon?.connected ? 'myriadd online' : 'in-process';
+  if (keysEl) keysEl.textContent = String(status?.vault_providers?.length ?? 0);
+}
+
 function openVaultModal(focusKey = false) {
   closeVaultProviderPicker();
+  if (focusKey) openSettingsTab('keys');
   openModal($('#vault-modal'), focusKey ? '#vault-key' : '.modal-head .icon-btn');
   renderVault();
+  renderSettingsSummary();
 }
 
 function closeVaultModal() {
@@ -635,16 +670,9 @@ function renderTitlebar() {
   }
   ws.hidden = false;
 
-  // The vault action is an icon button; its dot is the whole status readout.
-  const keys = status?.vault_providers?.length ?? 0;
   const vaultBtn = $('#btn-vault-open');
-  const vaultDot = $('#vault-dot');
-  if (vaultDot) vaultDot.className = `dot ${keys ? 'on' : 'warn'}`;
-  if (vaultBtn) {
-    const online = Boolean(status?.daemon?.connected);
-    vaultBtn.title = (keys ? `Vault · ${keys} key${keys > 1 ? 's' : ''}` : 'No key stored — open the vault')
-      + ` · ${online ? 'myriadd online' : 'in-process'}`;
-  }
+  if (vaultBtn) vaultBtn.title = 'Settings';
+  renderSettingsSummary();
 
   // Context gauge: the top-bar token pill moved next to Send as a ring, with a
   // hover popover that expands into the numbers (COUI conic progress).
@@ -1231,13 +1259,14 @@ let sessionsSig = null;
 
 function buildSessionRow(s, activeId) {
   const isActive = s.id === activeId;
-  const subParts = [`${s.message_count} msg`, formatAge(s.updated_at_ms)].filter(Boolean);
+  const age = formatAge(s.updated_at_ms);
   const label = s.title || s.id;
+  const tip = [label, `${s.message_count} msg`, age].filter(Boolean).join(' · ');
   return h(
     'div',
     {
       class: `item session-row ${isActive ? 'selected' : ''}`,
-      title: s.preview || s.title || s.id,
+      title: s.preview || tip,
     },
     [
       h('i', { class: `dot-status ${isActive ? 'active' : ''}` }),
@@ -1245,13 +1274,13 @@ function buildSessionRow(s, activeId) {
         'button',
         {
           type: 'button',
-          class: 'stack session-open',
+          class: 'session-open',
           'aria-current': isActive ? 'true' : null,
           onclick: () => resumeSession(s.id),
         },
         [
           h('span', { class: 'title', text: label }),
-          h('span', { class: 'sub', text: subParts.join(' · ') }),
+          age ? h('span', { class: 'session-age', text: age }) : null,
         ],
       ),
       h('div', { class: 'session-actions' }, [
@@ -2327,10 +2356,16 @@ function scheduleMarkdown(block) {
   });
 }
 
+function insertThinkingNode(turnEl, node) {
+  const firstAnswer = turnEl.querySelector(':scope > .turn-block.md');
+  if (firstAnswer) turnEl.insertBefore(node, firstAnswer);
+  else turnEl.append(node);
+}
+
 function appendThinking(turn, delta) {
   clearTurnPending(turn);
   let block = turn.thinking;
-  if (!block || block.done || block.el !== turn.el.lastElementChild) {
+  if (!block || block.done) {
     const pre = h('pre');
     const title = h('span', { class: 'thinking-title', text: 'Thinking…' });
     const preview = h('span', { class: 'thinking-preview' });
@@ -2343,7 +2378,7 @@ function appendThinking(turn, delta) {
     summary.addEventListener('click', () => {
       block.touched = true;
     });
-    turn.el.append(details);
+    insertThinkingNode(turn.el, details);
     const startedAt = Date.now();
     block = {
       el: details,
@@ -2380,12 +2415,12 @@ function appendThinking(turn, delta) {
 function appendThinkingRedacted(turn, label = 'Thought · summary omitted by provider') {
   clearTurnPending(turn);
   finalizeThinkingBlock(turn.thinking);
-  if (turn.el.lastElementChild?.classList?.contains('redacted')) return;
+  if (turn.el.querySelector(':scope > .thinking.redacted')) return;
   const el = h('div', { class: 'thinking redacted' }, [
     h('i', { class: 'thinking-dot static' }),
     h('span', { class: 'thinking-title', text: label }),
   ]);
-  turn.el.append(el);
+  insertThinkingNode(turn.el, el);
   const block = { el, redacted: true, done: true };
   turn.thinkings.push(block);
   turn.thinking = block;
@@ -2657,7 +2692,8 @@ function renderTranscript(items) {
     }
     if (item.type === 'thinking') {
       if (item.redacted || !item.text) {
-        turn.append(
+        insertThinkingNode(
+          turn,
           h('div', { class: 'thinking redacted' }, [
             h('i', { class: 'thinking-dot static' }),
             h('span', { class: 'thinking-title', text: 'Thought · summary omitted by provider' }),
@@ -2673,7 +2709,7 @@ function renderTranscript(items) {
           ]),
           h('pre', { text: item.text }),
         ]);
-        turn.append(details);
+        insertThinkingNode(turn, details);
       }
     } else if (item.type === 'assistant') {
       turn.append(h('div', { class: 'turn-block md', html: renderMarkdown(item.text) }));
@@ -3121,7 +3157,24 @@ async function applySessionState(
   if (refreshInspectorNow || state.tab === 'review') renderInspector();
 }
 
+function isCurrentSessionEmpty() {
+  return (
+    Boolean(state.sessions?.configured) &&
+    !state.busy &&
+    !(state.sessions?.transcript?.length) &&
+    !(state.sessions?.turns?.length) &&
+    !(state.sessions?.nodes?.length)
+  );
+}
+
 async function newSession(workspace = undefined) {
+  const currentWs = state.sessions?.active_workspace ?? state.status?.session_workspace ?? null;
+  const targetWs = workspace === undefined ? currentWs : workspace;
+  if (isCurrentSessionEmpty() && targetWs === currentWs) {
+    input?.focus();
+    toast('Already in a fresh session', 'info');
+    return;
+  }
   try {
     const data = await api.sessionNew(workspace);
     await applySessionState(data, { resetSwarm: true, hydrate: true });
@@ -3449,7 +3502,36 @@ function wire() {
   // weight as the controls it sits in — no mixed line-icon vocabularies.
   $('#btn-rail').innerHTML = ICON.rail;
   $('#btn-inspector').innerHTML = ICON.inspector;
-  $('#btn-vault-open').innerHTML = ICON.vault + '<i class="dot" id="vault-dot"></i>';
+  $('#btn-vault-open').innerHTML = ICON.vault;
+  const snavIcons = { keys: ICON.vault, appearance: ICON.theme, workspace: ICON.folder };
+  for (const button of $$('.settings-nav button')) {
+    const slot = $('.snav-i', button);
+    if (slot && snavIcons[button.dataset.settingsTab]) slot.innerHTML = snavIcons[button.dataset.settingsTab];
+    button.addEventListener('click', () => openSettingsTab(button.dataset.settingsTab));
+    button.addEventListener('keydown', (event) => {
+      const tabs = $$('.settings-nav button');
+      const from = tabs.indexOf(button);
+      let to = null;
+      if (event.key === 'ArrowDown' || event.key === 'ArrowRight') to = (from + 1) % tabs.length;
+      else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') to = (from - 1 + tabs.length) % tabs.length;
+      else if (event.key === 'Home') to = 0;
+      else if (event.key === 'End') to = tabs.length - 1;
+      if (to === null || to === from) {
+        if (to !== null) event.preventDefault();
+        return;
+      }
+      event.preventDefault();
+      tabs[to].focus();
+      openSettingsTab(tabs[to].dataset.settingsTab);
+    });
+  }
+  for (const pick of $$('[data-theme-pick]')) {
+    pick.addEventListener('click', () => setTheme(pick.dataset.themePick));
+  }
+  const composerWrap = $('.composer-wrap');
+  if (composerWrap && typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => pinToBottom()).observe(composerWrap);
+  }
   $('#btn-inspector-close').innerHTML = ICON.close;
   $('#btn-vault-close').innerHTML = ICON.close;
   $('#btn-optimize-close').innerHTML = ICON.close;

@@ -149,6 +149,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/agent",
         "switch primary agent (A/B prompts): /agent [name]",
     ),
+    ("/cd", "switch workspace directory: /cd <path|none>"),
+    (
+        "/project",
+        "manage/switch projects: /project [name|add|remove|none]",
+    ),
     (
         "/orch",
         "dual-model orchestrator: /orch on|off|planner|executor|status|<goal>",
@@ -480,6 +485,11 @@ pub enum UiEvent {
     Agent {
         name: String,
         agents: Vec<String>,
+    },
+    Workspace {
+        path: String,
+        bound: bool,
+        projects: Vec<myriad_core::ProjectEntry>,
     },
     Sessions(Vec<SessionSummary>),
     SessionLoaded {
@@ -1058,6 +1068,8 @@ struct ChildProgress {
 #[derive(Debug, Default)]
 pub struct App {
     pub workspace: String,
+    pub workspace_dir: Option<std::path::PathBuf>,
+    pub projects: Vec<myriad_core::ProjectEntry>,
     pub session_id: String,
     pub session_title: String,
     /// `(viewed subagent id, parent session id)` while the transcript shows a
@@ -1112,10 +1124,16 @@ pub struct App {
 
 impl App {
     pub fn new(workspace: impl Into<String>, model: impl Into<String>) -> Self {
+        let workspace = workspace.into();
+        let workspace_dir = {
+            let p = std::path::PathBuf::from(&workspace);
+            p.is_dir().then_some(p)
+        };
         let model = model.into();
         let context_limit = default_context_limit(&model);
         Self {
-            workspace: workspace.into(),
+            workspace,
+            workspace_dir,
             model,
             mode: "execute".into(),
             agent_name: "build".into(),
@@ -1275,6 +1293,20 @@ impl App {
                 }
                 self.agent_name = name;
                 self.agents = agents;
+            }
+            UiEvent::Workspace {
+                path,
+                bound,
+                projects,
+            } => {
+                self.workspace = if bound {
+                    path.clone()
+                } else {
+                    "standalone (no workspace)".into()
+                };
+                self.workspace_dir = bound.then(|| std::path::PathBuf::from(path));
+                self.projects = projects;
+                self.workspace_files.clear();
             }
             UiEvent::Sessions(list) => {
                 self.sessions = list;
@@ -1707,9 +1739,12 @@ impl App {
         }
     }
 
-    /// Scan `self.workspace` for up to 400 relative file paths used by `@file` completion.
+    /// Scan `self.workspace_dir` for up to 400 relative file paths used by `@file` completion.
     pub fn load_workspace_files(&mut self) {
-        let root = std::path::PathBuf::from(&self.workspace);
+        let Some(root) = self.workspace_dir.clone() else {
+            self.workspace_files.clear();
+            return;
+        };
         let mut files = Vec::new();
         collect_workspace_files(&root, &root, &mut files, 400);
         files.sort();
@@ -1825,6 +1860,7 @@ impl App {
             .collect()
     }
 
+
     /// Open the interactive `/fork` or `/revert` turn picker modal.
     pub fn open_turn_picker(&mut self, mode: TurnPickerMode) -> Option<Effect> {
         self.palette = None;
@@ -1854,6 +1890,7 @@ impl App {
             .collect()
     }
 
+
     /// Models matching the active `Modal::ModelPicker` query.
     pub fn model_picker_matches(&self) -> Vec<String> {
         let query = match &self.modal {
@@ -1878,6 +1915,7 @@ impl App {
             .collect()
     }
 
+
     /// Workspace files matching the active `@file` query (capped at 12).
     pub fn file_picker_matches(&self) -> Vec<String> {
         let Some(picker) = &self.file_picker else {
@@ -1891,6 +1929,7 @@ impl App {
             .cloned()
             .collect()
     }
+
 
     /// Seed the rail from the daemon's task list.
     pub fn seed_tasks(&mut self, tasks: &[Task]) {
@@ -2128,6 +2167,14 @@ impl App {
             " /orch subcommands "
         } else if q.starts_with("/agent ") {
             " /agent — primary agents "
+        } else if q.starts_with("/cd ") {
+            " /cd — workspace directory (Tab to browse) "
+        } else if q.starts_with("/project add ") {
+            " /project add — directory (Tab to browse) "
+        } else if q.starts_with("/project remove ") {
+            " /project remove — saved projects "
+        } else if q.starts_with("/project ") {
+            " /project — projects & actions "
         } else if q.starts_with("/model ") {
             " /model — models "
         } else if q.starts_with("/login ") {
@@ -2160,6 +2207,8 @@ impl App {
                         *name,
                         "/orch"
                             | "/agent"
+                            | "/cd"
+                            | "/project"
                             | "/swarm"
                             | "/swarm-audit"
                             | "/plan"
@@ -2236,6 +2285,127 @@ impl App {
                 .collect();
         }
 
+        if let Some(rest) = query.strip_prefix("/cd ") {
+            if rest.contains(' ') {
+                return Vec::new();
+            }
+            let lower = rest.to_lowercase();
+            let mut items = Vec::new();
+            let mut seen_paths = HashSet::new();
+            if rest.is_empty() || "none".starts_with(&lower) || "standalone".starts_with(&lower) {
+                items.push(PaletteItem {
+                    label: "none".into(),
+                    insert: "/cd none".into(),
+                    description: "unbind workspace (standalone mode)".into(),
+                    submit_on_enter: true,
+                });
+            }
+            if !rest.starts_with('/') && !rest.starts_with('~') && !rest.starts_with('.') {
+                for proj in &self.projects {
+                    if lower.is_empty()
+                        || proj.name.to_lowercase().contains(&lower)
+                        || proj.path.to_lowercase().contains(&lower)
+                    {
+                        seen_paths.insert(proj.path.clone());
+                        items.push(PaletteItem {
+                            label: proj.name.clone(),
+                            insert: format!("/cd {}", proj.path),
+                            description: format!("project · {}", proj.path),
+                            submit_on_enter: true,
+                        });
+                    }
+                }
+            }
+            for dir_item in self.complete_dir_palette("/cd", rest) {
+                let raw_path = dir_item
+                    .insert
+                    .strip_prefix("/cd ")
+                    .unwrap_or(&dir_item.insert)
+                    .trim_end_matches('/');
+                if !seen_paths.contains(raw_path) {
+                    items.push(dir_item);
+                }
+            }
+            return items;
+        }
+
+        if let Some(rest) = query.strip_prefix("/project ") {
+            if let Some(path_q) = rest.strip_prefix("add ") {
+                if path_q.contains(' ') {
+                    return Vec::new();
+                }
+                return self.complete_dir_palette("/project add", path_q);
+            }
+            if let Some(rem_q) = rest.strip_prefix("remove ") {
+                let lower = rem_q.trim().to_lowercase();
+                return self
+                    .projects
+                    .iter()
+                    .filter(|p| {
+                        lower.is_empty()
+                            || p.name.to_lowercase().contains(&lower)
+                            || p.path.to_lowercase().contains(&lower)
+                    })
+                    .map(|p| PaletteItem {
+                        label: p.name.clone(),
+                        insert: format!("/project remove {}", p.name),
+                        description: format!("remove {}", p.path),
+                        submit_on_enter: true,
+                    })
+                    .collect();
+            }
+            if rest.contains(' ') {
+                return Vec::new();
+            }
+            let lower = rest.to_lowercase();
+            let active_ws = self
+                .workspace_dir
+                .as_ref()
+                .map(|p| p.display().to_string());
+            let mut items: Vec<PaletteItem> = self
+                .projects
+                .iter()
+                .filter(|p| {
+                    lower.is_empty()
+                        || p.name.to_lowercase().contains(&lower)
+                        || p.path.to_lowercase().contains(&lower)
+                })
+                .map(|p| {
+                    let is_active = active_ws.as_deref() == Some(p.path.as_str());
+                    let insert = if p.name.contains(' ') {
+                        format!("/project {}", p.path)
+                    } else {
+                        format!("/project {}", p.name)
+                    };
+                    PaletteItem {
+                        label: p.name.clone(),
+                        insert,
+                        description: if is_active {
+                            format!("{} (active)", p.path)
+                        } else {
+                            p.path.clone()
+                        },
+                        submit_on_enter: true,
+                    }
+                })
+                .collect();
+            for (act, insert, desc, submit) in [
+                ("add", "/project add ", "register & switch to a directory", false),
+                ("remove", "/project remove ", "remove a saved project", false),
+                ("none", "/project none", "unbind workspace (standalone mode)", true),
+            ] {
+                if lower.is_empty() || act.starts_with(&lower) {
+                    items.push(PaletteItem {
+                        label: act.into(),
+                        insert: insert.into(),
+                        description: desc.into(),
+                        submit_on_enter: submit,
+                    });
+                }
+            }
+            return items;
+        }
+
         if let Some(rest) = query.strip_prefix("/model ") {
             if rest.contains(' ') {
                 return Vec::new();
@@ -2296,6 +2466,96 @@ impl App {
                 insert: format!("{prefix} {id}"),
                 label: id,
                 submit_on_enter: true,
+            })
+            .collect()
+    }
+
+    fn complete_dir_palette(&self, cmd_prefix: &str, raw_query: &str) -> Vec<PaletteItem> {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let fallback_base = self
+            .workspace_dir
+            .clone()
+            .or_else(|| home.clone())
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+
+        let expanded = if let Some(rest) = raw_query.strip_prefix("~/") {
+            home.as_ref()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| std::path::PathBuf::from(raw_query))
+        } else if raw_query == "~" {
+            home.clone().unwrap_or_else(|| std::path::PathBuf::from("~"))
+        } else if raw_query.is_empty() {
+            fallback_base.clone()
+        } else {
+            let p = std::path::PathBuf::from(raw_query);
+            if p.is_absolute() {
+                p
+            } else {
+                fallback_base.join(p)
+            }
+        };
+
+        let (parent_dir, name_prefix) = if raw_query.is_empty() || raw_query.ends_with('/') {
+            (expanded, String::new())
+        } else {
+            let parent = expanded
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| fallback_base.clone());
+            let prefix = expanded
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            (parent, prefix)
+        };
+
+        let lower_prefix = name_prefix.to_lowercase();
+        let show_hidden = name_prefix.starts_with('.');
+        let Ok(read) = std::fs::read_dir(&parent_dir) else {
+            return Vec::new();
+        };
+
+        let mut dirs: Vec<(String, std::path::PathBuf)> = read
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let name = path.file_name()?.to_str()?.to_string();
+                if !show_hidden && name.starts_with('.') {
+                    return None;
+                }
+                if !lower_prefix.is_empty() && !name.to_lowercase().starts_with(&lower_prefix) {
+                    return None;
+                }
+                Some((name, path))
+            })
+            .collect();
+        dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+        dirs.into_iter()
+            .take(12)
+            .map(|(name, path)| {
+                let display = if let Some(h) = &home
+                    && let Ok(rel) = path.strip_prefix(h)
+                {
+                    if rel.as_os_str().is_empty() {
+                        "~".to_string()
+                    } else {
+                        format!("~/{}", rel.display())
+                    }
+                } else {
+                    path.display().to_string()
+                };
+                let trimmed = display.trim_end_matches('/');
+                PaletteItem {
+                    label: format!("{name}/"),
+                    insert: format!("{cmd_prefix} {trimmed}/"),
+                    description: "Tab to browse · Enter to select".into(),
+                    submit_on_enter: true,
+                }
             })
             .collect()
     }
@@ -4860,5 +5120,64 @@ mod tests {
             app.handle_key(UiKey::Enter),
             Some(Effect::RevertTo("u1".into()))
         );
+    }
+
+    #[test]
+    fn cd_and_project_palettes_offer_secondary_hints_and_dir_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = dir.path().join("alpha-proj");
+        let beta = dir.path().join("beta-proj");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+
+        let mut app = App::new(dir.path().display().to_string(), "model-a");
+        app.ingest(UiEvent::Workspace {
+            path: dir.path().display().to_string(),
+            bound: true,
+            projects: vec![myriad_core::ProjectEntry {
+                id: "p1".into(),
+                name: "alpha".into(),
+                path: alpha.display().to_string(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }],
+        });
+        assert_eq!(app.workspace_dir.as_deref(), Some(dir.path()));
+        assert!(app.workspace_files.is_empty());
+
+        // `/cd ` shows `none`, matching saved project, and directory children.
+        app.input.text = "/cd ".into();
+        app.input.cursor = app.input.text.chars().count();
+        app.refresh_palette();
+        let matches = app.palette_matches();
+        assert!(matches.iter().any(|m| m.label == "none"));
+        assert!(matches.iter().any(|m| m.label == "alpha"));
+        assert!(matches.iter().any(|m| m.label == "beta-proj/"));
+        assert_eq!(app.palette_title(), " /cd — workspace directory (Tab to browse) ");
+
+        // `/project ` shows saved projects plus `add`, `remove`, `none`.
+        app.input.text = "/project ".into();
+        app.input.cursor = app.input.text.chars().count();
+        app.refresh_palette();
+        let p_matches = app.palette_matches();
+        assert!(p_matches.iter().any(|m| m.label == "alpha"));
+        assert!(p_matches.iter().any(|m| m.label == "add" && !m.submit_on_enter));
+        assert!(p_matches.iter().any(|m| m.label == "remove" && !m.submit_on_enter));
+        assert!(p_matches.iter().any(|m| m.label == "none" && m.submit_on_enter));
+
+        // `/project add <dir>/al` completes `alpha-proj/`.
+        app.input.text = format!("/project add {}/al", dir.path().display());
+        app.input.cursor = app.input.text.chars().count();
+        app.refresh_palette();
+        let add_matches = app.palette_matches();
+        assert!(add_matches.iter().any(|m| m.label == "alpha-proj/"));
+
+        // `/project remove ` lists saved projects.
+        app.input.text = "/project remove ".into();
+        app.input.cursor = app.input.text.chars().count();
+        app.refresh_palette();
+        let rem_matches = app.palette_matches();
+        assert_eq!(rem_matches.len(), 1);
+        assert_eq!(rem_matches[0].insert, "/project remove alpha");
     }
 }

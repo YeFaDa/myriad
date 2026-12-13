@@ -31,9 +31,7 @@
     </div>
     <div class="tb-group right">
       <button type="button" class="icon-btn" id="btn-theme" title="Toggle light / dark theme" aria-label="Toggle theme"></button>
-      <button type="button" class="icon-btn has-dot" id="btn-vault-open" title="Encrypted API key vault &amp; workspace settings" aria-label="Vault">
-        <i class="dot" id="vault-dot"></i>
-      </button>
+      <button type="button" class="icon-btn" id="btn-vault-open" title="Settings" aria-label="Settings"></button>
       <button type="button" class="icon-btn" id="btn-inspector" title="Toggle inspector (Ctrl+I)" aria-label="Toggle inspector"></button>
     </div>
   </header>
@@ -187,43 +185,87 @@
 </div>
 
 <div class="modal-backdrop" id="vault-modal" hidden role="dialog" aria-modal="true" aria-labelledby="vault-modal-title">
-  <div class="modal-dialog">
+  <div class="modal-dialog modal-settings">
     <div class="modal-head">
       <div class="modal-title-group">
-        <h2 id="vault-modal-title">Vault &amp; Workspace</h2>
-        <span class="badge">AES-256-GCM</span>
+        <h2 id="vault-modal-title">Settings</h2>
       </div>
       <button type="button" class="icon-btn small" id="btn-vault-close" aria-label="Close"></button>
     </div>
-    <div class="modal-body">
-      <section class="modal-section">
-        <p class="modal-desc">API keys are encrypted locally with AES-256-GCM and never leave this machine.</p>
-        <form class="stack" id="vault-form">
-          <div class="provider-pick" id="vault-provider-picker">
-            <input type="hidden" id="vault-provider" value="opencode-go">
-            <button type="button" class="provider-btn" id="btn-vault-provider"
-                    aria-haspopup="listbox" aria-expanded="false" aria-controls="vault-provider-list"
-                    aria-label="Provider">
-              <span class="model-id" id="vault-provider-current">opencode-go</span>
-              <i class="caret"></i>
-            </button>
-            <div class="menu menu-down" id="vault-provider-pop" hidden role="dialog" aria-label="Provider">
-              <div class="menu-list" id="vault-provider-list" role="listbox" aria-label="Providers"></div>
+    <div class="settings-layout">
+      <nav class="settings-nav" role="tablist" aria-label="Settings sections" aria-orientation="vertical">
+        <button type="button" role="tab" id="stab-keys" data-settings-tab="keys" class="active"
+                aria-selected="true" aria-controls="spane-keys" tabindex="0">
+          <i class="snav-i"></i><span>API Keys</span>
+        </button>
+        <button type="button" role="tab" id="stab-appearance" data-settings-tab="appearance"
+                aria-selected="false" aria-controls="spane-appearance" tabindex="-1">
+          <i class="snav-i"></i><span>Appearance</span>
+        </button>
+        <button type="button" role="tab" id="stab-workspace" data-settings-tab="workspace"
+                aria-selected="false" aria-controls="spane-workspace" tabindex="-1">
+          <i class="snav-i"></i><span>Workspace</span>
+        </button>
+      </nav>
+      <div class="settings-content">
+        <section class="settings-pane" id="spane-keys" data-settings-pane="keys" role="tabpanel" aria-labelledby="stab-keys" tabindex="0">
+          <div class="settings-pane-head">
+            <h3>API Key Vault</h3>
+            <span class="badge">AES-256-GCM</span>
+          </div>
+          <p class="modal-desc">API keys are encrypted locally with AES-256-GCM and never leave this machine.</p>
+          <form class="stack" id="vault-form">
+            <div class="provider-pick" id="vault-provider-picker">
+              <input type="hidden" id="vault-provider" value="opencode-go">
+              <button type="button" class="provider-btn" id="btn-vault-provider"
+                      aria-haspopup="listbox" aria-expanded="false" aria-controls="vault-provider-list"
+                      aria-label="Provider">
+                <span class="model-id" id="vault-provider-current">opencode-go</span>
+                <i class="caret"></i>
+              </button>
+              <div class="menu menu-down" id="vault-provider-pop" hidden role="dialog" aria-label="Provider">
+                <div class="menu-list" id="vault-provider-list" role="listbox" aria-label="Providers"></div>
+              </div>
+            </div>
+            <input type="password" id="vault-key" placeholder="Paste API key" autocomplete="off" spellcheck="false">
+            <button type="submit" class="btn primary" id="btn-vault-save">Save &amp; connect</button>
+          </form>
+          <div class="list compact" id="vault-list"></div>
+        </section>
+
+        <section class="settings-pane" id="spane-appearance" data-settings-pane="appearance" role="tabpanel" aria-labelledby="stab-appearance" tabindex="0" hidden>
+          <div class="settings-pane-head">
+            <h3>Appearance</h3>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Theme</span>
+              <span class="setting-desc">Switch between dark and sunlit sea-glass light surfaces.</span>
+            </div>
+            <div class="seg" role="group" aria-label="Color theme">
+              <button type="button" data-theme-pick="dark">Dark</button>
+              <button type="button" data-theme-pick="light">Light</button>
             </div>
           </div>
-          <input type="password" id="vault-key" placeholder="Paste API key" autocomplete="off" spellcheck="false">
-          <button type="submit" class="btn primary" id="btn-vault-save">Save &amp; connect</button>
-        </form>
-        <div class="list compact" id="vault-list"></div>
-      </section>
-      <section class="modal-section">
-        <div class="modal-section-label">Workspace actions</div>
-        <div class="actions-row">
-          <button type="button" class="btn small ghost" id="qa-refresh">Refresh all</button>
-          <button type="button" class="btn small ghost" id="qa-optimize">Prompt Optimize</button>
-          <button type="button" class="btn small ghost" id="qa-models">Reload models</button>
-        </div>
-      </section>
+        </section>
+
+        <section class="settings-pane" id="spane-workspace" data-settings-pane="workspace" role="tabpanel" aria-labelledby="stab-workspace" tabindex="0" hidden>
+          <div class="settings-pane-head">
+            <h3>Workspace &amp; Runtime</h3>
+          </div>
+          <dl class="kv">
+            <dt>Active workspace</dt><dd id="settings-ws-val">—</dd>
+            <dt>Daemon</dt><dd id="settings-daemon-val">—</dd>
+            <dt>Configured keys</dt><dd id="settings-keys-val">0</dd>
+          </dl>
+          <div class="modal-section-label">Actions</div>
+          <div class="actions-row">
+            <button type="button" class="btn small ghost" id="qa-refresh">Refresh all</button>
+            <button type="button" class="btn small ghost" id="qa-optimize">Prompt Optimize</button>
+            <button type="button" class="btn small ghost" id="qa-models">Reload models</button>
+          </div>
+        </section>
+      </div>
     </div>
   </div>
 </div>

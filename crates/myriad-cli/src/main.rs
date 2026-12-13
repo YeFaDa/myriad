@@ -456,6 +456,7 @@ struct Driver {
     cwd: std::path::PathBuf,
     session_workspace: Option<std::path::PathBuf>,
     store: SessionStore,
+    projects: myriad_core::ProjectStore,
     agents: Vec<AgentDef>,
     active_agent: usize,
     session: Option<(
@@ -510,6 +511,7 @@ impl Driver {
             cwd: cwd.clone(),
             session_workspace,
             store,
+            projects: myriad_core::ProjectStore::global(),
             agents,
             active_agent: 0,
             session,
@@ -864,6 +866,114 @@ impl Driver {
         let mut items = session_to_transcript(orch.agent().session());
         attach_subagent_transcripts(&mut items, &self.store, orch.agent().session_id());
         Some((id, title, items))
+    }
+
+    fn resolve_user_path(&self, raw: &str) -> std::path::PathBuf {
+        let expanded = expand_home_path(std::path::PathBuf::from(raw.trim()));
+        if expanded.is_absolute() {
+            expanded
+        } else if let Some(ws) = &self.session_workspace {
+            ws.join(expanded)
+        } else if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            home.join(expanded)
+        } else {
+            self.cwd.join(expanded)
+        }
+    }
+
+    fn switch_workspace(
+        &mut self,
+        target: Option<std::path::PathBuf>,
+        register_project: bool,
+        events: &UiEventSender,
+    ) {
+        let next_bound = match target {
+            Some(dir) => {
+                if !dir.is_dir() {
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Error,
+                        format!("directory does not exist: {}", dir.display()),
+                    );
+                    return;
+                }
+                let canonical = dir.canonicalize().unwrap_or(dir);
+                if register_project {
+                    let _ = self.projects.add(&canonical, None);
+                }
+                Some(canonical)
+            }
+            None => None,
+        };
+        let next_cwd = next_bound
+            .clone()
+            .unwrap_or_else(myriad_core::session::ephemeral_workspace);
+        self.session_workspace = next_bound.clone();
+        self.cwd = next_cwd.clone();
+
+        let prev_agent = self.active_agent_name();
+        self.agents = discover_primary_agents(&self.cwd);
+        self.active_agent = self
+            .agents
+            .iter()
+            .position(|a| a.name.eq_ignore_ascii_case(&prev_agent))
+            .unwrap_or(0);
+        let active_agent = self.active_agent_name();
+        let active_sys = self
+            .agents
+            .get(self.active_agent)
+            .map(|def| render_agent_system(def, &self.config, &self.cwd));
+
+        let mut loaded_tree: Option<SessionTree> = None;
+        if let Some((_, _, _, orch)) = self.session.as_mut() {
+            orch.agent_mut().set_workspace(&self.cwd);
+            if let Some(sys) = active_sys {
+                orch.agent_mut().set_system(sys);
+            }
+            if orch.agent().session().is_empty() {
+                let ws_str = next_bound.as_ref().map(|p| p.display().to_string());
+                let _ = orch
+                    .agent_mut()
+                    .session_mut()
+                    .update_meta(|m| m.workspace = ws_str.clone());
+                let _ = orch.sync_session_meta(Some(&active_agent), None);
+            } else if let Ok(tree) = self.store.new_session_in(self.session_workspace.as_deref()) {
+                loaded_tree = Some(tree);
+            }
+        }
+        if let Some(tree) = loaded_tree {
+            self.load_session(tree, events);
+        }
+        let _ = self.attach_fresh_swarm_tool();
+
+        let _ = events.try_send(myriad_tui::UiEvent::Workspace {
+            path: self
+                .session_workspace
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            bound: self.session_workspace.is_some(),
+            projects: self.projects.list().unwrap_or_default(),
+        });
+        let _ = events.try_send(myriad_tui::UiEvent::Agent {
+            name: active_agent,
+            agents: self.agent_names(),
+        });
+        let _ = events.try_send(myriad_tui::UiEvent::Sessions(
+            self.store
+                .list_for_workspace(self.session_workspace.as_deref())
+                .unwrap_or_default(),
+        ));
+        let label = self
+            .session_workspace
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "standalone (no workspace)".into());
+        notice(
+            events,
+            myriad_tui::NoticeLevel::Info,
+            format!("workspace → {label}"),
+        );
     }
 
     fn load_session(&mut self, tree: SessionTree, events: &UiEventSender) {
@@ -1424,6 +1534,173 @@ impl Driver {
         }
         if let Some(rest) = input.strip_prefix("/login ") {
             self.login(rest, events).await;
+            return;
+        }
+        if input == "/cd" || input.starts_with("/cd ") {
+            let arg = input.strip_prefix("/cd").unwrap_or("").trim();
+            if arg.is_empty() {
+                let current = self
+                    .session_workspace
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "standalone (no workspace)".into());
+                notice(
+                    events,
+                    myriad_tui::NoticeLevel::Info,
+                    format!("workspace: {current} · usage: /cd <path|project|none>"),
+                );
+            } else if matches!(arg, "none" | "standalone" | "-") {
+                self.switch_workspace(None, false, events);
+            } else {
+                let project_match = self
+                    .projects
+                    .list()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(arg));
+                let candidate = self.resolve_user_path(arg);
+                let target = if candidate.is_dir() {
+                    candidate
+                } else if let Some(proj) = project_match {
+                    std::path::PathBuf::from(proj.path)
+                } else {
+                    candidate
+                };
+                self.switch_workspace(Some(target), false, events);
+            }
+            return;
+        }
+        if input == "/project" || input.starts_with("/project ") {
+            let arg = input.strip_prefix("/project").unwrap_or("").trim();
+            if arg.is_empty() {
+                let list = self.projects.list().unwrap_or_default();
+                let active = self
+                    .session_workspace
+                    .as_ref()
+                    .map(|p| p.display().to_string());
+                if list.is_empty() {
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Info,
+                        "no saved projects · use `/project add <path>` or `/cd <path>`",
+                    );
+                } else {
+                    let summary = list
+                        .iter()
+                        .map(|p| {
+                            let mark = if active.as_deref() == Some(p.path.as_str()) {
+                                "*"
+                            } else {
+                                ""
+                            };
+                            format!("{mark}{} ({})", p.name, p.path)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Info,
+                        format!("projects: {summary}"),
+                    );
+                }
+                return;
+            }
+            if matches!(arg, "none" | "standalone") {
+                self.switch_workspace(None, false, events);
+                return;
+            }
+            if let Some(rest) = arg.strip_prefix("add ") {
+                let rest = rest.trim();
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let raw_path = parts.next().unwrap_or("").trim();
+                let custom_name = parts.next().map(str::trim).filter(|s| !s.is_empty());
+                if raw_path.is_empty() {
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Warn,
+                        "usage: /project add <path> [name]",
+                    );
+                    return;
+                }
+                let resolved = self.resolve_user_path(raw_path);
+                match self.projects.add(&resolved, custom_name) {
+                    Ok(entry) => {
+                        self.switch_workspace(
+                            Some(std::path::PathBuf::from(entry.path)),
+                            false,
+                            events,
+                        );
+                    }
+                    Err(error) => notice(
+                        events,
+                        myriad_tui::NoticeLevel::Error,
+                        format!("project add failed: {error}"),
+                    ),
+                }
+                return;
+            }
+            if let Some(rem) = arg.strip_prefix("remove ") {
+                let key = rem.trim();
+                if key.is_empty() {
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Warn,
+                        "usage: /project remove <name|id>",
+                    );
+                    return;
+                }
+                let list = self.projects.list().unwrap_or_default();
+                let found = list.into_iter().find(|p| {
+                    p.id == key || p.name.eq_ignore_ascii_case(key) || p.path == key
+                });
+                let Some(entry) = found else {
+                    notice(
+                        events,
+                        myriad_tui::NoticeLevel::Warn,
+                        format!("project `{key}` not found"),
+                    );
+                    return;
+                };
+                match self.projects.remove(&entry.id) {
+                    Ok(true) => {
+                        let _ = events.try_send(myriad_tui::UiEvent::Workspace {
+                            path: self
+                                .session_workspace
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                            bound: self.session_workspace.is_some(),
+                            projects: self.projects.list().unwrap_or_default(),
+                        });
+                        notice(
+                            events,
+                            myriad_tui::NoticeLevel::Info,
+                            format!("removed project `{}`", entry.name),
+                        );
+                    }
+                    Ok(false) => notice(
+                        events,
+                        myriad_tui::NoticeLevel::Warn,
+                        format!("project `{key}` not found"),
+                    ),
+                    Err(error) => notice(
+                        events,
+                        myriad_tui::NoticeLevel::Error,
+                        format!("remove failed: {error}"),
+                    ),
+                }
+                return;
+            }
+            let list = self.projects.list().unwrap_or_default();
+            if let Some(entry) = list
+                .into_iter()
+                .find(|p| p.id == arg || p.name.eq_ignore_ascii_case(arg))
+            {
+                self.switch_workspace(Some(std::path::PathBuf::from(entry.path)), false, events);
+            } else {
+                let resolved = self.resolve_user_path(arg);
+                self.switch_workspace(Some(resolved), true, events);
+            }
             return;
         }
 
@@ -2561,9 +2838,14 @@ async fn cmd_tui(
     }
     let agent_names = driver.agent_names();
     let active_agent = driver.active_agent_name();
+    let display_workspace = driver
+        .session_workspace
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "standalone (no workspace)".into());
     let mut app = match &driver.session {
         Some((provider, _, _, orch)) => {
-            let mut app = myriad_tui::App::new(cwd.display().to_string(), orch.agent().model());
+            let mut app = myriad_tui::App::new(display_workspace.clone(), orch.agent().model());
             app.session_id = orch.agent().session_id().to_string();
             app.session_title = orch.agent().session().summary().title;
             app.sessions = driver
@@ -2592,11 +2874,13 @@ async fn cmd_tui(
             app
         }
         None => {
-            let mut app = myriad_tui::App::new(cwd.display().to_string(), "unconfigured");
+            let mut app = myriad_tui::App::new(display_workspace, "unconfigured");
             app.mode = "execute".into();
             app
         }
     };
+    app.workspace_dir = driver.session_workspace.clone();
+    app.projects = driver.projects.list().unwrap_or_default();
     app.agent_name = active_agent;
     app.agents = agent_names;
 

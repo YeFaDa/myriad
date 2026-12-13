@@ -838,6 +838,11 @@ async fn session_new_resume_rename_delete_and_transcript_hydration() {
     assert_ne!(id1, id2);
     assert!(created["transcript"].as_array().unwrap().is_empty());
 
+    // Calling /api/session/new again while already in an empty session reuses it.
+    let (status, _, reused) = call("POST", "/api/session/new", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(reused["session_id"], id2);
+
     let (status, _, resumed) = call(
         "POST",
         "/api/session/resume",

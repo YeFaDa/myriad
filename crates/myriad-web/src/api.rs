@@ -1620,17 +1620,38 @@ async fn session_new(request: &Request, state: &Arc<Mutex<WebState>>) -> Respons
     let Some(orch) = slot.as_mut() else {
         return Response::error("503 Service Unavailable", "no provider configured");
     };
-    if has_workspace_key {
-        let target = match requested_workspace {
+    let target_workspace = if has_workspace_key {
+        match requested_workspace {
             Some(dir) => match guard.projects.add(&dir, None) {
                 Ok(entry) => Some(PathBuf::from(entry.path)),
                 Err(error) => return Response::error("400 Bad Request", error.to_string()),
             },
             None => None,
-        };
-        if let Err(error) = rebind_web_workspace(&mut guard, orch, target) {
-            return Response::error("400 Bad Request", error.to_string());
         }
+    } else {
+        guard.session_workspace.clone()
+    };
+    let same_scope = guard
+        .session_workspace
+        .as_deref()
+        .map(canonical_path_string)
+        == target_workspace.as_deref().map(canonical_path_string);
+    if same_scope
+        && orch.agent().session().is_empty()
+        && orch.agent_mut().session_mut().flush_meta().is_ok()
+        && guard.store.open(orch.agent().session_id()).is_ok()
+    {
+        let snapshot = OrchSnapshot::of(Some(orch));
+        let payload = session_payload(&guard, orch);
+        drop(slot);
+        guard.store_snapshot(snapshot);
+        return Response::json("200 OK", payload);
+    }
+    if has_workspace_key
+        && !same_scope
+        && let Err(error) = rebind_web_workspace(&mut guard, orch, target_workspace)
+    {
+        return Response::error("400 Bad Request", error.to_string());
     }
     let mut tree = match guard
         .store
