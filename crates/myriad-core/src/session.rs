@@ -774,6 +774,12 @@ impl SessionStore {
         self.list_matching(|_| true)
     }
 
+    /// List all top-level sessions (excluding child subagent sessions) across
+    /// every workspace and standalone session.
+    pub fn list_top_level(&self) -> anyhow::Result<Vec<SessionSummary>> {
+        self.list_matching(|meta| meta.parent.is_none())
+    }
+
     fn list_matching(
         &self,
         include: impl Fn(&SessionMeta) -> bool,

@@ -583,6 +583,7 @@ fn thinking_lines(
         }
     } else {
         let mut h = match &title {
+            Some(t) if text.trim().is_empty() => format!("\u{2234} Thought ({t})"),
             Some(t) => format!("\u{2234} Thought: {t}"),
             None => "\u{2234} Thought".to_string(),
         };
@@ -2596,7 +2597,10 @@ mod tests {
                     id: "c".into(),
                     title: String::new(),
                     parent_id: Some("p".into()),
-                    items: vec![TranscriptItem::Thinking { text: text.into() }],
+                    items: vec![TranscriptItem::Thinking {
+                        text: text.into(),
+                        redacted: false,
+                    }],
                 });
             }
             let screen = buffer_text(&app, 80, 20);

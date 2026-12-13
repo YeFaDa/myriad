@@ -26,6 +26,7 @@ pub enum TurnEvent {
     Thinking {
         text: String,
     },
+    ThinkingRedacted,
     Text {
         text: String,
     },
@@ -61,6 +62,8 @@ pub enum TurnEvent {
         cache_read_tokens: u64,
         #[serde(default)]
         cache_write_tokens: u64,
+        #[serde(default)]
+        reasoning_tokens: u64,
         /// Provider-stream duration, excluding tool execution, used to derive
         /// output tokens/sec.
         #[serde(default)]
@@ -88,6 +91,7 @@ impl TurnEvent {
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,
             cache_write_tokens: usage.cache_write_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
             elapsed_ms,
         }
     }
@@ -97,6 +101,7 @@ impl TurnEvent {
         match event {
             AgentEvent::TextDelta(text) => Self::Text { text },
             AgentEvent::ThinkingDelta(text) => Self::Thinking { text },
+            AgentEvent::ThinkingRedacted => Self::ThinkingRedacted,
             AgentEvent::RoundUsage { usage, elapsed_ms } => Self::usage(&usage, elapsed_ms),
             AgentEvent::ToolCallStarted {
                 id,
@@ -429,6 +434,8 @@ pub enum TranscriptItem {
     },
     Thinking {
         text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        redacted: bool,
     },
     Assistant {
         text: String,
@@ -513,10 +520,30 @@ pub fn history_to_transcript(messages: &[myriad_wire::Message]) -> Vec<Transcrip
                 for block in &message.content {
                     match block {
                         ContentBlock::ThinkingSigned { text, .. } if !text.trim().is_empty() => {
-                            items.push(TranscriptItem::Thinking { text: text.clone() });
+                            items.push(TranscriptItem::Thinking {
+                                text: text.clone(),
+                                redacted: false,
+                            });
                         }
                         ContentBlock::Thinking(text) if !text.trim().is_empty() => {
-                            items.push(TranscriptItem::Thinking { text: text.clone() });
+                            items.push(TranscriptItem::Thinking {
+                                text: text.clone(),
+                                redacted: false,
+                            });
+                        }
+                        ContentBlock::RedactedThinking { .. } => {
+                            items.push(TranscriptItem::Thinking {
+                                text: String::new(),
+                                redacted: true,
+                            });
+                        }
+                        ContentBlock::ThinkingSigned { text, signature }
+                            if text.trim().is_empty() && !signature.is_empty() =>
+                        {
+                            items.push(TranscriptItem::Thinking {
+                                text: String::new(),
+                                redacted: true,
+                            });
                         }
                         ContentBlock::Text(text) if !text.trim().is_empty() => {
                             items.push(TranscriptItem::Assistant { text: text.clone() });
@@ -639,6 +666,9 @@ pub fn session_to_transcript(session: &crate::session::SessionTree) -> Vec<Trans
                 }
                 if let Some(rate) = usage.cache_hit_rate() {
                     parts.push(format!("cache {:.0}%", rate * 100.0));
+                }
+                if usage.reasoning_tokens > 0 {
+                    parts.push(format!("{} think", usage.reasoning_tokens));
                 }
             }
             if !parts.is_empty() {
@@ -821,6 +851,7 @@ mod tests {
             output_tokens: 5,
             cache_read_tokens: 6,
             cache_write_tokens: 2,
+            reasoning_tokens: 0,
             elapsed_ms: 1500,
         })
         .unwrap();
@@ -869,6 +900,7 @@ mod tests {
                 output_tokens: 20,
                 cache_read_tokens: 60,
                 cache_write_tokens: 0,
+                reasoning_tokens: 0,
             }),
             elapsed_ms: 2_000,
             ..TurnCheckpoint::default()
@@ -952,7 +984,7 @@ mod tests {
         let items = history_to_transcript(&messages);
         assert_eq!(items.len(), 4);
         assert!(matches!(&items[0], TranscriptItem::User { text } if text == "check lib.rs"));
-        assert!(matches!(&items[1], TranscriptItem::Thinking { text } if text == "let me read"));
+        assert!(matches!(&items[1], TranscriptItem::Thinking { text, redacted: false } if text == "let me read"));
         assert!(matches!(
             &items[2],
             TranscriptItem::Tool { id, summary, preview, bytes, is_error, .. }

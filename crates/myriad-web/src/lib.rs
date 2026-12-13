@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use myriad_core::config::{Config, ProviderConfig};
 use myriad_core::optimizer::{OrchestratorMetrics, PromptFrictionLog};
 use myriad_core::orchestrator::Orchestrator;
+use myriad_core::project::ProjectStore;
 use myriad_core::prompt::{AgentDef, discover_primary_agents};
 use myriad_core::session::SessionStore;
 use myriad_core::subagent::{
@@ -111,6 +112,7 @@ pub struct WebState {
     /// duplicate fetches.
     pub catalog_refreshing: Arc<AtomicBool>,
     pub store: SessionStore,
+    pub projects: ProjectStore,
     pub agents: Vec<AgentDef>,
     pub active_agent: usize,
     pub metrics: OrchestratorMetrics,
@@ -133,6 +135,8 @@ pub struct WebState {
     pub events: Arc<EventBus>,
     /// Whether `myriad web` attached to a running `myriadd` agent daemon.
     pub daemon_attached: bool,
+    /// Whether this server is allowed to attach to `myriadd` for workspace-bound sessions.
+    pub daemon_enabled: bool,
     /// Credential vault directory override (`None` = `~/.config/myriad`).
     pub vault_dir: Option<PathBuf>,
 }
@@ -150,6 +154,7 @@ impl WebState {
             PlaybookStore::open(myriad_core::session::default_home().join("playbook.jsonl"))
                 .unwrap_or_else(|_| PlaybookStore::in_memory());
         let store = SessionStore::global();
+        let projects = ProjectStore::global();
         let agents = discover_primary_agents(&workspace);
         let config = Config::load_default().unwrap_or_default();
         let (cancel_tx, _) = watch::channel(0u64);
@@ -174,6 +179,7 @@ impl WebState {
             catalog: Vec::new(),
             catalog_refreshing: Arc::new(AtomicBool::new(false)),
             store,
+            projects,
             agents,
             active_agent: 0,
             orchestrator: Arc::new(Mutex::new(orchestrator)),
@@ -186,6 +192,7 @@ impl WebState {
             background_events: Arc::new(Mutex::new(background_event_rx)),
             events: Arc::new(EventBus::new()),
             daemon_attached: false,
+            daemon_enabled: false,
             metrics: OrchestratorMetrics::default(),
             friction: PromptFrictionLog::new(),
             playbook,
@@ -203,8 +210,18 @@ impl WebState {
         self
     }
 
+    pub fn with_project_store(mut self, projects: ProjectStore) -> Self {
+        self.projects = projects;
+        self
+    }
+
     pub fn with_session_workspace(mut self, workspace: Option<PathBuf>) -> Self {
         self.session_workspace = workspace;
+        self
+    }
+
+    pub fn with_daemon_enabled(mut self, enabled: bool) -> Self {
+        self.daemon_enabled = enabled;
         self
     }
 

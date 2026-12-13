@@ -12,6 +12,7 @@ pub mod memory;
 mod memory_runtime;
 pub mod optimizer;
 pub mod orchestrator;
+pub mod project;
 pub mod prompt;
 pub mod session;
 pub mod stream;
@@ -26,6 +27,7 @@ pub use myriad_wire::{
     validate_effort_against_levels, validate_reasoning_effort,
 };
 pub use orchestrator::{Guardrails, Mode, Orchestrator, OrchestratorError};
+pub use project::{ProjectEntry, ProjectStore, project_id_for};
 pub use session::{
     SessionMeta, SessionStore, SessionSummary, SessionTree, TurnCheckpoint, TurnView,
 };

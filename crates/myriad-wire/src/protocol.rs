@@ -77,6 +77,9 @@ pub struct Usage {
     /// Prompt tokens written to the provider's cache.
     #[serde(default)]
     pub cache_write_tokens: u64,
+    /// Output tokens spent on model reasoning/thinking, when reported.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
 }
 
 impl Usage {
@@ -325,6 +328,7 @@ mod tests {
             output_tokens: 2,
             cache_read_tokens: 6,
             cache_write_tokens: 2,
+            reasoning_tokens: 0,
         };
         let json = serde_json::to_string(&usage).unwrap();
         assert_eq!(serde_json::from_str::<Usage>(&json).unwrap(), usage);

@@ -982,6 +982,7 @@ async fn run_live_turn(live: Arc<LiveSession>, message: String, initial_cancel: 
                     output_tokens: outcome.usage.output_tokens,
                     cache_read_tokens: outcome.usage.cache_read_tokens,
                     cache_write_tokens: outcome.usage.cache_write_tokens,
+                    reasoning_tokens: outcome.usage.reasoning_tokens,
                     elapsed_ms: outcome.elapsed_ms,
                 });
                 live.emit(TurnEvent::Done {
@@ -1004,6 +1005,7 @@ async fn run_live_turn(live: Arc<LiveSession>, message: String, initial_cancel: 
                     output_tokens: outcome.usage.output_tokens,
                     cache_read_tokens: outcome.usage.cache_read_tokens,
                     cache_write_tokens: outcome.usage.cache_write_tokens,
+                    reasoning_tokens: outcome.usage.reasoning_tokens,
                     elapsed_ms: outcome.elapsed_ms,
                 });
                 live.emit(TurnEvent::Mode { mode });

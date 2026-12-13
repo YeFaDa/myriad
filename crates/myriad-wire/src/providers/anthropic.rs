@@ -843,7 +843,8 @@ mod tests {
                         input_tokens: 20,
                         output_tokens: 7,
                         cache_read_tokens: 5,
-                        cache_write_tokens: 3
+                        cache_write_tokens: 3,
+                        reasoning_tokens: 0,
                     }
                 );
             }

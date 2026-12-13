@@ -10,7 +10,7 @@
 //! never wedges the status, swarm or optimize routes.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use myriad_core::agent::{Agent, AgentEvent, AgentOptions, TurnOutcome};
@@ -20,8 +20,9 @@ use myriad_core::optimizer::FrictionKind;
 use myriad_core::orchestrator::{
     Guardrails, Mode, ModelSlot, ModelSpec, Orchestrator, OrchestratorError, SavedOrchConfig,
 };
-use myriad_core::prompt::{AgentDef, SystemPrompt, discover_project_rules};
-use myriad_core::session::{SessionTree, TurnCheckpoint};
+use myriad_core::project::{ProjectEntry, project_id_for};
+use myriad_core::prompt::{AgentDef, SystemPrompt, discover_primary_agents, discover_project_rules};
+use myriad_core::session::{SessionSummary, SessionTree, TurnCheckpoint, ephemeral_workspace};
 use myriad_core::stream::{
     TurnEvent, attach_subagent_transcripts, session_to_transcript, stop_reason_label, text_diff,
 };
@@ -79,11 +80,18 @@ pub async fn route(request: &Request, state: &Arc<Mutex<WebState>>) -> Response 
         ("POST", ["api", "session", "revert"]) => session_revert(request, state).await,
         ("POST", ["api", "session", "unrevert"]) => session_unrevert(state).await,
         ("POST", ["api", "session", "clear"]) => session_clear(state).await,
-        ("POST", ["api", "session", "new"]) => session_new(state).await,
+        ("POST", ["api", "session", "new"]) => session_new(request, state).await,
         ("POST", ["api", "session", "resume"]) => session_resume(request, state).await,
         ("POST", ["api", "session", "rename"]) => session_rename(request, state).await,
         ("POST", ["api", "session", "delete"]) => session_delete(request, state).await,
         ("GET", ["api", "session", "diff"]) => session_diff(state).await,
+
+        // ---- projects & directory picker ----------------------------------
+        ("GET", ["api", "projects"]) => projects_list(state).await,
+        ("POST", ["api", "projects"]) => projects_add(request, state).await,
+        ("POST", ["api", "projects", "rename"]) => projects_rename(request, state).await,
+        ("POST", ["api", "projects", "delete"]) => projects_delete(request, state).await,
+        ("GET", ["api", "fs", "dirs"]) => fs_dirs(request).await,
 
         // ---- swarm --------------------------------------------------------
         ("GET", ["api", "swarm"]) => swarm_legacy(state).await,
@@ -196,6 +204,8 @@ pub async fn dispatch(
 async fn status(state: &Arc<Mutex<WebState>>) -> Response {
     let (
         workspace,
+        session_workspace,
+        active_project_name,
         socket_path,
         busy,
         snapshot,
@@ -236,8 +246,11 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
             .iter()
             .map(|a| json!({ "name": a.name, "description": a.description }))
             .collect();
+        let (session_ws, _proj_id, proj_name) = active_project_info(&guard);
         (
             guard.workspace.display().to_string(),
+            session_ws,
+            proj_name,
             guard.socket_path.clone(),
             busy,
             snapshot,
@@ -286,6 +299,8 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
         "200 OK",
         json!({
             "workspace": workspace,
+            "session_workspace": session_workspace,
+            "active_project_name": active_project_name,
             "event_cursor": event_cursor,
             "socket": socket_path.display().to_string(),
             "daemon": daemon_info,
@@ -402,14 +417,169 @@ fn apply_web_catalog_limits(
     config.apply_catalog(orch, base_pcfg, base_catalog);
 }
 
-fn render_agent_system_for_web(def: &AgentDef, workspace: &std::path::Path) -> String {
+fn render_agent_system_for_web(
+    def: &AgentDef,
+    workspace: &std::path::Path,
+    session_workspace: Option<&std::path::Path>,
+) -> String {
     let mut system = SystemPrompt::new().base(&def.prompt);
-    if let Some(rules) = discover_project_rules(workspace) {
-        system = system.project_rules(rules);
+    if let Some(ws) = session_workspace {
+        if let Some(rules) = discover_project_rules(ws) {
+            system = system.project_rules(rules);
+        }
+        system = system.dynamic(format!("Workspace: {}", ws.display()));
+    } else {
+        system = system.dynamic("Workspace: none (standalone session)".to_string());
     }
-    system
-        .dynamic(format!("Workspace: {}", workspace.display()))
-        .render()
+    let _ = workspace;
+    system.render()
+}
+
+fn canonical_path_string(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn active_project_info(guard: &WebState) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(ws) = guard.session_workspace.as_deref() else {
+        return (None, None, None);
+    };
+    let canonical = canonical_path_string(ws);
+    if let Some(entry) = guard.projects.find_by_path(ws) {
+        return (Some(entry.path), Some(entry.id), Some(entry.name));
+    }
+    let name = Path::new(&canonical)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_string();
+    (Some(canonical.clone()), Some(project_id_for(&canonical)), Some(name))
+}
+
+fn build_workspace_groups(guard: &WebState) -> (Vec<SessionSummary>, Vec<Value>) {
+    let all = guard.store.list_top_level().unwrap_or_default();
+    let mut standalone = Vec::new();
+    let mut by_ws: Vec<(String, Vec<SessionSummary>)> = Vec::new();
+
+    for summary in all {
+        match summary.workspace.as_deref().filter(|s| !s.trim().is_empty()) {
+            None => standalone.push(summary),
+            Some(ws) => {
+                let canon = canonical_path_string(Path::new(ws));
+                if let Some((_, list)) = by_ws.iter_mut().find(|(path, _)| path == &canon) {
+                    list.push(summary);
+                } else {
+                    by_ws.push((canon, vec![summary]));
+                }
+            }
+        }
+    }
+
+    let registered = guard.projects.list().unwrap_or_default();
+    let mut seen_paths = HashSet::new();
+    let mut project_rows: Vec<(u64, Value)> = Vec::new();
+
+    let make_row = |entry: ProjectEntry, is_registered: bool, sessions: Vec<SessionSummary>| {
+        let newest = sessions.iter().map(|s| s.updated_at_ms).max().unwrap_or(0);
+        let activity = entry.updated_at_ms.max(newest);
+        let exists = Path::new(&entry.path).is_dir();
+        (
+            activity,
+            json!({
+                "id": entry.id,
+                "name": entry.name,
+                "path": entry.path,
+                "registered": is_registered,
+                "exists": exists,
+                "updated_at_ms": activity,
+                "sessions": sessions,
+            }),
+        )
+    };
+
+    for entry in registered {
+        let canon = canonical_path_string(Path::new(&entry.path));
+        seen_paths.insert(canon.clone());
+        let sessions = by_ws
+            .iter()
+            .find(|(path, _)| path == &canon)
+            .map(|(_, list)| list.clone())
+            .unwrap_or_default();
+        project_rows.push(make_row(entry, true, sessions));
+    }
+
+    for (canon, sessions) in by_ws {
+        if seen_paths.contains(&canon) {
+            continue;
+        }
+        let name = Path::new(&canon)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_string();
+        let entry = ProjectEntry {
+            id: project_id_for(&canon),
+            name,
+            path: canon,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        project_rows.push(make_row(entry, false, sessions));
+    }
+
+    project_rows.sort_by(|a, b| b.0.cmp(&a.0));
+    let projects = project_rows.into_iter().map(|(_, row)| row).collect();
+    (standalone, projects)
+}
+
+fn rebind_web_workspace(
+    guard: &mut WebState,
+    orch: &mut Orchestrator,
+    target: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let active_name = guard.active_agent_name();
+    match target {
+        Some(dir) => {
+            anyhow::ensure!(dir.is_dir(), "workspace directory does not exist: {}", dir.display());
+            let canonical = dir.canonicalize().unwrap_or(dir);
+            guard.session_workspace = Some(canonical.clone());
+            guard.workspace = canonical.clone();
+            guard.agents = discover_primary_agents(&canonical);
+            guard.active_agent = guard
+                .agents
+                .iter()
+                .position(|a| a.name.eq_ignore_ascii_case(&active_name))
+                .unwrap_or(0);
+            orch.agent_mut().set_workspace(&canonical);
+            guard.daemon_attached = guard.daemon_enabled && guard.socket_path.exists();
+        }
+        None => {
+            let scratch = ephemeral_workspace();
+            guard.session_workspace = None;
+            guard.workspace = scratch.clone();
+            guard.agents = discover_primary_agents(&scratch);
+            guard.active_agent = guard
+                .agents
+                .iter()
+                .position(|a| a.name.eq_ignore_ascii_case(&active_name))
+                .unwrap_or(0);
+            orch.agent_mut().set_workspace(&scratch);
+            guard.daemon_attached = false;
+        }
+    }
+    if let Some(def) = guard.agents.get(guard.active_agent) {
+        let sys = render_agent_system_for_web(
+            def,
+            &guard.workspace,
+            guard.session_workspace.as_deref(),
+        );
+        orch.agent_mut().set_system(sys);
+    }
+    Ok(())
 }
 
 fn rebind_session_swarm(guard: &WebState, orch: &mut Orchestrator) {
@@ -618,7 +788,11 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
             return Response::error("400 Bad Request", format!("unknown agent `{agent_req}`"));
         };
         let def = guard.agents[idx].clone();
-        let sys = render_agent_system_for_web(&def, &guard.workspace);
+        let sys = render_agent_system_for_web(
+            &def,
+            &guard.workspace,
+            guard.session_workspace.as_deref(),
+        );
         orch.agent_mut().set_system(sys);
         let agent_changed_name = Some(def.name.clone());
         message = Some(format!("agent → {}", def.name));
@@ -731,9 +905,20 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
     if let Some(rounds) = guard.config.agent.max_tool_rounds {
         options.max_tool_rounds = rounds;
     }
-    options.system = SystemPrompt::new()
-        .dynamic(format!("Workspace: {}", guard.workspace.display()))
-        .render();
+    let cached_models = config.cached_models();
+    options.reasoning_effort = cached_models
+        .iter()
+        .find(|m| m.id == config.model)
+        .and_then(myriad_wire::ModelInfo::default_reasoning_effort)
+        .or_else(|| myriad_wire::ModelInfo::new(&config.model).default_reasoning_effort());
+    options.system = match guard.session_workspace.as_deref() {
+        Some(ws) => SystemPrompt::new()
+            .dynamic(format!("Workspace: {}", ws.display()))
+            .render(),
+        None => SystemPrompt::new()
+            .dynamic("Workspace: none (standalone session)")
+            .render(),
+    };
     let session = guard
         .store
         .new_session_in(guard.session_workspace.as_deref())
@@ -1058,6 +1243,7 @@ pub async fn run_turn(
                     output_tokens: outcome.usage.output_tokens,
                     cache_read_tokens: outcome.usage.cache_read_tokens,
                     cache_write_tokens: outcome.usage.cache_write_tokens,
+                    reasoning_tokens: outcome.usage.reasoning_tokens,
                     elapsed_ms: outcome.elapsed_ms,
                 });
                 sink(TurnEvent::Done {
@@ -1082,6 +1268,7 @@ pub async fn run_turn(
                     output_tokens: outcome.usage.output_tokens,
                     cache_read_tokens: outcome.usage.cache_read_tokens,
                     cache_write_tokens: outcome.usage.cache_write_tokens,
+                    reasoning_tokens: outcome.usage.reasoning_tokens,
                     elapsed_ms: outcome.elapsed_ms,
                 });
                 sink(TurnEvent::Mode { mode: mode.clone() });
@@ -1330,6 +1517,8 @@ async fn sessions(state: &Arc<Mutex<WebState>>) -> Response {
         .store
         .list_for_workspace(guard.session_workspace.as_deref())
         .unwrap_or_default();
+    let (standalone_sessions, projects) = build_workspace_groups(&guard);
+    let (active_workspace, active_project_id, active_project_name) = active_project_info(&guard);
     let Some(orch) = slot.as_ref() else {
         return Response::json(
             "200 OK",
@@ -1341,6 +1530,11 @@ async fn sessions(state: &Arc<Mutex<WebState>>) -> Response {
                 "nodes": [],
                 "branches": [],
                 "sessions": list,
+                "standalone_sessions": standalone_sessions,
+                "projects": projects,
+                "active_workspace": active_workspace,
+                "active_project_id": active_project_id,
+                "active_project_name": active_project_name,
                 "transcript": [],
             }),
         );
@@ -1403,8 +1597,19 @@ async fn session_clear(state: &Arc<Mutex<WebState>>) -> Response {
     Response::json("200 OK", json!({ "ok": true }))
 }
 
-async fn session_new(state: &Arc<Mutex<WebState>>) -> Response {
-    let guard = state.lock().await;
+async fn session_new(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
+    let req_payload = request.json();
+    let has_workspace_key = req_payload
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("workspace"));
+    let requested_workspace = req_payload
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let mut guard = state.lock().await;
     let orchestrator = Arc::clone(&guard.orchestrator);
     let Ok(mut slot) = orchestrator.try_lock() else {
         return Response::json(
@@ -1415,6 +1620,18 @@ async fn session_new(state: &Arc<Mutex<WebState>>) -> Response {
     let Some(orch) = slot.as_mut() else {
         return Response::error("503 Service Unavailable", "no provider configured");
     };
+    if has_workspace_key {
+        let target = match requested_workspace {
+            Some(dir) => match guard.projects.add(&dir, None) {
+                Ok(entry) => Some(PathBuf::from(entry.path)),
+                Err(error) => return Response::error("400 Bad Request", error.to_string()),
+            },
+            None => None,
+        };
+        if let Err(error) = rebind_web_workspace(&mut guard, orch, target) {
+            return Response::error("400 Bad Request", error.to_string());
+        }
+    }
     let mut tree = match guard
         .store
         .new_session_in(guard.session_workspace.as_deref())
@@ -1485,14 +1702,25 @@ async fn session_resume(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
             json!({ "error": "a turn is in progress", "busy": true }),
         );
     };
-    let tree = match guard
-        .store
-        .open_for_workspace(&session_id, guard.session_workspace.as_deref())
-    {
+    let tree = match guard.store.open(&session_id) {
         Ok(tree) => tree,
         Err(error) => return Response::error("404 Not Found", error.to_string()),
     };
     let meta = tree.meta().clone();
+
+    let Some(orch) = slot.as_mut() else {
+        return Response::error("503 Service Unavailable", "no provider configured");
+    };
+    let target_ws = meta
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    if target_ws.is_some() || guard.session_workspace.is_some() {
+        let _ = rebind_web_workspace(&mut guard, orch, target_ws);
+    }
 
     if let Some(agent_name) = meta.agent.as_deref()
         && let Some(idx) = guard
@@ -1502,14 +1730,9 @@ async fn session_resume(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
     {
         guard.active_agent = idx;
     }
-    let rendered_system = guard
-        .agents
-        .get(guard.active_agent)
-        .map(|def| render_agent_system_for_web(def, &guard.workspace));
-
-    let Some(orch) = slot.as_mut() else {
-        return Response::error("503 Service Unavailable", "no provider configured");
-    };
+    let rendered_system = guard.agents.get(guard.active_agent).map(|def| {
+        render_agent_system_for_web(def, &guard.workspace, guard.session_workspace.as_deref())
+    });
     if let Some(sys) = rendered_system {
         orch.agent_mut().set_system(sys);
     }
@@ -1620,9 +1843,16 @@ async fn session_rename(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
         .store
         .list_for_workspace(guard.session_workspace.as_deref())
         .unwrap_or_default();
+    let (standalone_sessions, projects) = build_workspace_groups(&guard);
     Response::json(
         "200 OK",
-        json!({ "ok": true, "summary": summary, "sessions": list }),
+        json!({
+            "ok": true,
+            "summary": summary,
+            "sessions": list,
+            "standalone_sessions": standalone_sessions,
+            "projects": projects,
+        }),
     )
 }
 
@@ -1662,6 +1892,7 @@ async fn session_delete(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
         Err(error) => return Response::error("400 Bad Request", error.to_string()),
     };
     let snapshot = OrchSnapshot::of(slot.as_ref());
+    let (standalone_sessions, projects) = build_workspace_groups(&guard);
     let payload = slot
         .as_ref()
         .map(|orch| session_payload(&guard, orch))
@@ -1670,7 +1901,9 @@ async fn session_delete(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
                 "sessions": guard
                     .store
                     .list_for_workspace(guard.session_workspace.as_deref())
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                "standalone_sessions": standalone_sessions,
+                "projects": projects,
             })
         });
     drop(slot);
@@ -1682,6 +1915,8 @@ async fn session_delete(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
             "deleted": deleted,
             "session_id": payload.get("session_id").cloned().unwrap_or(Value::Null),
             "sessions": payload.get("sessions").cloned().unwrap_or_else(|| json!([])),
+            "standalone_sessions": payload.get("standalone_sessions").cloned().unwrap_or_else(|| json!([])),
+            "projects": payload.get("projects").cloned().unwrap_or_else(|| json!([])),
             "transcript": payload.get("transcript").cloned().unwrap_or_else(|| json!([])),
         }),
     )
@@ -1837,6 +2072,8 @@ fn session_payload(guard: &WebState, orch: &Orchestrator) -> Value {
         .store
         .list_for_workspace(guard.session_workspace.as_deref())
         .unwrap_or_default();
+    let (standalone_sessions, projects) = build_workspace_groups(&guard);
+    let (active_workspace, active_project_id, active_project_name) = active_project_info(&guard);
     let mut transcript = session_to_transcript(orch.agent().session());
     attach_subagent_transcripts(&mut transcript, &guard.store, orch.agent().session_id());
     let turns = orch.agent().session().user_turns();
@@ -1852,6 +2089,7 @@ fn session_payload(guard: &WebState, orch: &Orchestrator) -> Value {
                 "output_tokens": usage.output_tokens,
                 "cache_read_tokens": usage.cache_read_tokens,
                 "cache_write_tokens": usage.cache_write_tokens,
+                "reasoning_tokens": usage.reasoning_tokens,
             })
         });
 
@@ -1875,6 +2113,11 @@ fn session_payload(guard: &WebState, orch: &Orchestrator) -> Value {
         "nodes": nodes,
         "branches": branches,
         "sessions": sessions,
+        "standalone_sessions": standalone_sessions,
+        "projects": projects,
+        "active_workspace": active_workspace,
+        "active_project_id": active_project_id,
+        "active_project_name": active_project_name,
         "transcript": transcript,
         "turns": turns,
         "can_unrevert": can_unrevert,
@@ -1890,6 +2133,19 @@ fn session_payload(guard: &WebState, orch: &Orchestrator) -> Value {
 async fn session_diff(state: &Arc<Mutex<WebState>>) -> Response {
     let (workspace, session_id, turns, checkpoints) = {
         let guard = state.lock().await;
+        if guard.session_workspace.is_none() {
+            return Response::json(
+                "200 OK",
+                json!({
+                    "session_id": guard.cached_snapshot().session_id,
+                    "source": "none",
+                    "workspace_bound": false,
+                    "files": [],
+                    "total_additions": 0,
+                    "total_deletions": 0,
+                }),
+            );
+        }
         let orchestrator = Arc::clone(&guard.orchestrator);
         let workspace = guard.workspace.clone();
         drop(guard);
@@ -2685,4 +2941,150 @@ async fn compaction_unfold(request: &Request, state: &Arc<Mutex<WebState>>) -> R
         }
         Err(error) => Response::error("400 Bad Request", error.to_string()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// projects & directory picker
+// ---------------------------------------------------------------------------
+
+async fn projects_list(state: &Arc<Mutex<WebState>>) -> Response {
+    let guard = state.lock().await;
+    let (_standalone, projects) = build_workspace_groups(&guard);
+    let (active_workspace, active_project_id, active_project_name) = active_project_info(&guard);
+    Response::json(
+        "200 OK",
+        json!({
+            "projects": projects,
+            "active_workspace": active_workspace,
+            "active_project_id": active_project_id,
+            "active_project_name": active_project_name,
+        }),
+    )
+}
+
+async fn projects_add(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
+    let payload = request.json();
+    let raw_path = string_field(&payload, "path");
+    if raw_path.is_empty() {
+        return Response::error("400 Bad Request", "path is required");
+    }
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let guard = state.lock().await;
+    let project = match guard.projects.add(Path::new(&raw_path), name) {
+        Ok(entry) => entry,
+        Err(error) => return Response::error("400 Bad Request", error.to_string()),
+    };
+    let (standalone_sessions, projects) = build_workspace_groups(&guard);
+    Response::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "project": project,
+            "projects": projects,
+            "standalone_sessions": standalone_sessions,
+        }),
+    )
+}
+
+async fn projects_rename(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
+    let payload = request.json();
+    let id = string_field(&payload, "id");
+    let name = string_field(&payload, "name");
+    if id.is_empty() || name.is_empty() {
+        return Response::error("400 Bad Request", "id and name are required");
+    }
+    let guard = state.lock().await;
+    let project = match guard.projects.rename(&id, &name) {
+        Ok(entry) => entry,
+        Err(error) => return Response::error("400 Bad Request", error.to_string()),
+    };
+    let (standalone_sessions, projects) = build_workspace_groups(&guard);
+    Response::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "project": project,
+            "projects": projects,
+            "standalone_sessions": standalone_sessions,
+        }),
+    )
+}
+
+async fn projects_delete(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
+    let payload = request.json();
+    let id = string_field(&payload, "id");
+    if id.is_empty() {
+        return Response::error("400 Bad Request", "id is required");
+    }
+    let guard = state.lock().await;
+    let removed = match guard.projects.remove(&id) {
+        Ok(removed) => removed,
+        Err(error) => return Response::error("400 Bad Request", error.to_string()),
+    };
+    let (standalone_sessions, projects) = build_workspace_groups(&guard);
+    Response::json(
+        "200 OK",
+        json!({
+            "ok": true,
+            "removed": removed,
+            "projects": projects,
+            "standalone_sessions": standalone_sessions,
+        }),
+    )
+}
+
+async fn fs_dirs(request: &Request) -> Response {
+    let raw = request.query_str("path").unwrap_or("").trim();
+    let base = if raw.is_empty() {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"))
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| (raw == "~").then_some("")) {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    };
+    let canonical = base.canonicalize().unwrap_or(base);
+    if !canonical.is_dir() {
+        return Response::error(
+            "400 Bad Request",
+            format!("not a directory: {}", canonical.display()),
+        );
+    }
+    let parent = canonical.parent().map(|p| p.display().to_string());
+    let mut entries = Vec::new();
+    if let Ok(read) = std::fs::read_dir(&canonical) {
+        for entry in read.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            entries.push((name.starts_with('.'), name.to_string(), path.display().to_string()));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    let dirs: Vec<Value> = entries
+        .into_iter()
+        .take(200)
+        .map(|(_, name, path)| json!({ "name": name, "path": path }))
+        .collect();
+    Response::json(
+        "200 OK",
+        json!({
+            "path": canonical.display().to_string(),
+            "parent": parent,
+            "entries": dirs,
+        }),
+    )
 }

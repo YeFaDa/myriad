@@ -73,6 +73,7 @@ impl AgentOptions {
 pub enum AgentEvent {
     TextDelta(String),
     ThinkingDelta(String),
+    ThinkingRedacted,
     /// Cumulative generation counters at an intermediate tool boundary.
     RoundUsage {
         usage: Usage,
@@ -418,6 +419,12 @@ impl Agent {
 
     pub fn set_system(&mut self, system: impl Into<String>) {
         self.options.system = system.into();
+    }
+
+    /// Rebind the agent's workspace root and project memory runtime.
+    pub fn set_workspace(&mut self, root: impl Into<std::path::PathBuf>) {
+        self.ctx.set_root(root);
+        self.bind_memory();
     }
 
     pub fn tools_mut(&mut self) -> &mut ToolRegistry {
@@ -864,6 +871,9 @@ impl Agent {
                         signature,
                     } => {
                         if !block_text.is_empty() || !signature.is_empty() {
+                            if block_text.trim().is_empty() && !signature.is_empty() {
+                                on_event(AgentEvent::ThinkingRedacted);
+                            }
                             let block = if signature.is_empty() {
                                 ContentBlock::Thinking(block_text)
                             } else {
@@ -876,6 +886,7 @@ impl Agent {
                         }
                     }
                     StreamEvent::RedactedThinking { data } => {
+                        on_event(AgentEvent::ThinkingRedacted);
                         thinking_blocks
                             .push((pending.len(), ContentBlock::RedactedThinking { data }));
                     }
@@ -943,6 +954,9 @@ impl Agent {
                 total_usage.cache_write_tokens = total_usage
                     .cache_write_tokens
                     .saturating_add(usage.cache_write_tokens);
+                total_usage.reasoning_tokens = total_usage
+                    .reasoning_tokens
+                    .saturating_add(usage.reasoning_tokens);
                 return Ok(TurnOutcome {
                     text,
                     usage: total_usage,
@@ -1018,6 +1032,7 @@ impl Agent {
             last_usage.output_tokens += usage.output_tokens;
             last_usage.cache_read_tokens += usage.cache_read_tokens;
             last_usage.cache_write_tokens += usage.cache_write_tokens;
+            last_usage.reasoning_tokens += usage.reasoning_tokens;
 
             if calls.is_empty() {
                 return Ok(TurnOutcome {

@@ -83,6 +83,7 @@ fn state(dir: &Path, orchestrator: Option<Orchestrator>) -> Arc<Mutex<WebState>>
     let mut state = WebState::new(dir, orchestrator, None, Resilience::new());
     // Keep tests off the real ~/.myriad store.
     state.store = myriad_core::session::SessionStore::new(dir.join("sessions"));
+    state.projects = myriad_core::project::ProjectStore::open(dir.join("projects.json"));
     state.vault_dir = Some(dir.join("vault"));
     state.socket_path = dir.join("myriadd.sock");
     Arc::new(Mutex::new(state))
@@ -862,6 +863,119 @@ async fn session_new_resume_rename_delete_and_transcript_hydration() {
 }
 
 #[tokio::test]
+async fn separates_projects_from_standalone_sessions_and_rebinds_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj_dir = dir.path().join("alpha-repo");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let store = myriad_core::session::SessionStore::new(dir.path().join("sessions"));
+    let standalone_tree = store.new_session_in(None).unwrap();
+    let mut orch = orchestrator(vec![text_round("ok"), text_round("ok")], dir.path());
+    orch.replace_session(standalone_tree);
+    let state = state(dir.path(), Some(orch));
+    {
+        let mut guard = state.lock().await;
+        guard.session_workspace = None;
+    }
+
+    // Create a standalone session explicitly.
+    let (status, _, s_res) = call(
+        "POST",
+        "/api/session/new",
+        json!({ "workspace": null }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert!(s_res["active_workspace"].is_null());
+    let standalone_id = s_res["session_id"].as_str().unwrap().to_string();
+
+    // Add a project and create a workspace-bound session in it.
+    let (status, _, p_added) = call(
+        "POST",
+        "/api/projects",
+        json!({ "path": proj_dir.display().to_string(), "name": "Alpha" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(p_added["project"]["name"], "Alpha");
+
+    let (status, _, p_res) = call(
+        "POST",
+        "/api/session/new",
+        json!({ "workspace": proj_dir.display().to_string() }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(p_res["active_project_name"], "Alpha");
+    let proj_session_id = p_res["session_id"].as_str().unwrap().to_string();
+    assert_ne!(standalone_id, proj_session_id);
+
+    // Resuming the standalone session unbinds the workspace cleanly.
+    let (status, _, resumed) = call(
+        "POST",
+        "/api/session/resume",
+        json!({ "session_id": standalone_id }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert!(resumed["active_workspace"].is_null());
+    assert_eq!(resumed["standalone_sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(resumed["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        resumed["projects"][0]["sessions"].as_array().unwrap().len(),
+        1
+    );
+
+    let (status, _, st) = call("GET", "/api/status", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert!(st["session_workspace"].is_null());
+
+    let (status, _, listed) = call("GET", "/api/projects", json!({}), &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
+    let project_id = listed["projects"][0]["id"].as_str().unwrap().to_string();
+
+    let (status, _, renamed) = call(
+        "POST",
+        "/api/projects/rename",
+        json!({ "id": project_id, "name": "Beta" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(renamed["project"]["name"], "Beta");
+
+    let (status, _, dirs) = call(
+        "GET",
+        &format!("/api/fs/dirs?path={}", dir.path().display()),
+        json!({}),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert!(
+        dirs["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "alpha-repo")
+    );
+
+    let (status, _, deleted) = call(
+        "POST",
+        "/api/projects/delete",
+        json!({ "id": project_id }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(deleted["removed"], true);
+}
+
+#[tokio::test]
 async fn orch_toggle_planner_executor_and_agent_switch_persist_in_session() {
     let dir = tempfile::tempdir().unwrap();
     let agents_dir = dir.path().join(".myriad/agents");
@@ -873,7 +987,7 @@ async fn orch_toggle_planner_executor_and_agent_switch_persist_in_session() {
     .unwrap();
 
     let store = myriad_core::session::SessionStore::new(dir.path().join("sessions"));
-    let s1 = store.new_session().unwrap();
+    let s1 = store.new_session_in(Some(dir.path())).unwrap();
     let mut orch = orchestrator(vec![text_round("ok")], dir.path());
     orch.replace_session(s1);
     let state = state(dir.path(), Some(orch));
@@ -943,7 +1057,7 @@ async fn fork_clone_and_revert_unrevert_roundtrip() {
     std::fs::write(&target, "v1").unwrap();
 
     let store = myriad_core::session::SessionStore::new(dir.path().join("sessions"));
-    let s1 = store.new_session().unwrap();
+    let s1 = store.new_session_in(Some(dir.path())).unwrap();
     let mut orch = orchestrator(
         vec![
             tool_round(

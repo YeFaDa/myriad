@@ -275,11 +275,37 @@ impl ResponsesState {
                     });
                 }
             }
-            Some("response.output_item.done") => {
-                if value["item"]["type"] == "reasoning"
-                    && let Some(event) = super::complete_thinking(&mut self.thinking)
+            Some("response.reasoning_summary_text.done")
+            | Some("response.reasoning_text.done") => {
+                if self.thinking.is_empty()
+                    && let Some(text) = value.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
                 {
-                    events.push(event);
+                    self.thinking.push_str(text);
+                    events.push(StreamEvent::ThinkingDelta {
+                        text: text.to_string(),
+                    });
+                }
+            }
+            Some("response.output_item.done") => {
+                if value["item"]["type"] == "reasoning" {
+                    if self.thinking.is_empty()
+                        && let Some(summary) = value["item"]["summary"].as_array()
+                    {
+                        for part in summary {
+                            if let Some(text) = part.get("text").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                self.thinking.push_str(text);
+                                events.push(StreamEvent::ThinkingDelta {
+                                    text: text.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    if let Some(event) = super::complete_thinking(&mut self.thinking) {
+                        events.push(event);
+                    }
                 }
             }
             Some("response.output_item.added") => {
@@ -343,6 +369,12 @@ impl ResponsesState {
                             .and_then(Value::as_u64)
                         {
                             self.usage.cache_read_tokens = tokens;
+                        }
+                        if let Some(tokens) = usage
+                            .pointer("/output_tokens_details/reasoning_tokens")
+                            .and_then(Value::as_u64)
+                        {
+                            self.usage.reasoning_tokens = tokens;
                         }
                     }
                     if let Some(output) = response.get("output").and_then(Value::as_array)
@@ -451,6 +483,7 @@ mod tests {
                         output_tokens: 3,
                         cache_read_tokens: 7,
                         cache_write_tokens: 0,
+                        reasoning_tokens: 0,
                     },
                 }
             );
@@ -512,5 +545,39 @@ mod tests {
         assert_eq!(body["reasoning"]["effort"], "none");
         assert!(body["reasoning"].get("summary").is_none());
         assert!(body.get("include").is_none());
+    }
+
+    #[test]
+    fn parses_reasoning_tokens_and_done_summary_fallback() {
+        let mut state = ResponsesState::default();
+        let events = [
+            json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "summarized plan"}]
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 20,
+                        "output_tokens_details": {"reasoning_tokens": 14}
+                    }
+                }
+            }),
+        ];
+        let mut out = Vec::new();
+        for ev in &events {
+            out.extend(state.handle(ev));
+        }
+        assert!(matches!(&out[0], StreamEvent::ThinkingDelta { text } if text == "summarized plan"));
+        assert!(matches!(&out[1], StreamEvent::ThinkingBlockComplete { text, .. } if text == "summarized plan"));
+        match state.finish() {
+            StreamEvent::Done { usage, .. } => assert_eq!(usage.reasoning_tokens, 14),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

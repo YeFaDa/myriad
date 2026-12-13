@@ -62,6 +62,8 @@ const ICON = {
   check: icon(24, '<path d="M9,12.435L13.388,17L23,7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'),
   stop: icon(24, '<rect x="7.5" y="7.5" width="9" height="9" rx="2.2"/>'),
   pause: icon(24, '<rect x="6.5" y="5.5" width="3.8" height="13" rx="1.6"/><rect x="13.7" y="5.5" width="3.8" height="13" rx="1.6"/>'),
+  folder: icon(24, '<path d="M3,6.6C3,5.164 4.164,4 5.6,4H9.414C9.944,4 10.453,4.211 10.828,4.586L12.243,6H18.4C19.836,6 21,7.164 21,8.6V17.4C21,18.836 19.836,20 18.4,20H5.6C4.164,20 3,18.836 3,17.4V6.6Z"/>'),
+  chevron: icon(24, '<path d="M9,6L15,12L9,18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'),
 };
 
 const SLASH_COMMANDS = [
@@ -91,6 +93,21 @@ const KIND_BADGE = {
   'verify.merged': 'ok',
 };
 
+function loadCollapsedProjects() {
+  try {
+    const raw = JSON.parse(localStorage.getItem('myriad-collapsed-projects') || '[]');
+    return new Set(Array.isArray(raw) ? raw : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedProjects() {
+  try {
+    localStorage.setItem('myriad-collapsed-projects', JSON.stringify([...state.collapsedProjects]));
+  } catch {}
+}
+
 const state = {
   status: null,
   lastUsage: null,
@@ -104,7 +121,23 @@ const state = {
   selectedWorker: null,
   workerDiff: '',
   workerDiffError: null,
-  sessions: { configured: false, session_id: null, title: '', cursor: null, nodes: [], branches: [], sessions: [], transcript: [] },
+  sessions: {
+    configured: false,
+    session_id: null,
+    title: '',
+    cursor: null,
+    nodes: [],
+    branches: [],
+    sessions: [],
+    standalone_sessions: [],
+    projects: [],
+    active_workspace: null,
+    active_project_id: null,
+    active_project_name: null,
+    transcript: [],
+  },
+  collapsedProjects: loadCollapsedProjects(),
+  projectBrowser: { path: '', parent: null, entries: [], loading: false, error: null },
   hydratedSessionId: null,
   optimize: null,
   sessionDiff: null,
@@ -383,6 +416,99 @@ function closeOptimizeModal() {
   closeModal($('#optimize-modal'));
 }
 
+function openProjectModal() {
+  const nameInput = $('#project-name-input');
+  if (nameInput) nameInput.value = '';
+  const initialPath = state.status?.session_workspace || state.sessions?.active_workspace || '';
+  openModal($('#project-modal'), '#project-path-input');
+  void browseDirs(initialPath);
+}
+
+function closeProjectModal() {
+  closeModal($('#project-modal'));
+}
+
+async function browseDirs(path = '') {
+  const list = $('#project-dir-list');
+  const pathInput = $('#project-path-input');
+  const upBtn = $('#btn-project-up');
+  state.projectBrowser.loading = true;
+  state.projectBrowser.error = null;
+  if (list) list.replaceChildren(h('div', { class: 'rail-empty', text: 'Loading directories…' }));
+  try {
+    const res = await api.fsDirs(path);
+    state.projectBrowser = {
+      path: res.path || '',
+      parent: res.parent || null,
+      entries: res.entries || [],
+      loading: false,
+      error: null,
+    };
+    if (pathInput && res.path) pathInput.value = res.path;
+    if (upBtn) upBtn.disabled = !res.parent;
+    renderProjectDirList();
+  } catch (error) {
+    state.projectBrowser.loading = false;
+    state.projectBrowser.error = error.message;
+    if (upBtn) upBtn.disabled = !state.projectBrowser.parent;
+    if (list) list.replaceChildren(h('div', { class: 'rail-empty', text: error.message }));
+  }
+}
+
+function renderProjectDirList() {
+  const list = $('#project-dir-list');
+  if (!list) return;
+  const entries = state.projectBrowser.entries || [];
+  if (!entries.length) {
+    list.replaceChildren(h('div', { class: 'rail-empty', text: 'No subdirectories' }));
+    return;
+  }
+  list.replaceChildren(
+    ...entries.map((entry) =>
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'dir-row',
+          role: 'option',
+          title: entry.path,
+          onclick: () => browseDirs(entry.path),
+        },
+        [h('span', { class: 'dir-icon', html: ICON.folder }), h('span', { text: entry.name })],
+      ),
+    ),
+  );
+}
+
+async function submitAddProject() {
+  const path = $('#project-path-input')?.value?.trim() || '';
+  const name = $('#project-name-input')?.value?.trim() || '';
+  if (!path) return toast('Enter a project directory path', 'error');
+  const submitBtn = $('#btn-project-submit');
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    const res = await api.projectAdd(path, name);
+    state.sessions.projects = res.projects || [];
+    state.sessions.standalone_sessions = res.standalone_sessions || state.sessions.standalone_sessions || [];
+    if (res.project?.id) {
+      state.collapsedProjects.delete(res.project.id);
+      saveCollapsedProjects();
+    }
+    closeProjectModal();
+    renderSessions();
+    toast(`Added project ${res.project?.name || workspaceLabel(path)}`, 'ok');
+    if (state.status?.configured && res.project?.path) {
+      await newSession(res.project.path);
+    } else {
+      await refreshSessions();
+    }
+  } catch (error) {
+    reportError(error);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
 // ------------------------------------------------------------------- layout
 
 const app = $('#app');
@@ -448,6 +574,7 @@ function toggleInspector(force) {
  *  one — otherwise a menu left open would also abort the turn behind it. */
 function dismissTopLayer() {
   if (!$('#vault-provider-pop')?.hidden) return closeVaultProviderPicker(), true;
+  if (!$('#project-modal')?.hidden) return closeProjectModal(), true;
   if (!$('#optimize-modal').hidden) return closeOptimizeModal(), true;
   if (!$('#vault-modal').hidden) return closeVaultModal(), true;
   if (!$('#model-pop').hidden) return closeModelPicker(), true;
@@ -495,10 +622,18 @@ function workspaceLabel(path) {
 function renderTitlebar() {
   const status = state.status;
   const ws = $('#ws-path');
-  const wsLabel = status?.workspace ? workspaceLabel(status.workspace) : '';
-  ws.textContent = wsLabel;
-  ws.title = status?.workspace || '';
-  ws.hidden = !wsLabel;
+  const boundWs = status?.session_workspace ?? state.sessions?.active_workspace ?? null;
+  if (boundWs) {
+    ws.textContent =
+      status?.active_project_name || state.sessions?.active_project_name || workspaceLabel(boundWs);
+    ws.title = boundWs;
+    ws.classList.remove('standalone');
+  } else {
+    ws.textContent = 'Standalone · No workspace';
+    ws.title = 'Unbound session — no workspace attached';
+    ws.classList.add('standalone');
+  }
+  ws.hidden = false;
 
   // The vault action is an icon button; its dot is the whole status readout.
   const keys = status?.vault_providers?.length ?? 0;
@@ -892,30 +1027,97 @@ function renderEffortRow() {
     row.replaceChildren();
     return;
   }
-  const chips = [{ value: '', label: 'Auto' }, ...levels.map((level) => ({
-    value: level,
-    label: EFFORT_LABELS[level] || level,
-  }))];
-  row.replaceChildren(
-    ...chips.map((chip) =>
-      h('button', {
-        type: 'button',
-        'data-effort': chip.value,
-        class: active === chip.value ? 'active' : '',
-        'aria-pressed': String(active === chip.value),
-        onclick: () => applyEffort(chip.value),
-      }, chip.label),
-    ),
+  const stops = [
+    { value: '', label: 'Auto' },
+    ...levels.map((level) => ({
+      value: level,
+      label: EFFORT_LABELS[level] || level,
+    })),
+  ];
+  const foundIdx = stops.findIndex((s) => s.value === active);
+  const activeIdx = foundIdx >= 0 ? foundIdx : 0;
+  const maxIdx = Math.max(1, stops.length - 1);
+  const ratio = stops.length > 1 ? activeIdx / maxIdx : 0;
+
+  const valueEl = h('span', { class: 'effort-value', text: stops[activeIdx].label });
+  const tickEls = stops.map((_, index) =>
+    h('span', {
+      class: 'coui-slider-tick',
+      'data-active': String(index <= activeIdx),
+      'data-current': String(index === activeIdx),
+    }),
   );
-  // A model can advertise more levels than fit in 256dp; the kit's ChipTabRow
-  // scrolls the selected chip into view instead of letting the fade hide it.
-  const chosen = row.querySelector('.active');
-  if (chosen) {
-    const bounds = row.getBoundingClientRect();
-    const chip = chosen.getBoundingClientRect();
-    if (chip.right > bounds.right - 14) row.scrollLeft += chip.right - (bounds.right - 14);
-    else if (chip.left < bounds.left) row.scrollLeft -= bounds.left - chip.left;
-  }
+  const rangeEl = h('input', {
+    type: 'range',
+    class: 'coui-slider-input',
+    min: 0,
+    max: stops.length - 1,
+    step: 1,
+    value: activeIdx,
+    'aria-label': 'Reasoning effort',
+    'aria-valuetext': stops[activeIdx].label,
+  });
+  const sliderEl = h(
+    'div',
+    {
+      class: 'coui-slider',
+      style: `--ratio:${ratio}`,
+      'data-dragging': 'false',
+    },
+    [
+      h('div', { class: 'coui-slider-track' }, [
+        h('div', { class: 'coui-slider-fill' }),
+        h('div', { class: 'coui-slider-ticks' }, tickEls),
+      ]),
+      h('div', { class: 'coui-slider-thumb' }),
+      rangeEl,
+    ],
+  );
+
+  const syncVisual = (idx) => {
+    const clamped = Math.max(0, Math.min(stops.length - 1, idx));
+    const nextRatio = stops.length > 1 ? clamped / maxIdx : 0;
+    sliderEl.style.setProperty('--ratio', String(nextRatio));
+    valueEl.textContent = stops[clamped].label;
+    rangeEl.setAttribute('aria-valuetext', stops[clamped].label);
+    tickEls.forEach((tick, i) => {
+      tick.dataset.active = String(i <= clamped);
+      tick.dataset.current = String(i === clamped);
+    });
+  };
+
+  rangeEl.addEventListener('pointerdown', () => {
+    sliderEl.dataset.dragging = 'true';
+  });
+  const endDrag = () => {
+    sliderEl.dataset.dragging = 'false';
+  };
+  rangeEl.addEventListener('pointerup', endDrag);
+  rangeEl.addEventListener('pointercancel', endDrag);
+  rangeEl.addEventListener('input', () => {
+    syncVisual(Number(rangeEl.value));
+  });
+  rangeEl.addEventListener('change', () => {
+    const idx = Number(rangeEl.value);
+    const chosen = stops[idx];
+    if (!chosen) return;
+    syncVisual(idx);
+    if (chosen.value !== active) {
+      void applyEffort(chosen.value);
+    }
+  });
+
+  row.replaceChildren(
+    h('div', { class: 'effort-head' }, [
+      h('span', { class: 'effort-label', text: 'Reasoning' }),
+      valueEl,
+    ]),
+    sliderEl,
+    h('div', { class: 'effort-ends' }, [
+      h('span', { text: stops[0].label }),
+      h('span', { text: stops[stops.length - 1].label }),
+    ]),
+  );
 }
 
 /** Apply an effort level to whichever slot the picker targets. */
@@ -1027,88 +1229,252 @@ async function loadModels() {
 
 let sessionsSig = null;
 
+function buildSessionRow(s, activeId) {
+  const isActive = s.id === activeId;
+  const subParts = [`${s.message_count} msg`, formatAge(s.updated_at_ms)].filter(Boolean);
+  const label = s.title || s.id;
+  return h(
+    'div',
+    {
+      class: `item session-row ${isActive ? 'selected' : ''}`,
+      title: s.preview || s.title || s.id,
+    },
+    [
+      h('i', { class: `dot-status ${isActive ? 'active' : ''}` }),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'stack session-open',
+          'aria-current': isActive ? 'true' : null,
+          onclick: () => resumeSession(s.id),
+        },
+        [
+          h('span', { class: 'title', text: label }),
+          h('span', { class: 'sub', text: subParts.join(' · ') }),
+        ],
+      ),
+      h('div', { class: 'session-actions' }, [
+        h('button', {
+          class: 'icon-btn tiny',
+          type: 'button',
+          title: 'Rename session',
+          'aria-label': `Rename ${label}`,
+          html: ICON.edit,
+          onclick: (e) => {
+            e.stopPropagation();
+            promptRenameSession(s);
+          },
+        }),
+        h('button', {
+          class: 'icon-btn tiny',
+          type: 'button',
+          title: 'Delete session',
+          'aria-label': `Delete ${label}`,
+          html: ICON.trash,
+          onclick: (e) => {
+            e.stopPropagation();
+            deleteSession(s.id);
+          },
+        }),
+      ]),
+    ],
+  );
+}
+
+function toggleProjectCollapse(projectId) {
+  if (!projectId) return;
+  if (state.collapsedProjects.has(projectId)) state.collapsedProjects.delete(projectId);
+  else state.collapsedProjects.add(projectId);
+  saveCollapsedProjects();
+  renderSessions();
+}
+
+function promptRenameProject(project) {
+  const next = window.prompt('Rename project:', project.name || workspaceLabel(project.path));
+  if (next && next.trim()) {
+    void renameProject(project.id, next.trim());
+  }
+}
+
+async function renameProject(projectId, name) {
+  try {
+    const data = await api.projectRename(projectId, name);
+    state.sessions.projects = data.projects || [];
+    state.sessions.standalone_sessions = data.standalone_sessions || state.sessions.standalone_sessions || [];
+    renderSessions();
+    await refreshStatus();
+    toast(`Project renamed → ${name}`, 'ok');
+  } catch (error) {
+    reportError(error);
+  }
+}
+
+async function deleteProject(project) {
+  try {
+    const data = await api.projectDelete(project.id);
+    state.sessions.projects = data.projects || [];
+    state.sessions.standalone_sessions = data.standalone_sessions || state.sessions.standalone_sessions || [];
+    renderSessions();
+    toast(`Removed project ${project.name}`, 'ok');
+  } catch (error) {
+    reportError(error);
+  }
+}
+
 function renderSessions() {
   const list = $('#session-list');
-  const { configured, session_id: activeId, sessions = [] } = state.sessions;
+  const {
+    configured,
+    session_id: activeId,
+    standalone_sessions: standalone = [],
+    projects = [],
+    active_project_id: activeProjectId = null,
+  } = state.sessions;
+  const collapsed = [...state.collapsedProjects].sort();
   const sig = JSON.stringify([
     Boolean(configured),
     activeId || '',
-    sessions.map((s) => [s.id, s.title || '', s.message_count || 0, s.updated_at_ms || 0]),
+    activeProjectId || '',
+    collapsed,
+    standalone.map((s) => [s.id, s.title || '', s.message_count || 0, s.updated_at_ms || 0]),
+    projects.map((p) => [
+      p.id,
+      p.name,
+      p.path,
+      Boolean(p.registered),
+      (p.sessions || []).map((s) => [s.id, s.title || '', s.message_count || 0, s.updated_at_ms || 0]),
+    ]),
   ]);
   if (sig === sessionsSig && list.firstChild) return;
   sessionsSig = sig;
-  if (!configured) {
-    list.replaceChildren(
-      h('div', { class: 'empty' }, [
-        h('strong', { text: 'No session yet' }),
-        'Nothing stored locally.',
-      ]),
-    );
-    return;
-  }
-  if (!sessions.length) {
-    list.replaceChildren(
-      h('div', { class: 'empty' }, [
-        h('strong', { text: 'Fresh session' }),
-        'Send a message — saved sessions appear here automatically.',
-      ]),
-    );
-    return;
-  }
-  list.replaceChildren(
-    ...sessions.map((s) => {
-      const isActive = s.id === activeId;
-      const subParts = [`${s.message_count} msg`, formatAge(s.updated_at_ms)].filter(Boolean);
-      const label = s.title || s.id;
-      return h(
-        'div',
-        {
-          class: `item session-row ${isActive ? 'selected' : ''}`,
-          title: s.preview || s.title,
-        },
-        [
-          h('i', { class: `dot-status ${isActive ? 'active' : ''}` }),
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'stack session-open',
-              'aria-current': isActive ? 'true' : null,
-              onclick: () => resumeSession(s.id),
+
+  const standaloneSection = h('section', { class: 'rail-section', 'aria-label': 'Sessions' }, [
+    h('div', { class: 'rail-section-head' }, [
+      h('span', { text: 'Sessions', title: 'Standalone chats without a bound workspace' }),
+      h('button', {
+        type: 'button',
+        class: 'icon-btn tiny',
+        title: 'New standalone session',
+        'aria-label': 'New standalone session',
+        html: ICON.plus,
+        onclick: () => newSession(null),
+      }),
+    ]),
+    h(
+      'div',
+      { class: 'list' },
+      standalone.length
+        ? standalone.map((s) => buildSessionRow(s, activeId))
+        : [
+            h('div', {
+              class: 'rail-empty',
+              text: configured ? 'No standalone sessions' : 'Configure a key in Vault to start',
+            }),
+          ],
+    ),
+  ]);
+
+  const projectNodes = projects.length
+    ? projects.map((project) => {
+        const isCollapsed = state.collapsedProjects.has(project.id);
+        const isCurrent = project.id === activeProjectId;
+        const pSessions = project.sessions || [];
+        const actions = [
+          h('button', {
+            type: 'button',
+            class: 'icon-btn tiny',
+            title: `New session in ${project.name}`,
+            'aria-label': `New session in ${project.name}`,
+            html: ICON.plus,
+            onclick: (e) => {
+              e.stopPropagation();
+              state.collapsedProjects.delete(project.id);
+              saveCollapsedProjects();
+              void newSession(project.path);
             },
-            [
-              h('span', { class: 'title', text: label }),
-              h('span', { class: 'sub', text: subParts.join(' · ') }),
-            ],
-          ),
-          h('div', { class: 'session-actions' }, [
+          }),
+        ];
+        if (project.registered) {
+          actions.push(
             h('button', {
-              class: 'icon-btn tiny',
               type: 'button',
-              title: 'Rename session',
-              'aria-label': `Rename ${label}`,
+              class: 'icon-btn tiny',
+              title: `Rename ${project.name}`,
+              'aria-label': `Rename ${project.name}`,
               html: ICON.edit,
               onclick: (e) => {
                 e.stopPropagation();
-                promptRenameSession(s);
+                promptRenameProject(project);
               },
             }),
             h('button', {
-              class: 'icon-btn tiny',
               type: 'button',
-              title: 'Delete session',
-              'aria-label': `Delete ${label}`,
+              class: 'icon-btn tiny',
+              title: `Remove ${project.name} from sidebar`,
+              'aria-label': `Remove ${project.name}`,
               html: ICON.trash,
               onclick: (e) => {
                 e.stopPropagation();
-                deleteSession(s.id);
+                void deleteProject(project);
               },
             }),
-          ]),
-        ],
-      );
-    }),
-  );
+          );
+        }
+
+        return h(
+          'div',
+          {
+            class: `project-group ${isCollapsed ? 'collapsed' : ''} ${isCurrent ? 'active-project' : ''}`,
+          },
+          [
+            h('div', { class: 'project-row' }, [
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'project-toggle',
+                  title: project.path,
+                  'aria-expanded': String(!isCollapsed),
+                  onclick: () => toggleProjectCollapse(project.id),
+                },
+                [
+                  h('span', { class: 'project-chevron', html: ICON.chevron }),
+                  h('span', { class: 'project-folder', html: ICON.folder }),
+                  h('span', { class: 'project-name', text: project.name }),
+                  h('span', { class: 'project-count', text: String(pSessions.length) }),
+                ],
+              ),
+              h('div', { class: 'project-actions' }, actions),
+            ]),
+            h(
+              'div',
+              { class: 'project-sessions', hidden: isCollapsed },
+              pSessions.length
+                ? pSessions.map((s) => buildSessionRow(s, activeId))
+                : [h('div', { class: 'rail-empty nested', text: 'No sessions yet — click + to start' })],
+            ),
+          ],
+        );
+      })
+    : [h('div', { class: 'rail-empty', text: 'No projects added — click + to bind a workspace' })];
+
+  const projectsSection = h('section', { class: 'rail-section', 'aria-label': 'Projects' }, [
+    h('div', { class: 'rail-section-head' }, [
+      h('span', { text: 'Projects', title: 'Workspace-bound projects' }),
+      h('button', {
+        type: 'button',
+        class: 'icon-btn tiny',
+        title: 'Add project workspace',
+        'aria-label': 'Add project workspace',
+        html: ICON.plus,
+        onclick: openProjectModal,
+      }),
+    ]),
+    h('div', { class: 'list' }, projectNodes),
+  ]);
+
+  list.replaceChildren(standaloneSection, projectsSection);
 }
 
 function selectedTask() {
@@ -1858,9 +2224,54 @@ function attachForkButton(turnEl, targetNodeId) {
 }
 
 function createTurn() {
-  const el = h('div', { class: 'turn' });
+  const pending = h('div', { class: 'turn-pending' }, [
+    h('i', { class: 'thinking-dot' }),
+    h('span', { text: 'Thinking…' }),
+  ]);
+  const el = h('div', { class: 'turn' }, [pending]);
   $('#transcript').append(el);
-  return { el, thinking: null, text: null, tools: new Map(), usage: null };
+  return { el, thinking: null, thinkings: [], text: null, tools: new Map(), usage: null, pending };
+}
+
+function clearTurnPending(turn) {
+  if (!turn?.pending) return;
+  turn.pending.remove();
+  turn.pending = null;
+}
+
+function formatDurationSec(ms) {
+  const safe = Math.max(0, Number(ms) || 0);
+  return safe < 10_000 ? `${(safe / 1000).toFixed(1)}s` : `${Math.round(safe / 1000)}s`;
+}
+
+function thinkingExcerpt(text, mode = 'tail') {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  if (!lines.length) return '';
+  return mode === 'head' ? lines[0] : lines[lines.length - 1];
+}
+
+function finalizeThinkingBlock(block) {
+  if (!block || block.done) return;
+  block.done = true;
+  if (block.timer) {
+    clearInterval(block.timer);
+    block.timer = 0;
+  }
+  block.el.classList.remove('streaming');
+  if (block.redacted) return;
+  const elapsed = formatDurationSec(Date.now() - block.startedAt);
+  if (block.title) block.title.textContent = 'Thought';
+  if (block.preview) {
+    block.preview.textContent = thinkingExcerpt(block.raw, 'head');
+    block.preview.scrollLeft = 0;
+  }
+  if (block.meta) block.meta.textContent = `${elapsed} · ${block.raw.length} chars`;
+  if (!block.touched && block.el.tagName === 'DETAILS') {
+    block.el.open = false;
+  }
 }
 
 function splitStableMarkdown(text) {
@@ -1917,28 +2328,73 @@ function scheduleMarkdown(block) {
 }
 
 function appendThinking(turn, delta) {
+  clearTurnPending(turn);
   let block = turn.thinking;
-  if (!block || block.el !== turn.el.lastElementChild) {
+  if (!block || block.done || block.el !== turn.el.lastElementChild) {
     const pre = h('pre');
-    const meta = h('span', { class: 'meta' });
-    const details = h('details', { class: 'thinking', open: true }, [
-      h('summary', {}, [h('span', { text: 'Thinking' }), meta]),
+    const title = h('span', { class: 'thinking-title', text: 'Thinking…' });
+    const preview = h('span', { class: 'thinking-preview' });
+    const meta = h('span', { class: 'meta', text: '0.0s' });
+    const summary = h('summary', {}, [h('i', { class: 'thinking-dot' }), title, preview, meta]);
+    const details = h('details', { class: 'thinking streaming', open: false }, [
+      summary,
       pre,
     ]);
-    details.addEventListener('toggle', () => {
+    summary.addEventListener('click', () => {
       block.touched = true;
     });
     turn.el.append(details);
-    block = { el: details, pre, meta, raw: '', touched: false };
+    const startedAt = Date.now();
+    block = {
+      el: details,
+      pre,
+      title,
+      preview,
+      meta,
+      raw: '',
+      touched: false,
+      startedAt,
+      done: false,
+      timer: 0,
+    };
+    block.timer = window.setInterval(() => {
+      if (block.done) return;
+      const elapsed = formatDurationSec(Date.now() - block.startedAt);
+      block.meta.textContent = block.raw.length ? `${elapsed} · ${block.raw.length} chars` : elapsed;
+    }, 250);
+    turn.thinkings.push(block);
     turn.thinking = block;
   }
   block.raw += delta;
   block.pre.textContent = block.raw;
-  block.meta.textContent = `${block.raw.length} chars`;
+  if (block.el.open) {
+    block.pre.scrollTop = block.pre.scrollHeight;
+  }
+  block.preview.textContent = thinkingExcerpt(block.raw, 'tail');
+  block.preview.scrollLeft = block.preview.scrollWidth;
+  const elapsed = formatDurationSec(Date.now() - block.startedAt);
+  block.meta.textContent = `${elapsed} · ${block.raw.length} chars`;
+  pinToBottom();
+}
+
+function appendThinkingRedacted(turn, label = 'Thought · summary omitted by provider') {
+  clearTurnPending(turn);
+  finalizeThinkingBlock(turn.thinking);
+  if (turn.el.lastElementChild?.classList?.contains('redacted')) return;
+  const el = h('div', { class: 'thinking redacted' }, [
+    h('i', { class: 'thinking-dot static' }),
+    h('span', { class: 'thinking-title', text: label }),
+  ]);
+  turn.el.append(el);
+  const block = { el, redacted: true, done: true };
+  turn.thinkings.push(block);
+  turn.thinking = block;
   pinToBottom();
 }
 
 function appendText(turn, delta) {
+  clearTurnPending(turn);
+  finalizeThinkingBlock(turn.thinking);
   let block = turn.text;
   if (!block || block.el !== turn.el.lastElementChild) {
     const tailEl = h('div', { class: 'md-tail caret-blink' });
@@ -2007,6 +2463,8 @@ function createToolCard(event, state = 'running') {
 }
 
 function appendToolStart(turn, event) {
+  clearTurnPending(turn);
+  finalizeThinkingBlock(turn.thinking);
   const entry = createToolCard(event, 'running');
   turn.el.append(entry.card);
   turn.tools.set(event.id, entry);
@@ -2036,7 +2494,18 @@ function childGroup(item, children = [], open = false) {
       onclick: () => continueSubagent(item.id),
     }),
   ]);
-  const sub = { el: body, details, tools: new Map(), nested: true, label, role: item.role, id: item.id };
+  const sub = {
+    el: body,
+    details,
+    tools: new Map(),
+    thinking: null,
+    thinkings: [],
+    pending: null,
+    nested: true,
+    label,
+    role: item.role,
+    id: item.id,
+  };
   updateChildLabel(sub, item);
   state.children.set(item.id, sub);
   return sub;
@@ -2049,6 +2518,7 @@ function updateChildLabel(sub, event) {
 
 /** Render a child subagent's streamed events inside its own collapsible group. */
 function appendSubagentEvent(turn, event) {
+  clearTurnPending(turn);
   let sub = state.children.get(event.id);
   if (!sub) {
     sub = childGroup(event, [], true);
@@ -2084,11 +2554,16 @@ function appendPlanCard(turn, event, readonly = false) {
 }
 
 function appendTurnError(turn, message) {
+  clearTurnPending(turn);
+  finalizeThinkingBlock(turn.thinking);
   turn.el.append(h('div', { class: 'msg error' }, [h('div', { class: 'bubble', text: message })]));
   pinToBottom();
 }
 
 function finalizeTurn(turn, event) {
+  clearTurnPending(turn);
+  for (const b of turn.thinkings || []) finalizeThinkingBlock(b);
+  finalizeThinkingBlock(turn.thinking);
   if (turn.text) {
     if (turn.text.frame) {
       cancelAnimationFrame(turn.text.frame);
@@ -2096,13 +2571,16 @@ function finalizeTurn(turn, event) {
     }
     turn.text.dirty = false;
     flushMarkdown(turn.text, true);
-  }
-  for (const block of [turn.text, turn.thinking]) {
-    if (!block) continue;
-    block.el.classList.remove('caret-blink');
-    if (block.el.tagName === 'DETAILS' && !block.touched) block.el.open = false;
+    turn.text.el.classList.remove('caret-blink');
   }
   const usage = turn.usage;
+  const reasoningTokens = Number(usage?.reasoning_tokens || 0);
+  if (reasoningTokens > 0 && (turn.thinkings || []).length === 0) {
+    appendThinkingRedacted(
+      turn,
+      `Thought · ${formatCount(reasoningTokens)} reasoning tokens (summary omitted by provider)`,
+    );
+  }
   const foot = [h('span', { text: `stop: ${event.stop_reason}` })];
   if (event.model) {
     const label = event.reasoning_effort
@@ -2111,11 +2589,14 @@ function finalizeTurn(turn, event) {
     foot.push(h('span', { class: 'meta', text: label }));
   }
   if (usage) {
-    foot.push(
-      h('span', {
-        text: `${formatCount(usage.input_tokens)} in · ${formatCount(usage.output_tokens)} out`,
-      }),
-    );
+    const tokenParts = [
+      `${formatCount(usage.input_tokens)} in`,
+      `${formatCount(usage.output_tokens)} out`,
+    ];
+    if (reasoningTokens > 0) {
+      tokenParts.push(`${formatCount(reasoningTokens)} think`);
+    }
+    foot.push(h('span', { text: tokenParts.join(' · ') }));
     const elapsed = Number(usage.elapsed_ms || 0);
     const output = Number(usage.output_tokens || 0);
     if (elapsed > 0 && output > 0) {
@@ -2175,11 +2656,25 @@ function renderTranscript(items) {
       nodes.push(turn);
     }
     if (item.type === 'thinking') {
-      const details = h('details', { class: 'thinking' }, [
-        h('summary', {}, [h('span', { text: 'Thinking' }), h('span', { class: 'meta', text: `${item.text.length} chars` })]),
-        h('pre', { text: item.text }),
-      ]);
-      turn.append(details);
+      if (item.redacted || !item.text) {
+        turn.append(
+          h('div', { class: 'thinking redacted' }, [
+            h('i', { class: 'thinking-dot static' }),
+            h('span', { class: 'thinking-title', text: 'Thought · summary omitted by provider' }),
+          ]),
+        );
+      } else {
+        const details = h('details', { class: 'thinking', open: false }, [
+          h('summary', {}, [
+            h('i', { class: 'thinking-dot static' }),
+            h('span', { class: 'thinking-title', text: 'Thought' }),
+            h('span', { class: 'thinking-preview', text: thinkingExcerpt(item.text, 'head') }),
+            h('span', { class: 'meta', text: `${item.text.length} chars` }),
+          ]),
+          h('pre', { text: item.text }),
+        ]);
+        turn.append(details);
+      }
     } else if (item.type === 'assistant') {
       turn.append(h('div', { class: 'turn-block md', html: renderMarkdown(item.text) }));
     } else if (item.type === 'turn_footer') {
@@ -2189,7 +2684,11 @@ function renderTranscript(items) {
         if (sub.type === 'assistant') {
           return h('div', { class: 'turn-block md', html: renderMarkdown(sub.text) });
         }
-        if (sub.type === 'thinking') return h('pre', { text: sub.text });
+        if (sub.type === 'thinking') {
+          return sub.redacted || !sub.text
+            ? h('div', { class: 'meta', text: 'Thought (summary omitted by provider)' })
+            : h('pre', { text: sub.text });
+        }
         if (sub.type === 'tool') {
           // Historical tool calls inside a subagent group render as full
           // tool cards (diff / error state), exactly like top-level tools.
@@ -2217,6 +2716,9 @@ function handleTurnEvent(turn, event) {
   switch (event.type) {
     case 'thinking':
       appendThinking(turn, event.text);
+      break;
+    case 'thinking_redacted':
+      appendThinkingRedacted(turn);
       break;
     case 'text':
       appendText(turn, event.text);
@@ -2619,11 +3121,16 @@ async function applySessionState(
   if (refreshInspectorNow || state.tab === 'review') renderInspector();
 }
 
-async function newSession() {
+async function newSession(workspace = undefined) {
   try {
-    const data = await api.sessionNew();
+    const data = await api.sessionNew(workspace);
     await applySessionState(data, { resetSwarm: true, hydrate: true });
-    toast('Started new session', 'ok');
+    toast(
+      data.active_workspace
+        ? `Started session in ${data.active_project_name || workspaceLabel(data.active_workspace)}`
+        : 'Started standalone session',
+      'ok',
+    );
   } catch (error) {
     reportError(error);
   }
@@ -2651,6 +3158,8 @@ async function renameSession(sessionId, title) {
   try {
     const data = await api.sessionRename(sessionId, title);
     if (data.sessions) state.sessions.sessions = data.sessions;
+    if (data.standalone_sessions) state.sessions.standalone_sessions = data.standalone_sessions;
+    if (data.projects) state.sessions.projects = data.projects;
     renderSessions();
     await refreshStatus();
     toast(`Renamed → ${title}`, 'ok');
@@ -2663,6 +3172,8 @@ async function deleteSession(sessionId) {
   try {
     const data = await api.sessionDelete(sessionId);
     if (data.sessions) state.sessions.sessions = data.sessions;
+    if (data.standalone_sessions) state.sessions.standalone_sessions = data.standalone_sessions;
+    if (data.projects) state.sessions.projects = data.projects;
     if (data.session_id && data.session_id !== state.hydratedSessionId) {
       await refreshSessions();
     }
@@ -2942,7 +3453,9 @@ function wire() {
   $('#btn-inspector-close').innerHTML = ICON.close;
   $('#btn-vault-close').innerHTML = ICON.close;
   $('#btn-optimize-close').innerHTML = ICON.close;
-  $('#btn-session-new').innerHTML = `${ICON.plus}<span>New session</span>`;
+  $('#btn-project-close').innerHTML = ICON.close;
+  $('#btn-session-new').innerHTML = `${ICON.plus}<span>New chat</span>`;
+  $('#btn-project-add').innerHTML = ICON.folder;
   $('#btn-send').innerHTML = ICON.send;
   $('#btn-stop').innerHTML = ICON.stop;
   $('#model-search-icon').innerHTML = ICON.search;
@@ -2963,6 +3476,19 @@ function wire() {
   $('#btn-optimize-close').addEventListener('click', closeOptimizeModal);
   $('#optimize-modal').addEventListener('click', (event) => {
     if (event.target === $('#optimize-modal')) closeOptimizeModal();
+  });
+  $('#btn-project-add')?.addEventListener('click', openProjectModal);
+  $('#btn-project-close')?.addEventListener('click', closeProjectModal);
+  $('#btn-project-cancel')?.addEventListener('click', closeProjectModal);
+  $('#project-modal')?.addEventListener('click', (event) => {
+    if (event.target === $('#project-modal')) closeProjectModal();
+  });
+  $('#btn-project-up')?.addEventListener('click', () => {
+    if (state.projectBrowser.parent) void browseDirs(state.projectBrowser.parent);
+  });
+  $('#project-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void submitAddProject();
   });
   $('#btn-inspector').addEventListener('click', () => toggleInspector());
   $('#btn-inspector-close').addEventListener('click', () => toggleInspector(false));
@@ -3071,7 +3597,7 @@ function wire() {
     });
   }
 
-  $('#btn-session-new').addEventListener('click', newSession);
+  $('#btn-session-new').addEventListener('click', () => newSession(null));
 
   $('#vault-form').addEventListener('submit', (event) => {
     event.preventDefault();

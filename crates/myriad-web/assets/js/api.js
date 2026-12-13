@@ -45,11 +45,17 @@ export const api = {
   revertSession: (body = {}) => post('/api/session/revert', body),
   unrevertSession: () => post('/api/session/unrevert', {}),
   clearSession: () => post('/api/session/clear', {}),
-  sessionNew: () => post('/api/session/new', {}),
+  sessionNew: (workspace = undefined) =>
+    post('/api/session/new', workspace === undefined ? {} : { workspace }),
   sessionResume: (sessionId) => post('/api/session/resume', { session_id: sessionId }),
   sessionRename: (sessionId, title) => post('/api/session/rename', { session_id: sessionId, title }),
   sessionDelete: (sessionId) => post('/api/session/delete', { session_id: sessionId }),
   sessionDiff: () => request('/api/session/diff'),
+  projects: () => request('/api/projects'),
+  projectAdd: (path, name = '') => post('/api/projects', name ? { path, name } : { path }),
+  projectRename: (id, name) => post('/api/projects/rename', { id, name }),
+  projectDelete: (id) => post('/api/projects/delete', { id }),
+  fsDirs: (path = '') => request(`/api/fs/dirs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
   chatCancel: () => post('/api/chat/cancel', {}),
   subagentContinue: (id, task) => post('/api/subagent/continue', { id, task }),
 

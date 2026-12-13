@@ -280,6 +280,13 @@ fn build_session(
             live
         }
     };
+    if options.reasoning_effort.is_none() {
+        options.reasoning_effort = initial_catalog
+            .iter()
+            .find(|m| m.id == model)
+            .and_then(myriad_wire::ModelInfo::default_reasoning_effort)
+            .or_else(|| myriad_wire::ModelInfo::new(&model).default_reasoning_effort());
+    }
     let (provider, _, _) =
         provider_config.build_for_model(&model, &initial_catalog, resilience.clone())?;
     let provider: Arc<dyn Provider> = Arc::from(provider);
@@ -2652,6 +2659,9 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     let standalone = has_standalone_flag(args);
 
     let (cwd, session_workspace) = resolve_workspace(workspace_arg);
+    if let Some(ws) = session_workspace.as_deref() {
+        let _ = myriad_core::project::ProjectStore::global().add(ws, None);
+    }
     let store = SessionStore::global();
     let daemon_attached = if standalone || session_workspace.is_none() {
         false
@@ -2747,6 +2757,7 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
             .with_session_workspace(session_workspace)
             .with_swarm_monitor(swarm_monitor)
             .with_daemon_attached(daemon_attached)
+        .with_daemon_enabled(!standalone)
             .with_background_notifications(background_notifier, background_rx)
             .with_background_events(background_event_notifier, background_event_rx),
     ));
@@ -2926,6 +2937,9 @@ fn render_event(event: AgentEvent) {
             eprint!("\x1b[2m{text}\x1b[0m");
             let _ = std::io::stderr().flush();
         }
+        AgentEvent::ThinkingRedacted => {
+            eprintln!("\x1b[2m[thinking omitted by provider]\x1b[0m");
+        }
         AgentEvent::RoundUsage { .. } => {}
         AgentEvent::ToolCallStarted { id, name, .. } => {
             eprintln!("\n[tool] {name} ({id}) \u{2026}");
@@ -2988,6 +3002,9 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         .unwrap_or_else(|| provider_config.model.clone());
 
     let (cwd, session_workspace) = resolve_workspace(workspace_arg);
+    if let Some(ws) = session_workspace.as_deref() {
+        let _ = myriad_core::project::ProjectStore::global().add(ws, None);
+    }
     let store = SessionStore::global();
     let mut ctx = ToolContext::new(&cwd).with_hooks(config.hooks.hooks());
     if let Some(policy) = config.sandbox.policy(&cwd)? {

@@ -48,7 +48,15 @@ fn process_thinking_text(text: &str) -> (Option<String>, String) {
 }
 
 /// History thinking item with title/`[REDACTED]` processing already applied.
-fn thinking_from_history(text: String) -> Item {
+fn thinking_from_history(text: String, redacted: bool) -> Item {
+    if redacted && text.trim().is_empty() {
+        return Item::Thinking {
+            text: String::new(),
+            title: Some("summary omitted by provider".into()),
+            started_ms: 0,
+            completed_ms: None,
+        };
+    }
     let (title, body) = process_thinking_text(&text);
     Item::Thinking {
         text: body,
@@ -85,7 +93,9 @@ fn history_items(items: Vec<TranscriptItem>) -> Vec<Item> {
                 level: NoticeLevel::Info,
                 text,
             }),
-            TranscriptItem::Thinking { text } => out.push(thinking_from_history(text)),
+            TranscriptItem::Thinking { text, redacted } => {
+                out.push(thinking_from_history(text, redacted))
+            }
             TranscriptItem::Assistant { text } => out.push(Item::Assistant { text, footer: None }),
             TranscriptItem::Tool {
                 id,
@@ -994,6 +1004,9 @@ impl TurnProgress {
             cache_write_tokens: usage
                 .cache_write_tokens
                 .saturating_sub(self.usage.cache_write_tokens),
+            reasoning_tokens: usage
+                .reasoning_tokens
+                .saturating_sub(self.usage.reasoning_tokens),
         };
         let ms = elapsed_ms.saturating_sub(self.elapsed_ms);
         self.usage = usage;
@@ -1007,6 +1020,9 @@ impl TurnProgress {
         }
         if let Some(rate) = delta.cache_hit_rate() {
             parts.push(format!("cache {:.0}%", rate * 100.0));
+        }
+        if delta.reasoning_tokens > 0 {
+            parts.push(format!("{} think", delta.reasoning_tokens));
         }
         let metrics = (!parts.is_empty()).then(|| parts.join(" · "));
         self.metrics
@@ -1420,7 +1436,7 @@ impl App {
     fn ingest_turn_into(&mut self, turn: TurnEvent, items: &mut Vec<Item>, scope: Option<&str>) {
         if !matches!(
             turn,
-            TurnEvent::Thinking { .. } | TurnEvent::Subagent { .. }
+            TurnEvent::Thinking { .. } | TurnEvent::ThinkingRedacted | TurnEvent::Subagent { .. }
         ) {
             Self::finalize_thinking(items);
         }
@@ -1445,6 +1461,25 @@ impl App {
                             completed_ms: None,
                         },
                     ),
+                }
+            }
+            TurnEvent::ThinkingRedacted => {
+                if !matches!(
+                    items.last(),
+                    Some(Item::Thinking {
+                        title: Some(t),
+                        ..
+                    }) if t == "summary omitted by provider"
+                ) {
+                    Self::push_scoped(
+                        items,
+                        Item::Thinking {
+                            text: String::new(),
+                            title: Some("summary omitted by provider".into()),
+                            started_ms: 0,
+                            completed_ms: Some(now_ms()),
+                        },
+                    );
                 }
             }
             TurnEvent::Text { text } => {
@@ -1588,6 +1623,7 @@ impl App {
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                reasoning_tokens,
                 elapsed_ms,
             } => {
                 let usage = Usage {
@@ -1595,6 +1631,7 @@ impl App {
                     output_tokens,
                     cache_read_tokens,
                     cache_write_tokens,
+                    reasoning_tokens,
                 };
                 let label = match scope {
                     Some(id) => self.child_model_label(id),
@@ -3509,6 +3546,7 @@ mod tests {
             elapsed_ms,
             cache_read_tokens: input / 2,
             cache_write_tokens: 0,
+            reasoning_tokens: 0,
         }
     }
 
@@ -3811,6 +3849,7 @@ mod tests {
             output_tokens: 5,
             cache_read_tokens: 6,
             cache_write_tokens: 2,
+            reasoning_tokens: 0,
             elapsed_ms: 2000,
         }));
         app.ingest(UiEvent::Turn(TurnEvent::Done {
@@ -4179,6 +4218,7 @@ mod tests {
             output_tokens: 5,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            reasoning_tokens: 0,
             elapsed_ms: 1000,
         }));
         assert_eq!(app.turn.metrics.len(), 1);
@@ -4192,6 +4232,7 @@ mod tests {
             output_tokens: 5,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            reasoning_tokens: 0,
             elapsed_ms: 1000,
         }));
         assert_eq!(app.turn.usage.output_tokens, 5);

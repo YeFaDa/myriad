@@ -330,6 +330,9 @@ impl GeminiState {
             if let Some(cached) = metadata["cachedContentTokenCount"].as_u64() {
                 self.usage.cache_read_tokens = cached;
             }
+            if let Some(thoughts) = metadata["thoughtsTokenCount"].as_u64() {
+                self.usage.reasoning_tokens = thoughts;
+            }
             if let Some(total) = metadata["totalTokenCount"].as_u64() {
                 self.usage.output_tokens = total.saturating_sub(self.usage.input_tokens);
             } else if metadata.get("candidatesTokenCount").is_some()
@@ -653,7 +656,8 @@ mod tests {
                         input_tokens: 20,
                         output_tokens: 8,
                         cache_read_tokens: 4,
-                        cache_write_tokens: 0
+                        cache_write_tokens: 0,
+                        reasoning_tokens: 3,
                     }
                 },
             ]
@@ -662,6 +666,7 @@ mod tests {
         let mut state = GeminiState::default();
         state.handle(&json!({"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":3}})).unwrap();
         assert_eq!(state.usage.total(), 28);
+        assert_eq!(state.usage.reasoning_tokens, 3);
     }
 
     #[tokio::test]

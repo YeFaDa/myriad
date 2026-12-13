@@ -161,6 +161,11 @@ impl ToolContext {
         &self.root
     }
 
+    /// Rebind the workspace root (e.g. when switching projects/sessions in Web).
+    pub fn set_root(&mut self, root: impl Into<PathBuf>) {
+        self.root = root.into();
+    }
+
     pub fn checkpoints(&self) -> &CheckpointStore {
         &self.checkpoints
     }

@@ -112,6 +112,9 @@ impl Provider for OpenAiCompat {
                     }
                 }
             }
+            for ev in state.flush_pending() {
+                yield ev;
+            }
             if let Some(event) = super::complete_thinking(&mut state.thinking) {
                 yield event;
             }
@@ -301,6 +304,15 @@ fn tool_results(content: &[ContentBlock]) -> Vec<&crate::protocol::ToolResult> {
         .collect()
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ThinkTagState {
+    #[default]
+    Initial,
+    OpeningTag,
+    InThink,
+    PlainText,
+}
+
 /// Streaming accumulator for OpenAI-style chunks.
 #[derive(Debug, Default)]
 pub struct OpenAiState {
@@ -308,9 +320,109 @@ pub struct OpenAiState {
     usage: Usage,
     thinking: String,
     tool_ids: HashMap<u64, String>,
+    think_tag: ThinkTagState,
+    tag_buf: String,
+}
+
+fn partial_tag_suffix_len(buf: &str, tag: &str) -> usize {
+    let max_len = buf.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        let start = buf.len() - len;
+        if buf.is_char_boundary(start) && tag.starts_with(&buf[start..]) {
+            return len;
+        }
+    }
+    0
 }
 
 impl OpenAiState {
+    fn emit_in_think(&mut self, events: &mut Vec<StreamEvent>) {
+        if let Some(pos) = self.tag_buf.find("</think>") {
+            let inner = self.tag_buf[..pos].to_string();
+            if !inner.is_empty() {
+                self.thinking.push_str(&inner);
+                events.push(StreamEvent::ThinkingDelta { text: inner });
+            }
+            if let Some(event) = super::complete_thinking(&mut self.thinking) {
+                events.push(event);
+            }
+            let rest = &self.tag_buf[pos + "</think>".len()..];
+            let after = rest
+                .strip_prefix("\r\n")
+                .or_else(|| rest.strip_prefix('\n'))
+                .unwrap_or(rest)
+                .to_string();
+            self.tag_buf.clear();
+            self.think_tag = ThinkTagState::PlainText;
+            if !after.is_empty() {
+                events.push(StreamEvent::TextDelta { text: after });
+            }
+            return;
+        }
+        let keep = partial_tag_suffix_len(&self.tag_buf, "</think>");
+        let flush_len = self.tag_buf.len() - keep;
+        if flush_len > 0 {
+            let chunk = self.tag_buf[..flush_len].to_string();
+            self.tag_buf.drain(..flush_len);
+            self.thinking.push_str(&chunk);
+            events.push(StreamEvent::ThinkingDelta { text: chunk });
+        }
+    }
+
+    fn process_content(&mut self, text: &str, events: &mut Vec<StreamEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        match self.think_tag {
+            ThinkTagState::PlainText => {
+                events.push(StreamEvent::TextDelta {
+                    text: text.to_string(),
+                });
+            }
+            ThinkTagState::Initial | ThinkTagState::OpeningTag => {
+                self.tag_buf.push_str(text);
+                let trimmed = self.tag_buf.trim_start();
+                if trimmed.is_empty() {
+                    self.think_tag = ThinkTagState::OpeningTag;
+                } else if let Some(after_tag) = trimmed.strip_prefix("<think>") {
+                    let after = after_tag.to_string();
+                    self.tag_buf = after;
+                    self.think_tag = ThinkTagState::InThink;
+                    self.emit_in_think(events);
+                } else if "<think>".starts_with(trimmed) {
+                    self.think_tag = ThinkTagState::OpeningTag;
+                } else {
+                    let plain = std::mem::take(&mut self.tag_buf);
+                    self.think_tag = ThinkTagState::PlainText;
+                    events.push(StreamEvent::TextDelta { text: plain });
+                }
+            }
+            ThinkTagState::InThink => {
+                self.tag_buf.push_str(text);
+                self.emit_in_think(events);
+            }
+        }
+    }
+
+    /// Flush any buffered `<think>` prefix at end of stream.
+    pub fn flush_pending(&mut self) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        if self.tag_buf.is_empty() {
+            return events;
+        }
+        let pending = std::mem::take(&mut self.tag_buf);
+        match self.think_tag {
+            ThinkTagState::InThink => {
+                self.thinking.push_str(&pending);
+                events.push(StreamEvent::ThinkingDelta { text: pending });
+            }
+            ThinkTagState::Initial | ThinkTagState::OpeningTag | ThinkTagState::PlainText => {
+                events.push(StreamEvent::TextDelta { text: pending });
+            }
+        }
+        events
+    }
+
     /// Translate one streamed chunk into zero or more events.
     pub fn handle(&mut self, value: &Value) -> Vec<StreamEvent> {
         let mut events = Vec::new();
@@ -333,6 +445,17 @@ impl OpenAiState {
             if let Some(tokens) = [cached, hit].into_iter().flatten().max() {
                 self.usage.cache_read_tokens = tokens;
             }
+            if let Some(tokens) = usage
+                .pointer("/completion_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    usage
+                        .pointer("/output_tokens_details/reasoning_tokens")
+                        .and_then(Value::as_u64)
+                })
+            {
+                self.usage.reasoning_tokens = tokens;
+            }
         }
 
         let Some(choices) = value.get("choices").and_then(Value::as_array) else {
@@ -340,7 +463,7 @@ impl OpenAiState {
         };
         for choice in choices {
             if let Some(delta) = choice.get("delta") {
-                if let Some(text) = ["reasoning_content", "reasoning"]
+                if let Some(text) = ["reasoning_content", "reasoning", "thinking"]
                     .iter()
                     .filter_map(|key| delta.get(key).and_then(Value::as_str))
                     .find(|text| !text.is_empty())
@@ -350,12 +473,23 @@ impl OpenAiState {
                         text: text.to_string(),
                     });
                 }
-                // The agent stores completed blocks, not display deltas. Close
-                // the block before the tool it belongs to, including mixed chunks.
-                if (delta["content"].as_str().is_some_and(|s| !s.is_empty())
-                    || delta["tool_calls"]
-                        .as_array()
-                        .is_some_and(|a| !a.is_empty()))
+                if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+                    for item in details {
+                        if let Some(text) = ["text", "summary"]
+                            .iter()
+                            .filter_map(|key| item.get(key).and_then(Value::as_str))
+                            .find(|text| !text.is_empty())
+                        {
+                            self.thinking.push_str(text);
+                            events.push(StreamEvent::ThinkingDelta {
+                                text: text.to_string(),
+                            });
+                        }
+                    }
+                }
+                if delta["tool_calls"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
                     && let Some(event) = super::complete_thinking(&mut self.thinking)
                 {
                     events.push(event);
@@ -363,9 +497,18 @@ impl OpenAiState {
                 if let Some(text) = delta.get("content").and_then(Value::as_str)
                     && !text.is_empty()
                 {
-                    events.push(StreamEvent::TextDelta {
-                        text: text.to_string(),
-                    });
+                    // Close explicit reasoning_content/reasoning block once real
+                    // answer text begins (unless content itself opens `<think>`).
+                    let opens_think = matches!(self.think_tag, ThinkTagState::Initial | ThinkTagState::OpeningTag)
+                        && ("<think>".starts_with(text.trim_start())
+                            || text.trim_start().starts_with("<think>"));
+                    if !opens_think
+                        && !matches!(self.think_tag, ThinkTagState::InThink)
+                        && let Some(event) = super::complete_thinking(&mut self.thinking)
+                    {
+                        events.push(event);
+                    }
+                    self.process_content(text, &mut events);
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
@@ -463,7 +606,8 @@ mod tests {
                         input_tokens: 10,
                         output_tokens: 5,
                         cache_read_tokens: 4,
-                        cache_write_tokens: 0
+                        cache_write_tokens: 0,
+                        reasoning_tokens: 0,
                     }
                 );
             }
@@ -621,7 +765,8 @@ mod tests {
                     input_tokens: 10,
                     output_tokens: 0,
                     cache_read_tokens: 9,
-                    cache_write_tokens: 0
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 0,
                 },
             }
         );
@@ -632,5 +777,74 @@ mod tests {
             StreamEvent::Done { usage, .. } => assert_eq!(usage.cache_read_tokens, 9),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn extracts_reasoning_details_thinking_field_and_reasoning_tokens() {
+        let mut state = OpenAiState::default();
+        let mut events = Vec::new();
+        events.extend(state.handle(&json!({
+            "choices": [{"delta": {"reasoning_details": [{"type": "reasoning.text", "text": "step 1 "}]}, "index": 0}]
+        })));
+        events.extend(state.handle(&json!({
+            "choices": [{"delta": {"thinking": "step 2"}, "index": 0}]
+        })));
+        events.extend(state.handle(&json!({
+            "choices": [{"delta": {"content": "answer"}, "index": 0}]
+        })));
+        events.extend(state.handle(&json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 20,
+                "completion_tokens_details": {"reasoning_tokens": 15}
+            }
+        })));
+        assert!(matches!(&events[0], StreamEvent::ThinkingDelta { text } if text == "step 1 "));
+        assert!(matches!(&events[1], StreamEvent::ThinkingDelta { text } if text == "step 2"));
+        assert!(matches!(&events[2], StreamEvent::ThinkingBlockComplete { text, .. } if text == "step 1 step 2"));
+        assert!(matches!(&events[3], StreamEvent::TextDelta { text } if text == "answer"));
+        match state.finish() {
+            StreamEvent::Done { usage, .. } => assert_eq!(usage.reasoning_tokens, 15),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extracts_leading_think_tags_across_chunks_without_eating_mid_answer_tags() {
+        let mut state = OpenAiState::default();
+        let mut events = Vec::new();
+        for piece in ["<thi", "nk>plan ", "one</th", "ink>\nhello"] {
+            events.extend(state.handle(&json!({
+                "choices": [{"delta": {"content": piece}, "index": 0}]
+            })));
+        }
+        events.extend(state.flush_pending());
+        let thinking: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::ThinkingDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let text: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                StreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, "plan one");
+        assert_eq!(text, "hello");
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::ThinkingBlockComplete { text, .. } if text == "plan one")));
+
+        // Mid-answer <think> must stay plain text.
+        let mut plain = OpenAiState::default();
+        let mut out = Vec::new();
+        out.extend(plain.handle(&json!({
+            "choices": [{"delta": {"content": "Use <think> tags carefully."}, "index": 0}]
+        })));
+        assert!(out.iter().all(|ev| !matches!(ev, StreamEvent::ThinkingDelta { .. })));
+        assert!(matches!(&out[0], StreamEvent::TextDelta { text } if text == "Use <think> tags carefully."));
     }
 }

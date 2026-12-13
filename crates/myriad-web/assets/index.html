@@ -38,9 +38,12 @@
     </div>
   </header>
 
-  <aside class="rail" id="rail" aria-label="Sessions">
-    <button type="button" class="new-session-btn" id="btn-session-new"></button>
-    <div class="list" id="session-list"></div>
+  <aside class="rail" id="rail" aria-label="Sessions and Projects">
+    <div class="rail-actions">
+      <button type="button" class="new-session-btn" id="btn-session-new" title="New standalone session (no workspace)"></button>
+      <button type="button" class="icon-btn rail-add-project" id="btn-project-add" title="Add project workspace" aria-label="Add project"></button>
+    </div>
+    <div class="list rail-groups" id="session-list"></div>
   </aside>
 
   <main class="center" id="center">
@@ -120,7 +123,7 @@
                 <div class="menu-rule" id="model-rule"></div>
                 <!-- Levels are per model: built from the catalog's
                      capabilities.reasoning.effort, never a fixed ladder. -->
-                <div class="menu-chips" id="effort-row" role="group" aria-label="Reasoning effort"></div>
+                <div class="effort-slider-box" id="effort-row" role="group" aria-label="Reasoning effort"></div>
                 <div class="menu-note" id="model-foot" hidden></div>
               </div>
             </div>
@@ -235,6 +238,32 @@
       <button type="button" class="icon-btn small" id="btn-optimize-close" aria-label="Close"></button>
     </div>
     <div class="modal-body" id="optimize-modal-body"></div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="project-modal" hidden role="dialog" aria-modal="true" aria-labelledby="project-modal-title">
+  <div class="modal-dialog">
+    <div class="modal-head">
+      <div class="modal-title-group">
+        <h2 id="project-modal-title">Add Project</h2>
+        <span class="badge">Workspace</span>
+      </div>
+      <button type="button" class="icon-btn small" id="btn-project-close" aria-label="Close"></button>
+    </div>
+    <div class="modal-body">
+      <form class="stack" id="project-form">
+        <div class="project-path-row">
+          <input type="text" id="project-path-input" placeholder="/path/to/project" autocomplete="off" spellcheck="false" aria-label="Project directory path">
+          <button type="button" class="btn small ghost" id="btn-project-up" title="Parent directory">Up</button>
+        </div>
+        <input type="text" id="project-name-input" placeholder="Display name (optional, defaults to folder name)" autocomplete="off" spellcheck="false" aria-label="Project name">
+        <div class="dir-browser" id="project-dir-list" role="listbox" aria-label="Subdirectories"></div>
+        <div class="actions-row project-modal-actions">
+          <button type="button" class="btn ghost" id="btn-project-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="btn-project-submit">Add &amp; Open</button>
+        </div>
+      </form>
+    </div>
   </div>
 </div>
 
