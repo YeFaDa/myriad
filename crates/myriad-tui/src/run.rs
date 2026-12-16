@@ -528,6 +528,12 @@ fn toggle_worker(app: &mut App, client: Option<&mut DaemonClient>, worker: Strin
 /// Pull incremental swarm state from `myriadd`. Returns `false` when the
 /// connection is gone so the runner can drop it.
 fn poll_daemon(app: &mut App, daemon: &mut DaemonClient) -> bool {
+    if !app.session_id.is_empty()
+        && let Ok(Some(snap)) = daemon.session_swarm(&app.session_id)
+        && (!snap.workers.is_empty() || !snap.board.is_empty())
+    {
+        app.rail.ingest_snapshot(snap);
+    }
     match daemon.board_delta(app.rail.board_cursor) {
         Ok(events) => {
             for event in &events {

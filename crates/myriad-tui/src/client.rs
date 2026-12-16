@@ -93,6 +93,21 @@ impl DaemonClient {
         }
     }
 
+    /// Query session-scoped swarm snapshot (`session.swarm`).
+    pub fn session_swarm(
+        &mut self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<myriad_swarm::SwarmSnapshot>> {
+        if session_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let value = self.request("session.swarm", json!({ "session_id": session_id }))?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value(value).ok())
+    }
+
     /// Incremental board events after `since`.
     pub fn board_delta(&mut self, since: u64) -> anyhow::Result<Vec<BoardEvent>> {
         let value = self.request("board.delta", json!({ "since": since }))?;

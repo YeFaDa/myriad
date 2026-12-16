@@ -5,7 +5,7 @@
 provider = "deepseek"   # default provider entry
 max_tokens = 8192
 temperature = 0.2
-# max_tool_rounds = 100  # optional per-turn limit; keep partial work when reached
+# max_tool_rounds = 0    # 0 or omitted = unlimited (protected by doom-loop & error guards)
 # profile = "coder"      # loads profiles/coder.md into the system prompt
 
 [memory]

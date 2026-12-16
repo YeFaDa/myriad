@@ -85,7 +85,7 @@ myriadd
 
 - **快捷键**：`Tab` 切换主 Agent、`Shift+Tab` 切换 `Plan ↔ Execute`、`Ctrl+M` 模型选择、`@` 引用工作区文件、连续两次 `Esc` 中断当前生成。
 - **子会话**：`/subagents` 列出当前会话的子代理，`/subagent <id>` 查看历史，`/subagent <id> <任务>` 在原上下文中异步续聊，`/back` 回到父会话。
-- **工具预算**：主 Agent 默认每次交互最多 100 轮模型请求，一轮可以包含多次工具调用。达到上限会保留已完成的工作。若仍停在 16 轮，请检查主配置 `[agent]` 下的 `max_tool_rounds = 16`；删除该项恢复默认值。Orchestrator 的执行步数与连续失败限制独立计算。
+- **工具预算与防死循环护栏**：主 Agent 默认不限工具轮数（`[agent].max_tool_rounds` 省略或设为 `0` 时不限），改由内核级护栏自动止损——连续 3 次重复完全相同的工具调用（doom-loop）或连续 6 轮工具全部报错时优雅暂停并保留已完成工作；Subagent 默认 50 轮 / 10 分钟超时 / 连续 5 轮全错止损（支持续聊）；Swarm Worker 默认 80 轮 / 20 分钟超时 / 连续 5 轮全错止损（保留 worktree）。Orchestrator 的执行步数与连续失败限制独立计算。
 - **斜杠命令**：`/orch`、`/swarm`、`/swarm-audit`、`/model`、`/login`、`/agent`、`/plan`、`/execute`、`/compact`、`/free`、`/subagent(s)`、`/back`
 
 ---

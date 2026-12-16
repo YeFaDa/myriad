@@ -137,9 +137,27 @@ const state = {
     transcript: [],
   },
   collapsedProjects: loadCollapsedProjects(),
-  projectBrowser: { path: '', parent: null, entries: [], loading: false, error: null },
+  projectBrowser: {
+    path: '',
+    parent: null,
+    home: '',
+    entries: [],
+    total: 0,
+    truncated: false,
+    filter: '',
+    selectedIdx: 0,
+    arrowPicked: false,
+    reqId: 0,
+    debounceTimer: null,
+    loading: false,
+    error: null,
+  },
   hydratedSessionId: null,
   optimize: null,
+  subagents: [],
+  selectedSubagent: null,
+  subagentDetail: null,
+  subagentLoading: false,
   sessionDiff: null,
   sessionDiffError: null,
   sessionDiffEpoch: 0,
@@ -460,59 +478,207 @@ function openProjectModal() {
 }
 
 function closeProjectModal() {
+  clearTimeout(state.projectBrowser.debounceTimer);
+  state.projectBrowser.debounceTimer = null;
   closeModal($('#project-modal'));
 }
 
-async function browseDirs(path = '') {
+function parseProjectPathInput(rawValue, currentPath, homePath) {
+  const raw = (rawValue || '').trim();
+  if (!raw) return { dir: currentPath || '', filter: '' };
+  if (raw === '~') return { dir: '~', filter: '' };
+  if (raw.endsWith('/')) {
+    const trimmed = raw === '/' ? '/' : raw.replace(/\/+$/, '') || '/';
+    return { dir: trimmed, filter: '' };
+  }
+  if (raw.includes('/')) {
+    const slash = raw.lastIndexOf('/');
+    const base = raw.slice(0, slash) || '/';
+    const tail = raw.slice(slash + 1);
+    const normCurrent = (currentPath || '').replace(/\/+$/, '');
+    const normRaw = raw.replace(/\/+$/, '');
+    if (normCurrent && normRaw === normCurrent) {
+      return { dir: currentPath, filter: '' };
+    }
+    if (homePath && raw === '~') return { dir: '~', filter: '' };
+    return { dir: base, filter: tail };
+  }
+  return { dir: currentPath || '', filter: raw };
+}
+
+function isSameDir(targetDir, loadedPath, homePath) {
+  if (!loadedPath) return false;
+  let normTarget = (targetDir || '').trim();
+  if (normTarget === '~' && homePath) normTarget = homePath;
+  else if (normTarget.startsWith('~/') && homePath) normTarget = `${homePath}/${normTarget.slice(2)}`;
+  if (normTarget.length > 1) normTarget = normTarget.replace(/\/+$/, '');
+  const normLoaded = loadedPath.length > 1 ? loadedPath.replace(/\/+$/, '') : loadedPath;
+  return normTarget === normLoaded;
+}
+
+function filteredProjectDirs() {
+  const entries = state.projectBrowser.entries || [];
+  const q = (state.projectBrowser.filter || '').trim().toLowerCase();
+  if (!q) return entries;
+  const ranked = [];
+  for (const entry of entries) {
+    const lower = entry.name.toLowerCase();
+    if (!lower.includes(q)) continue;
+    const rank = lower === q ? 0 : lower.startsWith(q) ? 1 : 2;
+    ranked.push({ entry, rank, dot: entry.name.startsWith('.') ? 1 : 0, lower });
+  }
+  ranked.sort((a, b) => a.rank - b.rank || a.dot - b.dot || a.lower.localeCompare(b.lower));
+  return ranked.map((item) => item.entry);
+}
+
+function renderHighlightedDirName(name, query) {
+  const q = (query || '').trim();
+  if (!q) return [document.createTextNode(name)];
+  const idx = name.toLowerCase().indexOf(q.toLowerCase());
+  if (idx === -1) return [document.createTextNode(name)];
+  const nodes = [];
+  if (idx > 0) nodes.push(document.createTextNode(name.slice(0, idx)));
+  nodes.push(h('mark', { text: name.slice(idx, idx + q.length) }));
+  if (idx + q.length < name.length) nodes.push(document.createTextNode(name.slice(idx + q.length)));
+  return nodes;
+}
+
+async function browseDirs(path = '', opts = {}) {
+  const { syncInput = true, trailingSlash = false, filter = '', serverQuery = '' } = opts;
   const list = $('#project-dir-list');
   const pathInput = $('#project-path-input');
   const upBtn = $('#btn-project-up');
+  const reqId = ++state.projectBrowser.reqId;
   state.projectBrowser.loading = true;
   state.projectBrowser.error = null;
-  if (list) list.replaceChildren(h('div', { class: 'rail-empty', text: 'Loading directories…' }));
+  state.projectBrowser.filter = filter;
+  state.projectBrowser.selectedIdx = 0;
+  state.projectBrowser.arrowPicked = false;
+  if (syncInput && list) {
+    list.replaceChildren(h('div', { class: 'rail-empty', text: 'Loading directories…' }));
+  }
   try {
-    const res = await api.fsDirs(path);
+    const res = await api.fsDirs(path, serverQuery);
+    if (reqId !== state.projectBrowser.reqId) return;
     state.projectBrowser = {
+      ...state.projectBrowser,
       path: res.path || '',
       parent: res.parent || null,
+      home: res.home || state.projectBrowser.home || '',
       entries: res.entries || [],
+      total: Number(res.total ?? (res.entries || []).length),
+      truncated: Boolean(res.truncated),
       loading: false,
       error: null,
     };
-    if (pathInput && res.path) pathInput.value = res.path;
+    if (syncInput && pathInput && res.path) {
+      pathInput.value = trailingSlash && res.path !== '/' ? `${res.path}/` : res.path;
+    }
     if (upBtn) upBtn.disabled = !res.parent;
     renderProjectDirList();
+    if (!serverQuery && res.truncated && state.projectBrowser.filter) {
+      void browseDirs(res.path, {
+        syncInput: false,
+        filter: state.projectBrowser.filter,
+        serverQuery: state.projectBrowser.filter,
+      });
+    }
   } catch (error) {
+    if (reqId !== state.projectBrowser.reqId) return;
     state.projectBrowser.loading = false;
     state.projectBrowser.error = error.message;
     if (upBtn) upBtn.disabled = !state.projectBrowser.parent;
+    const countEl = $('#project-dir-count');
+    if (countEl) countEl.textContent = '';
     if (list) list.replaceChildren(h('div', { class: 'rail-empty', text: error.message }));
   }
 }
 
-function renderProjectDirList() {
-  const list = $('#project-dir-list');
-  if (!list) return;
-  const entries = state.projectBrowser.entries || [];
-  if (!entries.length) {
-    list.replaceChildren(h('div', { class: 'rail-empty', text: 'No subdirectories' }));
+function handleProjectPathInput() {
+  clearTimeout(state.projectBrowser.debounceTimer);
+  const raw = $('#project-path-input')?.value || '';
+  const { dir, filter } = parseProjectPathInput(
+    raw,
+    state.projectBrowser.path,
+    state.projectBrowser.home,
+  );
+  state.projectBrowser.filter = filter;
+  state.projectBrowser.selectedIdx = 0;
+  state.projectBrowser.arrowPicked = false;
+
+  if (isSameDir(dir, state.projectBrowser.path, state.projectBrowser.home)) {
+    renderProjectDirList();
+    if (state.projectBrowser.truncated) {
+      state.projectBrowser.debounceTimer = setTimeout(() => {
+        void browseDirs(state.projectBrowser.path, {
+          syncInput: false,
+          filter,
+          serverQuery: filter,
+        });
+      }, 120);
+    }
     return;
   }
+
+  state.projectBrowser.debounceTimer = setTimeout(() => {
+    void browseDirs(dir, { syncInput: false, filter, serverQuery: '' });
+  }, 120);
+}
+
+function renderProjectDirList() {
+  const list = $('#project-dir-list');
+  const countEl = $('#project-dir-count');
+  const pathInput = $('#project-path-input');
+  if (!list) return;
+  const filter = (state.projectBrowser.filter || '').trim();
+  const matches = filteredProjectDirs();
+  const totalCount = state.projectBrowser.total || (state.projectBrowser.entries || []).length;
+  if (countEl) {
+    if (filter) {
+      countEl.textContent = `${matches.length} / ${totalCount}${state.projectBrowser.truncated ? '+' : ''} folders`;
+    } else {
+      countEl.textContent = `${matches.length}${state.projectBrowser.truncated ? '+' : ''} folders`;
+    }
+  }
+  if (!matches.length) {
+    if (pathInput) pathInput.removeAttribute('aria-activedescendant');
+    list.replaceChildren(
+      h('div', {
+        class: 'rail-empty',
+        text: filter ? `No folders matching "${filter}"` : 'No subdirectories',
+      }),
+    );
+    return;
+  }
+  const idx = Math.max(0, Math.min(state.projectBrowser.selectedIdx, matches.length - 1));
+  state.projectBrowser.selectedIdx = idx;
+  if (pathInput) pathInput.setAttribute('aria-activedescendant', `project-dir-opt-${idx}`);
   list.replaceChildren(
-    ...entries.map((entry) =>
+    ...matches.map((entry, rowIdx) =>
       h(
         'button',
         {
           type: 'button',
-          class: 'dir-row',
+          id: `project-dir-opt-${rowIdx}`,
+          class: rowIdx === idx ? 'dir-row active' : 'dir-row',
           role: 'option',
+          'aria-selected': rowIdx === idx ? 'true' : 'false',
           title: entry.path,
-          onclick: () => browseDirs(entry.path),
+          onclick: () => {
+            void browseDirs(entry.path, { syncInput: true, trailingSlash: false, filter: '' });
+            $('#project-path-input')?.focus();
+          },
         },
-        [h('span', { class: 'dir-icon', html: ICON.folder }), h('span', { text: entry.name })],
+        [
+          h('span', { class: 'dir-icon', html: ICON.folder }),
+          h('span', {}, renderHighlightedDirName(entry.name, filter)),
+        ],
       ),
     ),
   );
+  if (state.projectBrowser.arrowPicked) {
+    $(`#project-dir-opt-${idx}`)?.scrollIntoView({ block: 'nearest' });
+  }
 }
 
 async function submitAddProject() {
@@ -677,14 +843,16 @@ function renderTitlebar() {
   // Context gauge: the top-bar token pill moved next to Send as a ring, with a
   // hover popover that expands into the numbers (COUI conic progress).
   const ctxLimit = Number(status?.context_limit ?? 0);
-  const ctxUsed = Number(status?.total_tokens ?? 0);
+  const ctxUsed = Number(status?.context_tokens ?? status?.total_tokens ?? 0);
   const ctxP = ctxLimit > 0 ? Math.min(ctxUsed / ctxLimit, 1) : 0;
+  const ctxEmpty = ctxLimit > 0 && ctxP <= 0.0005;
   const ring = $('#ctx-ring');
   if (ring) {
     ring.style.setProperty('--p', ctxP.toFixed(4));
     ring.classList.toggle('warn', ctxLimit > 0 && ctxP >= 0.6 && ctxP < 0.85);
     ring.classList.toggle('danger', ctxLimit > 0 && ctxP >= 0.85);
     ring.classList.toggle('unknown', ctxLimit === 0);
+    ring.classList.toggle('empty', ctxEmpty);
     ring.title = ctxLimit > 0
       ? `${formatCount(ctxUsed)} / ${formatCount(ctxLimit)} tokens used`
       : `${formatCount(ctxUsed)} tokens used · context window unknown`;
@@ -692,7 +860,10 @@ function renderTitlebar() {
   const fill = $('#ctx-fill');
   if (fill) {
     fill.style.setProperty('--p', ctxP.toFixed(4));
+    fill.classList.toggle('warn', ctxLimit > 0 && ctxP >= 0.6 && ctxP < 0.85);
+    fill.classList.toggle('danger', ctxLimit > 0 && ctxP >= 0.85);
     fill.classList.toggle('unknown', ctxLimit === 0);
+    fill.classList.toggle('empty', ctxEmpty);
     fill.classList.toggle('live', state.busy);
   }
   const pct = $('#ctx-pct');
@@ -719,6 +890,12 @@ function renderTitlebar() {
 
   $('#btn-send').hidden = false;
   $('#btn-stop').hidden = !(state.busy || status?.busy);
+  const inputEl = $('#input');
+  if (inputEl && !inputEl.disabled) {
+    inputEl.placeholder = (state.busy || status?.busy)
+      ? 'Type to interrupt & steer immediately…'
+      : 'Ask Myriad — type / for commands';
+  }
 
   const orchOn = Boolean(status?.orch_enabled);
   const orchBtn = $('#btn-orch');
@@ -1564,12 +1741,36 @@ function emptyCard(title, detail) {
   ]);
 }
 
+function renderInspectorTabCounts() {
+  const swarmCount = (state.swarm?.tasks || []).length;
+  const agentsCount = (state.subagents || []).length;
+  const boardCount = (state.swarm?.events || []).length;
+  const reviewCount = (state.sessionDiff?.files || []).length;
+  const setBadge = (id, count) => {
+    const el = $(id);
+    if (!el) return;
+    if (count > 0) {
+      el.textContent = count > 99 ? '99+' : String(count);
+      el.hidden = false;
+    } else {
+      el.textContent = '';
+      el.hidden = true;
+    }
+  };
+  setBadge('#tab-count-swarm', swarmCount);
+  setBadge('#tab-count-agents', agentsCount);
+  setBadge('#tab-count-board', boardCount);
+  setBadge('#tab-count-review', reviewCount);
+}
+
 function renderInspector() {
+  renderInspectorTabCounts();
   const task = selectedTask();
-  const key = `${state.tab}:${state.swarm.connected}:${state.swarm.source}:${task?.id || '-'}`;
+  const key = `${state.tab}:${state.swarm.connected}:${state.swarm.source}:${task?.id || '-'}:${state.selectedSubagent || '-'}`;
   const rebuilt = key !== state.paneKey;
   state.paneKey = key;
   if (state.tab === 'swarm') renderSwarmPane(task, rebuilt);
+  else if (state.tab === 'agents') renderAgentsPane();
   else if (state.tab === 'board') renderBoardPane();
   else if (state.tab === 'context') renderContextPane();
   else if (state.tab === 'review') {
@@ -1578,18 +1779,195 @@ function renderInspector() {
   }
 }
 
+async function selectSubagent(id) {
+  state.selectedSubagent = id || null;
+  state.subagentDetail = null;
+  if (!id) {
+    renderInspector();
+    return;
+  }
+  state.subagentLoading = true;
+  renderInspector();
+  try {
+    state.subagentDetail = await api.subagentDetail(id);
+  } catch (error) {
+    reportError(error);
+  } finally {
+    state.subagentLoading = false;
+    renderInspector();
+  }
+}
+
+function renderAgentsPane() {
+  const pane = $('#pane-agents');
+  if (!pane) return;
+  const list = state.subagents || [];
+  if (!state.selectedSubagent) {
+    if (!list.length) {
+      return pane.replaceChildren(
+        emptyCard(
+          'No background subagents',
+          'Subagents spawned in this session run in the background and appear here for live inspection and steering.',
+        ),
+      );
+    }
+    return pane.replaceChildren(
+      card('Session Subagents', [
+        h('div', { class: 'list' }, list.map((sub) =>
+          h('button', {
+            class: 'item',
+            type: 'button',
+            onclick: () => selectSubagent(sub.id),
+          }, [
+            h('i', { class: `dot-status ${sub.status === 'running' ? 'running' : 'done'}` }),
+            h('div', { class: 'stack' }, [
+              h('span', { class: 'title', text: `${sub.role || 'general'} · ${sub.id}` }),
+              h('span', { class: 'sub', text: sub.preview || sub.title || sub.status }),
+            ]),
+            h('span', { class: 'meta', text: sub.model || `${sub.message_count || 0} msg` }),
+          ]),
+        )),
+      ]),
+    );
+  }
+
+  const detail = state.subagentDetail;
+  const summary = list.find((s) => s.id === state.selectedSubagent);
+  const backBtn = h('button', {
+    class: 'btn small ghost',
+    type: 'button',
+    text: '← Back',
+    onclick: () => selectSubagent(null),
+  });
+  if (state.subagentLoading && !detail) {
+    return pane.replaceChildren(
+      card(`Subagent ${state.selectedSubagent}`, [
+        h('div', { class: 'empty', text: 'Loading child session…' }),
+      ], [backBtn]),
+    );
+  }
+  const status = detail?.status || summary?.status || 'done';
+  const role = detail?.role || summary?.role || 'general';
+  const model = detail?.model || summary?.model || '—';
+  const items = detail?.transcript || [];
+  const transcriptNodes = items.length
+    ? items.map((item) => {
+        if (item.type === 'user') {
+          return h('div', { class: 'msg user' }, [h('div', { class: 'bubble', text: item.text || '' })]);
+        }
+        if (item.type === 'assistant') {
+          return h('div', { class: 'turn-block md', html: renderMarkdown(item.text || '') });
+        }
+        if (item.type === 'tool') {
+          return h('div', { class: 'tool', 'data-state': item.is_error ? 'error' : 'ok' }, [
+            h('div', { class: 'tool-head' }, [
+              h('i', { class: 'status' }),
+              h('span', { class: 'name', text: item.name || 'tool' }),
+              h('span', { class: 'summary', text: item.summary || item.name || '' }),
+            ]),
+          ]);
+        }
+        if (item.type === 'thinking') {
+          return h('div', { class: 'thinking redacted' }, [
+            h('i', { class: 'thinking-dot static' }),
+            h('span', { class: 'thinking-title', text: item.redacted ? 'Thought · omitted' : (item.text || '').slice(0, 140) }),
+          ]);
+        }
+        return null;
+      }).filter(Boolean)
+    : [h('div', { class: 'empty', text: 'No messages yet.' })];
+
+  const controls = [
+    h('form', {
+      class: 'field-row',
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const inp = $('input', event.currentTarget);
+        const instruction = inp?.value?.trim();
+        if (!instruction) return;
+        inp.value = '';
+        try {
+          await api.subagentSteer(state.selectedSubagent, instruction);
+          toast('Sent instruction to subagent', 'ok');
+          await selectSubagent(state.selectedSubagent);
+        } catch (error) {
+          reportError(error);
+        }
+      },
+    }, [
+      h('input', {
+        type: 'text',
+        placeholder: status === 'running' ? 'Interrupt & steer subagent now…' : 'Send follow-up to subagent…',
+        spellcheck: 'false',
+      }),
+      h('button', { class: 'btn small primary', type: 'submit', text: status === 'running' ? 'Steer' : 'Send' }),
+    ]),
+  ];
+  if (status === 'running') {
+    controls.unshift(
+      h('div', { class: 'actions-row' }, [
+        h('button', {
+          class: 'btn small danger',
+          type: 'button',
+          text: 'Stop subagent',
+          onclick: async () => {
+            try {
+              await api.subagentCancel(state.selectedSubagent);
+              toast('Stop signalled to subagent', 'info');
+              await selectSubagent(state.selectedSubagent);
+            } catch (error) {
+              reportError(error);
+            }
+          },
+        }),
+      ]),
+    );
+  }
+
+  pane.replaceChildren(
+    card(`${role} · ${state.selectedSubagent}`, [
+      h('dl', { class: 'kv' }, [
+        h('dt', { text: 'status' }),
+        h('dd', { text: status }),
+        h('dt', { text: 'model' }),
+        h('dd', { text: model }),
+      ]),
+      ...controls,
+    ], [backBtn]),
+    card('Child Transcript', [
+      h('div', { class: 'subagent-transcript' }, transcriptNodes),
+    ]),
+  );
+}
+
 function workerHeader(task) {
+  const backBtn = h('button', {
+    class: 'btn small ghost',
+    type: 'button',
+    text: '← Back',
+    onclick: () => {
+      state.selectedWorker = null;
+      state.paneKey = '';
+      renderInspector();
+    },
+  });
+  const sourceLabel = state.swarm.source === 'session'
+    ? 'in-process session'
+    : state.swarm.source === 'daemon-session'
+      ? 'daemon session'
+      : 'myriadd daemon';
   return h('div', { class: 'card' }, [
     h('div', { class: 'card-head' }, [
       h('h3', { text: task.id }),
       h('span', { class: 'badge', id: 'worker-badge' }),
+      backBtn,
     ]),
     h('div', { class: 'sub', text: task.title || '' }),
     h('dl', { class: 'kv' }, [
       h('dt', { text: 'model' }),
       h('dd', { id: 'worker-model' }),
       h('dt', { text: 'source' }),
-      h('dd', { text: state.swarm.source === 'session' ? 'in-process session' : 'myriadd daemon' }),
+      h('dd', { text: sourceLabel }),
       h('dt', { text: 'worktree' }),
       h('dd', { text: task.worktree ? task.worktree.split('/').slice(-2).join('/') : '—' }),
     ]),
@@ -1615,17 +1993,9 @@ function syncWorkerHeader(task) {
 }
 
 function workerActions(task) {
-  const isDaemon = state.swarm.source !== 'session';
-  const hasWorker = Boolean(task.worker) && isDaemon;
+  const hasWorker = Boolean(task.worker);
+  const isInPlace = task.worktree === 'in-place';
   const log = state.workerLogs[task.id];
-  if (!isDaemon) {
-    return h('div', { class: 'card' }, [
-      h('div', { class: 'card-head' }, [
-        h('h3', { text: 'Session Worker' }),
-        h('span', { class: 'meta', text: 'managed by Lead' }),
-      ]),
-    ]);
-  }
   return h('div', { class: 'card' }, [
     h('div', { class: 'card-head' }, [h('h3', { text: 'Actions' })]),
     h('div', { class: 'actions-row' }, [
@@ -1633,21 +2003,21 @@ function workerActions(task) {
         class: 'btn small primary',
         type: 'button',
         text: 'Verify & merge',
-        disabled: !hasWorker,
+        disabled: !hasWorker || isInPlace,
         onclick: () => workerAction(task.id, 'verify', { target: 'main' }),
       }),
       h('button', {
         class: 'btn small',
         type: 'button',
         html: `${ICON.pause}<span>Pause</span>`,
-        disabled: !hasWorker || log?.paused,
+        disabled: !hasWorker || isInPlace || log?.paused,
         onclick: () => workerAction(task.id, 'pause'),
       }),
       h('button', {
         class: 'btn small',
         type: 'button',
         html: `${ICON.play}<span>Resume</span>`,
-        disabled: !hasWorker || !log?.paused,
+        disabled: !hasWorker || isInPlace || !log?.paused,
         onclick: () => workerAction(task.id, 'resume'),
       }),
       h('button', {
@@ -1693,7 +2063,7 @@ let lastLogSig = '';
 
 function renderSwarmPane(task, rebuilt) {
   const pane = $('#pane-swarm');
-  if (!state.swarm.tasks.length && !state.swarm.connected) {
+  if (!state.swarm.tasks.length) {
     swarmListSig = null;
     lastDiffSig = '';
     lastLogSig = '';
@@ -1936,7 +2306,11 @@ function renderContextPane() {
   const folds = data?.folds || [];
   const branches = state.sessions.branches || [];
   const lastPlan = state.status?.last_plan;
-  const sig = JSON.stringify([lastPlan, compaction, folds, branches, state.sessions.can_unrevert]);
+  const ctxLimit = Number(state.status?.context_limit ?? 0);
+  const ctxUsed = Number(state.status?.context_tokens ?? state.status?.total_tokens ?? 0);
+  const breakdown = state.status?.context_breakdown || null;
+  const cacheRate = cacheHitRate(state.lastUsage);
+  const sig = JSON.stringify([lastPlan, compaction, folds, branches, state.sessions.can_unrevert, ctxLimit, ctxUsed, breakdown, cacheRate]);
   // The 12s optimize poll calls this. Re-rendering identical data would wipe the
   // fold form mid-typing, so only rebuild when something it draws actually moved.
   if (sig === contextSig && pane.firstChild) return;
@@ -1946,6 +2320,35 @@ function renderContextPane() {
     : 0;
 
   const nodes = [];
+  const ctxP = ctxLimit > 0 ? Math.min(ctxUsed / ctxLimit, 1) : 0;
+  const ctxEmpty = ctxLimit > 0 && ctxP <= 0.0005;
+  const conicClass = [
+    'conic',
+    ctxLimit === 0 ? 'unknown' : '',
+    ctxEmpty ? 'empty' : '',
+    ctxLimit > 0 && ctxP >= 0.85 ? 'danger' : ctxLimit > 0 && ctxP >= 0.6 ? 'warn' : '',
+    state.busy ? 'live' : '',
+  ].filter(Boolean).join(' ');
+  nodes.push(
+    card('Context Window', [
+      h('div', { class: 'ctx-pop-head' }, [
+        h('span', { class: 'ctx-pop-title', text: ctxLimit > 0 ? `${formatCount(ctxUsed)} / ${formatCount(ctxLimit)} tok` : `${formatCount(ctxUsed)} tok` }),
+        h('span', { class: 'ctx-pop-pct', text: ctxLimit > 0 ? `${Math.round(ctxP * 100)}%` : 'unknown' }),
+      ]),
+      h('div', { class: conicClass, style: `--p:${ctxP.toFixed(4)}` }, [
+        h('i', { class: 'conic-rail' }),
+        h('i', { class: 'conic-fill' }),
+        h('i', { class: 'conic-head' }),
+        h('i', { class: 'conic-glow' }),
+      ]),
+      h('div', { class: 'stat-grid' }, [
+        stat(formatCount(breakdown?.system_tokens ?? 0), 'system'),
+        stat(formatCount(breakdown?.message_tokens ?? 0), 'messages'),
+        stat(formatCount(breakdown?.tool_tokens ?? 0), 'tools'),
+        stat(cacheRate === null ? '—' : `${Math.round(cacheRate * 100)}%`, 'cache'),
+      ]),
+    ]),
+  );
 
   if (lastPlan) {
     nodes.push(
@@ -2192,11 +2595,12 @@ function stickToBottom() {
   return canvas.scrollHeight - canvas.scrollTop - canvas.clientHeight < 48;
 }
 
+let pinned = true;
+
 function scrollToBottom() {
+  pinned = true;
   canvas.scrollTop = canvas.scrollHeight;
 }
-
-let pinned = true;
 
 function pinToBottom() {
   if (pinned) scrollToBottom();
@@ -2362,8 +2766,20 @@ function insertThinkingNode(turnEl, node) {
   else turnEl.append(node);
 }
 
+function finalizeStreamingText(turn) {
+  if (!turn?.text) return;
+  if (turn.text.frame) {
+    cancelAnimationFrame(turn.text.frame);
+    turn.text.frame = 0;
+  }
+  turn.text.dirty = false;
+  flushMarkdown(turn.text, true);
+  turn.text = null;
+}
+
 function appendThinking(turn, delta) {
   clearTurnPending(turn);
+  finalizeStreamingText(turn);
   let block = turn.thinking;
   if (!block || block.done) {
     const pre = h('pre');
@@ -2414,6 +2830,7 @@ function appendThinking(turn, delta) {
 
 function appendThinkingRedacted(turn, label = 'Thought · summary omitted by provider') {
   clearTurnPending(turn);
+  finalizeStreamingText(turn);
   finalizeThinkingBlock(turn.thinking);
   if (turn.el.querySelector(':scope > .thinking.redacted')) return;
   const el = h('div', { class: 'thinking redacted' }, [
@@ -2432,6 +2849,7 @@ function appendText(turn, delta) {
   finalizeThinkingBlock(turn.thinking);
   let block = turn.text;
   if (!block || block.el !== turn.el.lastElementChild) {
+    finalizeStreamingText(turn);
     const tailEl = h('div', { class: 'md-tail caret-blink' });
     const el = h('div', { class: 'turn-block md' }, [tailEl]);
     turn.el.append(el);
@@ -2499,6 +2917,7 @@ function createToolCard(event, state = 'running') {
 
 function appendToolStart(turn, event) {
   clearTurnPending(turn);
+  finalizeStreamingText(turn);
   finalizeThinkingBlock(turn.thinking);
   const entry = createToolCard(event, 'running');
   turn.el.append(entry.card);
@@ -2590,7 +3009,9 @@ function appendPlanCard(turn, event, readonly = false) {
 
 function appendTurnError(turn, message) {
   clearTurnPending(turn);
+  finalizeStreamingText(turn);
   finalizeThinkingBlock(turn.thinking);
+  turn.el.querySelectorAll('.caret-blink').forEach((el) => el.classList.remove('caret-blink'));
   turn.el.append(h('div', { class: 'msg error' }, [h('div', { class: 'bubble', text: message })]));
   pinToBottom();
 }
@@ -2599,15 +3020,8 @@ function finalizeTurn(turn, event) {
   clearTurnPending(turn);
   for (const b of turn.thinkings || []) finalizeThinkingBlock(b);
   finalizeThinkingBlock(turn.thinking);
-  if (turn.text) {
-    if (turn.text.frame) {
-      cancelAnimationFrame(turn.text.frame);
-      turn.text.frame = 0;
-    }
-    turn.text.dirty = false;
-    flushMarkdown(turn.text, true);
-    turn.text.el.classList.remove('caret-blink');
-  }
+  finalizeStreamingText(turn);
+  turn.el.querySelectorAll('.caret-blink').forEach((el) => el.classList.remove('caret-blink'));
   const usage = turn.usage;
   const reasoningTokens = Number(usage?.reasoning_tokens || 0);
   if (reasoningTokens > 0 && (turn.thinkings || []).length === 0) {
@@ -2761,9 +3175,11 @@ function handleTurnEvent(turn, event) {
       break;
     case 'tool_started':
       appendToolStart(turn, event);
+      if (event.name === 'Swarm' || event.name === 'Subagent') refreshSwarm();
       break;
     case 'tool_finished':
       appendToolFinished(turn, event);
+      if (event.name === 'Swarm' || event.name === 'Subagent') refreshSwarm();
       break;
     case 'subagent':
       appendSubagentEvent(turn, event);
@@ -2887,6 +3303,17 @@ async function sendMessage(text) {
   const epoch = ++state.turnEpoch;
   clearTimeout(state.cancelFallback);
   state.cancelFallback = 0;
+  if (interrupt) {
+    if (state.abortController) {
+      state.abortController.abort();
+      state.abortController = null;
+    }
+    if (state.activeTurn) {
+      finalizeStreamingText(state.activeTurn);
+      state.activeTurn.el.querySelectorAll('.caret-blink').forEach((el) => el.classList.remove('caret-blink'));
+      state.activeTurn = null;
+    }
+  }
   const previousNode = state.sessions.turns?.at(-1)?.node_id;
   state.busy = true;
   const controller = new AbortController();
@@ -3142,6 +3569,8 @@ async function applySessionState(
   if (!hydrate || !noteSession(data.session_id)) invalidateReview();
   if (resetSwarm) {
     state.selectedWorker = null;
+    state.selectedSubagent = null;
+    state.subagentDetail = null;
     state.workerLogs = {};
     state.workerDiff = '';
     state.workerDiffError = null;
@@ -3411,6 +3840,14 @@ async function refreshSwarm() {
       (snapshot.events || []).filter((event) => !seen.has(event.seq)),
     );
     state.swarm = { ...state.swarm, ...snapshot, events: events.slice(-400) };
+    state.subagents = snapshot.subagents || [];
+    if (
+      state.selectedSubagent &&
+      !state.subagents.some((s) => s.id === state.selectedSubagent)
+    ) {
+      state.selectedSubagent = null;
+      state.subagentDetail = null;
+    }
     if (
       state.selectedWorker &&
       !state.swarm.tasks.some((task) => task.id === state.selectedWorker)
@@ -3419,7 +3856,7 @@ async function refreshSwarm() {
       state.workerDiff = '';
     }
     const workers = state.swarm.tasks.filter((task) => task.worker).slice(0, 8);
-    await Promise.all(workers.map((task) => refreshWorkerLog(task.id, false)));
+    await Promise.allSettled(workers.map((task) => refreshWorkerLog(task.id, false)));
   } catch (error) {
     reportError(error);
   } finally {
@@ -3529,8 +3966,20 @@ function wire() {
     pick.addEventListener('click', () => setTheme(pick.dataset.themePick));
   }
   const composerWrap = $('.composer-wrap');
-  if (composerWrap && typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(() => pinToBottom()).observe(composerWrap);
+  if (composerWrap) {
+    const syncComposerHeight = () => {
+      document.documentElement.style.setProperty(
+        '--composer-h',
+        `${Math.ceil(composerWrap.getBoundingClientRect().height)}px`,
+      );
+    };
+    syncComposerHeight();
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => {
+        syncComposerHeight();
+        pinToBottom();
+      }).observe(composerWrap);
+    }
   }
   $('#btn-inspector-close').innerHTML = ICON.close;
   $('#btn-vault-close').innerHTML = ICON.close;
@@ -3542,7 +3991,7 @@ function wire() {
   $('#btn-stop').innerHTML = ICON.stop;
   $('#model-search-icon').innerHTML = ICON.search;
   $('#model-search-icon').className = 'menu-search-icon';
-  const tabIcons = { swarm: ICON.users, board: ICON.grid, context: ICON.book };
+  const tabIcons = { swarm: ICON.users, agents: ICON.ai, board: ICON.grid, context: ICON.book, review: ICON.edit };
   for (const button of $$('.tabs button')) {
     const slot = $('.ti', button);
     if (slot && tabIcons[button.dataset.tab]) slot.innerHTML = tabIcons[button.dataset.tab];
@@ -3566,7 +4015,38 @@ function wire() {
     if (event.target === $('#project-modal')) closeProjectModal();
   });
   $('#btn-project-up')?.addEventListener('click', () => {
-    if (state.projectBrowser.parent) void browseDirs(state.projectBrowser.parent);
+    if (state.projectBrowser.parent) {
+      void browseDirs(state.projectBrowser.parent, { syncInput: true, filter: '' });
+      $('#project-path-input')?.focus();
+    }
+  });
+  $('#project-path-input')?.addEventListener('input', handleProjectPathInput);
+  $('#project-path-input')?.addEventListener('keydown', (event) => {
+    const matches = filteredProjectDirs();
+    if (event.key === 'ArrowDown') {
+      if (!matches.length) return;
+      event.preventDefault();
+      state.projectBrowser.selectedIdx = (state.projectBrowser.selectedIdx + 1) % matches.length;
+      state.projectBrowser.arrowPicked = true;
+      renderProjectDirList();
+    } else if (event.key === 'ArrowUp') {
+      if (!matches.length) return;
+      event.preventDefault();
+      state.projectBrowser.selectedIdx =
+        (state.projectBrowser.selectedIdx - 1 + matches.length) % matches.length;
+      state.projectBrowser.arrowPicked = true;
+      renderProjectDirList();
+    } else if (event.key === 'Tab') {
+      const chosen = matches[state.projectBrowser.selectedIdx];
+      if (!chosen) return;
+      event.preventDefault();
+      void browseDirs(chosen.path, { syncInput: true, trailingSlash: true, filter: '' });
+    } else if (event.key === 'Enter' && state.projectBrowser.arrowPicked) {
+      const chosen = matches[state.projectBrowser.selectedIdx];
+      if (!chosen) return;
+      event.preventDefault();
+      void browseDirs(chosen.path, { syncInput: true, trailingSlash: false, filter: '' });
+    }
   });
   $('#project-form')?.addEventListener('submit', (event) => {
     event.preventDefault();

@@ -264,6 +264,20 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn session_swarm_action(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        action: &str,
+        extra: Value,
+    ) -> Result<Value, DaemonError> {
+        let mut body = extra.as_object().cloned().unwrap_or_default();
+        body.insert("session_id".into(), json!(session_id));
+        body.insert("task_id".into(), json!(task_id));
+        body.insert("action".into(), json!(action));
+        self.call("session.swarm.action", Value::Object(body)).await
+    }
+
     pub async fn subagent_continue(
         &self,
         workspace: &Path,

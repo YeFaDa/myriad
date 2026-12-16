@@ -780,6 +780,38 @@ impl SessionStore {
         self.list_matching(|meta| meta.parent.is_none())
     }
 
+    /// List child subagent sessions belonging to `parent_id`, most recently
+    /// updated first, paired with their metadata (`completed_at_ms`, `agent`, `model`).
+    pub fn list_children_with_meta(
+        &self,
+        parent_id: &str,
+    ) -> anyhow::Result<Vec<(SessionSummary, SessionMeta)>> {
+        let mut out = Vec::new();
+        if self.dir.exists() {
+            for entry in std::fs::read_dir(&self.dir)? {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Ok(tree) = SessionTree::open_readonly(&path) else {
+                    continue;
+                };
+                if tree.meta().parent.as_deref() == Some(parent_id) {
+                    out.push((tree.summary(), tree.meta().clone()));
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.0.updated_at_ms
+                .cmp(&a.0.updated_at_ms)
+                .then_with(|| b.0.id.cmp(&a.0.id))
+        });
+        Ok(out)
+    }
+
     fn list_matching(
         &self,
         include: impl Fn(&SessionMeta) -> bool,

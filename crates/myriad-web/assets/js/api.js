@@ -51,11 +51,22 @@ export const api = {
   sessionRename: (sessionId, title) => post('/api/session/rename', { session_id: sessionId, title }),
   sessionDelete: (sessionId) => post('/api/session/delete', { session_id: sessionId }),
   sessionDiff: () => request('/api/session/diff'),
+  subagents: () => request('/api/subagents'),
+  subagentDetail: (id) => request(`/api/subagents/${encodeURIComponent(id)}`),
+  subagentSteer: (id, instruction) =>
+    post(`/api/subagents/${encodeURIComponent(id)}/steer`, { instruction }),
+  subagentCancel: (id) => post(`/api/subagents/${encodeURIComponent(id)}/cancel`, {}),
   projects: () => request('/api/projects'),
   projectAdd: (path, name = '') => post('/api/projects', name ? { path, name } : { path }),
   projectRename: (id, name) => post('/api/projects/rename', { id, name }),
   projectDelete: (id) => post('/api/projects/delete', { id }),
-  fsDirs: (path = '') => request(`/api/fs/dirs${path ? `?path=${encodeURIComponent(path)}` : ''}`),
+  fsDirs: (path = '', q = '') => {
+    const params = new URLSearchParams();
+    if (path) params.set('path', path);
+    if (q) params.set('q', q);
+    const qs = params.toString();
+    return request(`/api/fs/dirs${qs ? `?${qs}` : ''}`);
+  },
   chatCancel: () => post('/api/chat/cancel', {}),
   subagentContinue: (id, task) => post('/api/subagent/continue', { id, task }),
 

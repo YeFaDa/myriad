@@ -60,6 +60,7 @@ struct RunningChild {
     outcome: Option<Result<String, String>>,
     done: tokio::sync::watch::Sender<Option<Result<String, String>>>,
     cancel: tokio::sync::watch::Sender<bool>,
+    steer: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 /// Strict session ownership: both sides must be present and equal
@@ -189,6 +190,10 @@ impl SubagentTool {
     }
 }
 
+const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 600;
+const SUBAGENT_MAX_REPEATED_CALLS: usize = 3;
+const SUBAGENT_MAX_CONSECUTIVE_ERRORS: usize = 5;
+
 #[async_trait]
 impl Tool for SubagentTool {
     fn spec(&self) -> ToolSpec {
@@ -225,9 +230,15 @@ impl Tool for SubagentTool {
                     },
                     "max_rounds": {
                         "type": "integer",
-                        "description": "Optional tool-round budget for this run (1-200, default 50).",
+                        "description": "Optional tool-round cap (omit for unlimited, guarded by doom-loop, stagnation, and timeout).",
                         "minimum": 1,
-                        "maximum": 200
+                        "maximum": 500
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "Optional wall-clock timeout in seconds (10-3600, default 600).",
+                        "minimum": 10,
+                        "maximum": 3600
                     },
                     "background": {
                         "type": "boolean",
@@ -239,9 +250,13 @@ impl Tool for SubagentTool {
                         "description": "Wait for a background child (requires subagent_id) and return its final answer.",
                         "default": false
                     },
+                    "steer": {
+                        "type": "string",
+                        "description": "Immediately interrupt a running background child (requires subagent_id) and inject this steering instruction without waiting for its turn to finish."
+                    },
                     "cancel": {
                         "type": "boolean",
-                        "description": "Signal a running background child (requires subagent_id) to stop at its next turn boundary.",
+                        "description": "Signal a running background child (requires subagent_id) to stop immediately.",
                         "default": false
                     }
                 },
@@ -275,8 +290,41 @@ impl Tool for SubagentTool {
         let max_rounds = input
             .get("max_rounds")
             .and_then(Value::as_u64)
-            .unwrap_or(50)
-            .clamp(1, 200) as usize;
+            .filter(|&n| n > 0)
+            .map(|n| n.clamp(1, 500) as usize);
+        let timeout_secs = input
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_SECS)
+            .clamp(10, 3600);
+        if let Some(steer_msg) = input
+            .get("steer")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(id) = input.get("subagent_id").and_then(Value::as_str) else {
+                return ToolResult::error("`steer` requires `subagent_id`");
+            };
+            let running = self.running.lock().await;
+            if let Some(entry) = running.get(id) {
+                if !session_owns(ctx.session_id(), entry.owner.as_deref()) {
+                    return ToolResult::error(format!(
+                        "subagent `{id}` does not belong to this session"
+                    ));
+                }
+                if entry.outcome.is_none() {
+                    let _ = entry.steer.send(steer_msg.to_string());
+                    return ToolResult::ok(format!(
+                        "[subagent id={id}] steering instruction injected immediately"
+                    ));
+                }
+            }
+            drop(running);
+            return ToolResult::error(format!(
+                "subagent `{id}` is not currently running; pass task=... with background=true to continue it"
+            ));
+        }
         let continue_id = input
             .get("subagent_id")
             .and_then(Value::as_str)
@@ -597,6 +645,9 @@ impl Tool for SubagentTool {
         let mut options = AgentOptions::new(model.clone());
         options.system = system.render();
         options.max_tool_rounds = max_rounds;
+        options.max_repeated_tool_calls = SUBAGENT_MAX_REPEATED_CALLS;
+        options.max_consecutive_error_rounds = SUBAGENT_MAX_CONSECUTIVE_ERRORS;
+        options.turn_timeout = Some(std::time::Duration::from_secs(timeout_secs));
         options.reasoning_effort = resolved_slot.reasoning_effort.clone();
 
         // Child gets core tools (without recursive Subagent to avoid runaway nesting).
@@ -622,31 +673,66 @@ impl Tool for SubagentTool {
             ]));
         }
 
-        // Background children get a cancel watch: the stored `bool` sender
-        // lives in the running entry, a bridge task forwards it to the
-        // child's `u64` interrupt watch (the agent loop's cancel API).
-        let mut bg_cancel: Option<(
+        // Background children get a cancel watch + real-time steer inbox:
+        // when a steer arrives, `child_cancel_tx` bumps immediately so the
+        // in-flight stream/tool aborts and the child starts the steered turn.
+        let mut bg_channels: Option<(
             tokio::sync::watch::Sender<bool>,
             tokio::sync::watch::Receiver<bool>,
             tokio::sync::watch::Sender<u64>,
+            tokio::sync::mpsc::UnboundedSender<String>,
+            tokio::sync::mpsc::UnboundedReceiver<String>,
         )> = None;
         if background {
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
             let (child_cancel_tx, child_cancel_rx) = tokio::sync::watch::channel(0u64);
+            let (steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             child.set_cancel(Some(child_cancel_rx));
-            bg_cancel = Some((cancel_tx, cancel_rx, child_cancel_tx));
+            bg_channels = Some((cancel_tx, cancel_rx, child_cancel_tx, steer_tx, steer_rx));
         }
 
         let child_id = child.session_id().to_string();
-        let run = {
-            let progress = ctx.progress().cloned();
-            let forward_label = role_label.clone();
-            let forward_id = child_id.clone();
-            let event_notifier = background.then(|| self.event_notifier.clone()).flatten();
-            let event_parent = ctx.session_id().map(str::to_string);
-            let event_model = model.clone();
-            let task = task.to_string();
-            async move {
+        let progress = ctx.progress().cloned();
+        let forward_label = role_label.clone();
+        let forward_id = child_id.clone();
+        let event_notifier = background.then(|| self.event_notifier.clone()).flatten();
+        let event_parent = ctx.session_id().map(str::to_string);
+        let event_model = model.clone();
+
+        // Background mode: keep the child running after this tool call returns
+        // so the main agent can work in parallel; `wait` joins it later and
+        // `steer` interrupts & redirects it immediately.
+        if background {
+            let mut running = self.running.lock().await;
+            running.retain(|_, entry| entry.outcome.is_none());
+            if running.len() >= MAX_BACKGROUND_SUBAGENTS {
+                return ToolResult::error(format!(
+                    "background subagent limit reached ({MAX_BACKGROUND_SUBAGENTS} running); wait for one to finish before starting another"
+                ));
+            }
+            let (cancel_tx, mut cancel_rx, child_cancel_tx, steer_tx, mut steer_rx) = bg_channels
+                .take()
+                .expect("channels created for background runs");
+            let (done_tx, _done_rx) = tokio::sync::watch::channel(None);
+            running.insert(
+                child_id.clone(),
+                RunningChild {
+                    owner: ctx.session_id().map(str::to_string),
+                    outcome: None,
+                    done: done_tx.clone(),
+                    cancel: cancel_tx,
+                    steer: steer_tx,
+                },
+            );
+            let running_map = Arc::clone(&self.running);
+            let wrapper_store = store.clone();
+            let wrapper_id = child_id.clone();
+            let notifier = self.notifier.clone();
+            let parent_session = ctx.session_id().map(str::to_string);
+            let notification_role = role_label.clone();
+            let notification_model = model.clone();
+            let initial_task = task.to_string();
+            tokio::spawn(async move {
                 let forward = |turn_event: TurnEvent| {
                     if let (Some(notifier), Some(parent_session)) = (&event_notifier, &event_parent)
                     {
@@ -667,78 +753,53 @@ impl Tool for SubagentTool {
                         });
                     }
                 };
-                let result = child
-                    .run_turn(task, |event| forward(TurnEvent::from_agent(event)))
-                    .await;
-                match &result {
-                    Ok(out) => {
-                        forward(TurnEvent::usage(&out.usage, out.elapsed_ms));
-                        forward(TurnEvent::Done {
-                            stop_reason: crate::stream::stop_reason_label(&out.stop_reason),
-                            model: Some(out.model.clone()),
-                            reasoning_effort: out.reasoning_effort.clone(),
+                let mut current_prompt = initial_task;
+                let result = loop {
+                    if *cancel_rx.borrow() {
+                        let _ = child_cancel_tx.send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                    let mut steered = Vec::new();
+                    let turn_res = {
+                        let turn = child.run_turn(current_prompt, |event| {
+                            forward(TurnEvent::from_agent(event))
                         });
+                        tokio::pin!(turn);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = cancel_rx.changed(), if *cancel_rx.borrow() => {
+                                    child_cancel_tx.send_modify(|n| *n = n.wrapping_add(1));
+                                }
+                                Some(msg) = steer_rx.recv() => {
+                                    steered.push(msg);
+                                    child_cancel_tx.send_modify(|n| *n = n.wrapping_add(1));
+                                }
+                                res = &mut turn => break res,
+                            }
+                        }
+                    };
+                    while let Ok(msg) = steer_rx.try_recv() {
+                        steered.push(msg);
                     }
-                    Err(error) => forward(TurnEvent::Error {
-                        message: error.to_string(),
-                    }),
-                }
-                result
-            }
-        };
-
-        // Background mode: keep the child running after this tool call returns
-        // so the main agent can work in parallel; `wait` joins it later.
-        // Concurrent background children are capped; collected entries are
-        // swept on each new spawn.
-        if background {
-            let mut running = self.running.lock().await;
-            // Sweep finished entries: they no longer consume a running slot
-            // (their persisted sessions stay available via the wait
-            // fallback), and dropping them releases their bridge tasks.
-            running.retain(|_, entry| entry.outcome.is_none());
-            if running.len() >= MAX_BACKGROUND_SUBAGENTS {
-                return ToolResult::error(format!(
-                    "background subagent limit reached ({MAX_BACKGROUND_SUBAGENTS} running); wait for one to finish before starting another"
-                ));
-            }
-            let (cancel_tx, cancel_rx, child_cancel_tx) = bg_cancel
-                .take()
-                .expect("cancel channels created for background runs");
-            tokio::spawn(async move {
-                let mut rx = cancel_rx;
-                loop {
-                    if *rx.borrow() {
-                        let _ = child_cancel_tx.send(1);
-                        break;
+                    if !steered.is_empty() && !*cancel_rx.borrow() {
+                        current_prompt = format!("Steering instruction: {}", steered.join("\n"));
+                        continue;
                     }
-                    if rx.changed().await.is_err() {
-                        break;
+                    match &turn_res {
+                        Ok(out) => {
+                            forward(TurnEvent::usage(&out.usage, out.elapsed_ms));
+                            forward(TurnEvent::Done {
+                                stop_reason: crate::stream::stop_reason_label(&out.stop_reason),
+                                model: Some(out.model.clone()),
+                                reasoning_effort: out.reasoning_effort.clone(),
+                            });
+                        }
+                        Err(error) => forward(TurnEvent::Error {
+                            message: error.to_string(),
+                        }),
                     }
-                }
-            });
-            let (done_tx, _done_rx) = tokio::sync::watch::channel(None);
-            running.insert(
-                child_id.clone(),
-                RunningChild {
-                    owner: ctx.session_id().map(str::to_string),
-                    outcome: None,
-                    done: done_tx.clone(),
-                    cancel: cancel_tx,
-                },
-            );
-            // The wrapper owns the child future end-to-end and publishes the
-            // outcome to both the entry and the watch. `wait` never takes a
-            // handle, so an interrupted parent cannot detach-and-strand it.
-            let running_map = Arc::clone(&self.running);
-            let wrapper_store = store.clone();
-            let wrapper_id = child_id.clone();
-            let notifier = self.notifier.clone();
-            let parent_session = ctx.session_id().map(str::to_string);
-            let notification_role = role_label.clone();
-            let notification_model = model.clone();
-            tokio::spawn(async move {
-                let result = run.await;
+                    break turn_res;
+                };
                 if let Ok(mut tree) = wrapper_store.open(&wrapper_id) {
                     let _ = tree.update_meta(|meta| {
                         meta.completed_at_ms = Some(
@@ -759,7 +820,11 @@ impl Tool for SubagentTool {
                         } else {
                             outcome.text.clone()
                         };
-                        Ok(format!("[subagent id={wrapper_id} finished]\n{body}"))
+                        let mut msg = format!("[subagent id={wrapper_id} finished]\n{body}");
+                        if let myriad_wire::StopReason::Other(reason) = &outcome.stop_reason {
+                            msg.push_str(&format!("\n[stopped early: {reason}; continue with subagent_id=\"{wrapper_id}\"]"));
+                        }
+                        Ok(msg)
                     }
                     Err(error) => Err(format!("subagent `{wrapper_id}` failed: {error}")),
                 };
@@ -788,7 +853,37 @@ impl Tool for SubagentTool {
 
         // Foreground cancellation is structural: the child runs inside the
         // parent turn's future, so dropping an interrupted parent drops it too.
-        let result = run.await;
+        let task = task.to_string();
+        let result = {
+            let forward = |turn_event: TurnEvent| {
+                if let Some(sender) = &progress {
+                    let event = serde_json::to_value(turn_event).unwrap_or(Value::Null);
+                    let _ = sender.try_send(ToolProgress {
+                        tool: "Subagent".into(),
+                        source: forward_id.clone(),
+                        label: forward_label.clone(),
+                        event,
+                    });
+                }
+            };
+            let res = child
+                .run_turn(task, |event| forward(TurnEvent::from_agent(event)))
+                .await;
+            match &res {
+                Ok(out) => {
+                    forward(TurnEvent::usage(&out.usage, out.elapsed_ms));
+                    forward(TurnEvent::Done {
+                        stop_reason: crate::stream::stop_reason_label(&out.stop_reason),
+                        model: Some(out.model.clone()),
+                        reasoning_effort: out.reasoning_effort.clone(),
+                    });
+                }
+                Err(error) => forward(TurnEvent::Error {
+                    message: error.to_string(),
+                }),
+            }
+            res
+        };
         if let Ok(mut tree) = store.open(&child_id) {
             let _ = tree.update_meta(|meta| {
                 meta.completed_at_ms = Some(
@@ -807,9 +902,13 @@ impl Tool for SubagentTool {
                 );
                 if let myriad_wire::StopReason::Other(reason) = &outcome.stop_reason {
                     summary.push_str(&format!("\n[stopped early: {reason}]"));
-                    if reason.starts_with("max_tool_rounds") {
+                    if reason.starts_with("max_tool_rounds")
+                        || reason.starts_with("timeout")
+                        || reason.starts_with("doom_loop")
+                        || reason.starts_with("consecutive_tool_errors")
+                    {
                         summary.push_str(&format!(
-                            "\n[round budget reached; continue with subagent_id=\"{child_id}\" and a follow-up task]"
+                            "\n[continue or redirect with subagent_id=\"{child_id}\" and a follow-up task]"
                         ));
                     }
                 }

@@ -682,6 +682,7 @@ a:hover { text-decoration: underline; }
 .model-btn,
 .provider-btn,
 .orch-toggle,
+.ctx-ring,
 .menu-row,
 .slash-item,
 .seg button,
@@ -699,6 +700,7 @@ a:hover { text-decoration: underline; }
 .model-btn::after,
 .provider-btn::after,
 .orch-toggle::after,
+.ctx-ring::after,
 .menu-row::after,
 .slash-item::after,
 .seg button::after,
@@ -723,6 +725,7 @@ a:hover { text-decoration: underline; }
 .model-btn:active::after,
 .provider-btn:active::after,
 .orch-toggle:active::after,
+.ctx-ring:active::after,
 .menu-row:active::after,
 .slash-item:active::after,
 .seg button:active::after,
@@ -738,7 +741,8 @@ a:hover { text-decoration: underline; }
 .new-session-btn:hover::after,
 .model-btn:hover::after,
 .provider-btn:hover::after,
-.orch-toggle:hover::after { opacity: 0.5; }
+.orch-toggle:hover::after,
+.ctx-ring:hover::after { opacity: 0.5; }
 
 .btn:disabled::after { opacity: 0; }
 
@@ -1043,6 +1047,7 @@ input::placeholder { color: var(--faint); }
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   background: transparent;
 }
 
@@ -1118,7 +1123,8 @@ input::placeholder { color: var(--faint); }
 .new-session-btn,
 .model-btn,
 .provider-btn,
-.orch-toggle {
+.orch-toggle,
+.ctx-ring {
   --rim-a: var(--rim-btn-a);
   --rim-b: var(--rim-btn-b);
   --rim-core: var(--rim-btn-core);
@@ -1160,6 +1166,7 @@ input::placeholder { color: var(--faint); }
 .model-btn::before,
 .provider-btn::before,
 .orch-toggle::before,
+.ctx-ring::before,
 .chip::before,
 .tabs button.active::before,
 .seg button.active::before {
@@ -1193,6 +1200,7 @@ input::placeholder { color: var(--faint); }
   .model-btn::before,
   .provider-btn::before,
   .orch-toggle::before,
+  .ctx-ring::before,
   .chip::before,
   .tabs button.active::before,
   .seg button.active::before {
@@ -1243,7 +1251,7 @@ input::placeholder { color: var(--faint); }
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: calc(28px + var(--titlebar-total)) 28px 24px;
+  padding: calc(28px + var(--titlebar-total)) 28px calc(var(--composer-h, 136px) + 28px);
 }
 .canvas-inner {
   width: 100%;
@@ -1420,8 +1428,50 @@ input::placeholder { color: var(--faint); }
   color: var(--muted);
 }
 .md hr { border: 0; border-top: 1px solid var(--hairline); margin: 16px 0; }
-.md table { border-collapse: collapse; margin-bottom: 12px; font-size: var(--fs-dense); }
-.md th, .md td { border: 1px solid var(--hairline); padding: 5px 10px; }
+.md .md-table-wrap {
+  margin: 0 0 12px;
+  overflow-x: auto;
+  border-radius: var(--r-m);
+  border: 1px solid var(--hairline);
+  background: var(--container8);
+}
+.md .md-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0;
+  font-size: var(--fs-dense);
+}
+.md .md-table th,
+.md .md-table td {
+  border: 0;
+  border-bottom: 1px solid var(--hairline);
+  border-right: 1px solid var(--hairline);
+  padding: 7px 11px;
+  text-align: left;
+  vertical-align: top;
+}
+.md .md-table th:last-child,
+.md .md-table td:last-child { border-right: 0; }
+.md .md-table tbody tr:last-child td { border-bottom: 0; }
+.md .md-table thead th {
+  background: var(--container12);
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.md .md-table tbody tr:hover td { background: var(--state-hover); }
+.md li.task-item {
+  list-style: none;
+  margin-left: -18px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.md li.task-item input[type="checkbox"] {
+  flex: none;
+  margin-top: 4px;
+  accent-color: var(--accent);
+}
 
 .thinking {
   border-radius: var(--r-m);
@@ -1679,13 +1729,17 @@ input::placeholder { color: var(--faint); }
 /* --------------------------------------------------------------- composer */
 
 .composer-wrap {
-  position: relative;
-  flex: none;
-  z-index: 2;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 10;
+  pointer-events: none;
+  background: transparent;
   padding: 8px 28px calc(18px + env(safe-area-inset-bottom, 0px));
 }
-
 .composer {
+  pointer-events: auto;
   position: relative;
   isolation: isolate;
   width: 100%;
@@ -2203,45 +2257,65 @@ input::placeholder { color: var(--faint); }
 
 .inspector-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 6px;
-  padding: 8px 10px;
+  padding: 10px 10px 8px;
   border-bottom: 1px solid var(--hairline);
 }
 
 .tabs {
   display: flex;
   flex: 1;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   background: none;
   padding: 0;
   border-radius: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  /* ChipTabRow geometry: 32dp chips, 8dp item spacing, 16dp content padding.
-     Still scrollable as a fallback, but the three chips fit the column so
-     nothing is sliced in half at the default width. */
+  overflow: visible;
 }
-.tabs::-webkit-scrollbar { display: none; }
 .tabs button {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 32px;
-  padding: 0 12px;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
   border: 0;
   border-radius: var(--r-full);
-  /* ChipTab is a floating capsule even when unselected: the material exists at
-     checkedFraction 0 and only its edge/inner glow fade out. A transparent
-     chip would read as a text tab, which is a different control. */
   background: var(--tab-idle-bg);
   color: var(--muted);
-  font-size: var(--fs-body-sm);
+  font-size: var(--fs-label);
   font-weight: 500;
   white-space: nowrap;
   transition: background-color var(--d-1) var(--ease), color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease);
+}
+.tab-count[hidden] { display: none; }
+.tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--r-full);
+  background: var(--container12);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1;
+}
+.tabs button.active .tab-count[hidden] { display: none; }
+.tab-count {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--accent-text);
+}
+.subagent-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 460px;
+  overflow-y: auto;
 }
 /* ChipTab with a leading icon: the glyph carries the section, the label keeps
    it unambiguous. Unselected icons sit back a step so the strip stays quiet. */
@@ -2369,6 +2443,16 @@ input::placeholder { color: var(--faint); }
 .field-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
 .project-path-row { display: flex; align-items: center; gap: 6px; }
 .project-path-row input { flex: 1; min-width: 0; }
+.dir-browser-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+  font-size: var(--fs-caption);
+  color: var(--faint);
+}
+.dir-browser-hint { opacity: 0.85; }
 .dir-browser {
   max-height: 220px;
   overflow-y: auto;
@@ -2392,9 +2476,20 @@ input::placeholder { color: var(--faint); }
   font-size: var(--fs-body-sm);
   text-align: left;
   cursor: pointer;
-  transition: background-color var(--d-1) var(--ease);
+  transition: background-color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease);
 }
 .dir-row:hover { background: var(--state-hover); }
+.dir-row.active {
+  background: var(--state-hover);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.dir-row mark {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+  font-weight: 550;
+}
 .dir-row .dir-icon { display: inline-flex; color: var(--muted); flex: none; }
 .dir-row svg { width: var(--icon-s); height: var(--icon-s); fill: currentColor; }
 .project-modal-actions { justify-content: flex-end; margin-top: 4px; }
@@ -2689,7 +2784,7 @@ input::placeholder { color: var(--faint); }
   .app.rail-open .rail { transform: none; }
   .app.hide-rail .rail { display: flex; }
   .ws-path { display: none; }
-  .canvas { padding: calc(18px + var(--titlebar-total)) 14px 18px; }
+  .canvas { padding: calc(18px + var(--titlebar-total)) 14px calc(var(--composer-h, 136px) + 20px); }
   .composer-wrap { padding: 6px 14px calc(14px + env(safe-area-inset-bottom, 0px)); }
 }
 
@@ -2849,6 +2944,8 @@ input::placeholder { color: var(--faint); }
 .ctx-ring {
   --p: 0;
   position: relative;
+  isolation: isolate;
+  flex: 0 0 auto;
   display: grid;
   place-items: center;
   width: 34px;
@@ -2856,67 +2953,51 @@ input::placeholder { color: var(--faint); }
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: transparent;
+  background: var(--pill-bg);
   color: var(--accent);
   cursor: pointer;
-  transition: color var(--d-1) var(--ease), background-color var(--d-1) var(--ease);
+  box-shadow: var(--inset-glow-btn), var(--shadow-contact);
+  transition: color var(--d-1) var(--ease), background-color var(--d-1) var(--ease),
+              box-shadow var(--d-1) var(--ease);
 }
-.ctx-ring:hover { background: var(--state-hover); }
+.ctx.open .ctx-ring {
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--pill-bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 38%, transparent),
+              var(--shadow-contact);
+}
 .ctx-ring:focus-visible {
   outline: var(--focus-ring);
   outline-offset: 2px;
 }
 .ctx-ring svg {
-  width: 26px;
-  height: 26px;
+  width: 20px;
+  height: 20px;
   transform: rotate(-90deg);
   overflow: visible;
 }
 .ctx-track {
   fill: none;
-  stroke: color-mix(in srgb, var(--text) 17%, transparent);
-  stroke-width: 2.4;
+  stroke: color-mix(in srgb, var(--text) 16%, transparent);
+  stroke-width: 2.3;
 }
 .ctx-value {
   fill: none;
   stroke: currentColor;
-  stroke-width: 2.4;
+  stroke-width: 2.3;
   stroke-linecap: round;
   stroke-dasharray: 100;
   stroke-dashoffset: calc((1 - var(--p, 0)) * 100);
-  /* A tight halo only: a wide blur turns a 26px gauge into a spinner. */
-  filter: drop-shadow(0 0 2.5px color-mix(in srgb, currentColor 42%, transparent));
+  filter: drop-shadow(0 0 2px color-mix(in srgb, currentColor 36%, transparent));
   transition: stroke-dashoffset var(--d-4) var(--ease);
 }
 .ctx-ring.warn { color: var(--warn); }
 .ctx-ring.danger { color: var(--err); }
-/* Unknown window: nothing to gauge, so the ring stays an empty rail instead of
-   pretending to be a spinner — and the rail dims so it recedes next to Send. */
-.ctx-ring.unknown .ctx-value { display: none; }
-.ctx-ring.unknown { color: var(--faint); }
-.ctx-ring.unknown .ctx-track { stroke: color-mix(in srgb, var(--text) 9%, transparent); }
-
-/* The cone light: a white bloom that rides the head of the arc. */
-.ctx-ring::after {
-  content: "";
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 3px;
-  height: 3px;
-  margin: -1.5px 0 0 -1.5px;
-  border-radius: 50%;
-  background: #fff;
-  /* The rim keeps the spark visible on a white sheet, where a bare white dot
-     has nowhere to sit. */
-  box-shadow: 0 0 0 1px color-mix(in srgb, currentColor 55%, transparent),
-              0 0 4px 0.5px color-mix(in srgb, currentColor 50%, transparent);
-  transform: rotate(calc(var(--p, 0) * 360deg)) translateY(-11px);
-  transition: transform var(--d-4) var(--ease);
-  opacity: 0;
-}
-.ctx-ring:not(.unknown)::after { opacity: 0.9; }
-.ctx-ring.unknown::after { display: none; }
+/* Unknown or 0% window: keep a clean empty track without a stray cap dot. */
+.ctx-ring.unknown .ctx-value,
+.ctx-ring.empty .ctx-value { display: none; }
+.ctx-ring.unknown,
+.ctx-ring.empty { color: var(--faint); }
+.ctx-ring.unknown .ctx-track { stroke: color-mix(in srgb, var(--text) 11%, transparent); }
 
 /* Hover sheet — same material as the model menu, opened upward. */
 .ctx-pop {
@@ -2998,7 +3079,14 @@ input::placeholder { color: var(--faint); }
   margin: 10px 0 13px;
   border-radius: var(--r-full);
   --p: 0;
+  --p-mod: clamp(0, calc(var(--p) / 0.2), 1);
+  --conic-accent: var(--accent);
+  /* Allow vertical bloom off the 4px rail while strictly clipping horizontal
+     spill so the cone never leaks past the left or right bounds of the bar. */
+  clip-path: inset(-14px 0 -14px 0);
 }
+.conic.warn { --conic-accent: var(--warn); }
+.conic.danger { --conic-accent: var(--err); }
 .conic > i { position: absolute; display: block; }
 
 .conic-rail {
@@ -3013,16 +3101,16 @@ input::placeholder { color: var(--faint); }
   bottom: 0;
   width: calc(var(--p) * 100%);
   border-radius: inherit;
-  background: var(--accent);
-  box-shadow: 0 0 9px color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--conic-accent);
+  box-shadow: 0 0 9px color-mix(in srgb, var(--conic-accent) 55%, transparent);
   transition: width var(--d-4) var(--ease);
 }
 
 .conic-head {
   top: 0;
   bottom: 0;
-  left: calc(var(--p) * 100% - min(var(--p) * 100%, 16%));
-  width: min(var(--p) * 100%, 16%);
+  left: calc(var(--p) * 100% - min(var(--p) * 100%, 20%));
+  width: min(var(--p) * 100%, 20%);
   border-radius: inherit;
   background: linear-gradient(90deg, rgba(255, 255, 255, 0) 0, rgba(255, 255, 255, 0.82) 100%);
   transition: left var(--d-4) var(--ease), width var(--d-4) var(--ease);
@@ -3031,7 +3119,7 @@ input::placeholder { color: var(--faint); }
 .conic-head::after {
   content: "";
   position: absolute;
-  right: calc(-1.5px * var(--u));
+  right: calc(-1px * var(--u));
   top: 50%;
   width: calc(6px * var(--u));
   height: calc(6px * var(--u));
@@ -3039,13 +3127,17 @@ input::placeholder { color: var(--faint); }
   border-radius: 50%;
   background: rgba(255, 255, 255, 0.92);
   filter: blur(1.6px);
+  opacity: max(0.65, clamp(0, calc(var(--p) * 20), 1));
 }
 
 .conic-glow {
   top: 50%;
   right: calc(100% - var(--p) * 100%);
-  width: calc(64px * var(--u));
-  height: calc(22px * var(--u));
+  /* Clamp cone length to the filled run [0, head] and modulate spread below 20%
+     progress to match CouiConicProgressRenderer.conicLightModulation. */
+  width: min(calc(64px * var(--u)), calc(var(--p) * 100%));
+  height: calc(8px + 14px * var(--u) * var(--p-mod));
+  opacity: max(0.45, var(--p-mod));
   transform: translateY(-50%);
   /* Apex at the head, base trailing left: the cone, clipped. The blur is what
      turns the hard triangle into the shader's exponential falloff. */
@@ -3053,13 +3145,14 @@ input::placeholder { color: var(--faint); }
   background: linear-gradient(
     to left,
     rgba(255, 255, 255, 0.7) 0,
-    color-mix(in srgb, var(--accent) 55%, transparent) 32%,
+    color-mix(in srgb, var(--conic-accent) 55%, transparent) 32%,
     transparent 92%
   );
   filter: blur(2.5px);
   mix-blend-mode: screen;
   pointer-events: none;
-  transition: right var(--d-4) var(--ease);
+  transition: right var(--d-4) var(--ease), width var(--d-4) var(--ease),
+              height var(--d-4) var(--ease), opacity var(--d-4) var(--ease);
 }
 
 /* Light theme: SCREEN-blending white light onto a white sheet produces white,
@@ -3069,8 +3162,8 @@ input::placeholder { color: var(--faint); }
   mix-blend-mode: normal;
   background: linear-gradient(
     to left,
-    color-mix(in srgb, var(--accent) 26%, transparent) 0,
-    color-mix(in srgb, var(--accent) 12%, transparent) 40%,
+    color-mix(in srgb, var(--conic-accent) 26%, transparent) 0,
+    color-mix(in srgb, var(--conic-accent) 12%, transparent) 40%,
     transparent 92%
   );
   filter: blur(3px);
@@ -3080,23 +3173,27 @@ input::placeholder { color: var(--faint); }
   width: 5px;
   height: 5px;
   margin-top: -2.5px;
-  background: color-mix(in srgb, var(--accent) 55%, #ffffff);
+  background: color-mix(in srgb, var(--conic-accent) 55%, #ffffff);
   filter: blur(1.2px);
 }
 
-/* Unknown context window: no progress to draw, so the gauge stays a bare rail
+/* Unknown or 0% context window: no progress to draw, so the gauge stays a bare rail
    instead of pretending to know. */
 .conic.unknown .conic-fill,
 .conic.unknown .conic-head,
-.conic.unknown .conic-glow { display: none; }
+.conic.unknown .conic-glow,
+.conic.empty .conic-fill,
+.conic.empty .conic-head,
+.conic.empty .conic-glow { display: none; }
 
 /* While a turn is streaming the kit plays the cone (Mode.Playing: alpha1 1 /
-   alpha2 .6 with a spring on opacity). One slow breath is enough here. */
+   alpha2 .6 with a spring on opacity). Modulate scale/blur rather than overriding
+   opacity so low-progress fade-in remains intact. */
 .conic.live .conic-glow { animation: conic-breathe 2.4s ease-in-out infinite; }
 .conic.live .conic-head { animation: conic-head-breathe 2.4s ease-in-out infinite; }
 @keyframes conic-breathe {
-  0%, 100% { opacity: 0.55; filter: blur(2px); }
-  50% { opacity: 1; filter: blur(3.2px); }
+  0%, 100% { transform: translateY(-50%) scaleY(0.92); filter: blur(2px); }
+  50% { transform: translateY(-50%) scaleY(1.06); filter: blur(3px); }
 }
 @keyframes conic-head-breathe {
   0%, 100% { opacity: 0.72; }

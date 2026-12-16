@@ -93,6 +93,12 @@ pub async fn route(request: &Request, state: &Arc<Mutex<WebState>>) -> Response 
         ("POST", ["api", "projects", "delete"]) => projects_delete(request, state).await,
         ("GET", ["api", "fs", "dirs"]) => fs_dirs(request).await,
 
+        // ---- subagents ----------------------------------------------------
+        ("GET", ["api", "subagents"]) => subagents_list(state).await,
+        ("GET", ["api", "subagents", id]) => subagent_detail(state, id).await,
+        ("POST", ["api", "subagents", id, "steer"]) => subagent_steer(request, state, id).await,
+        ("POST", ["api", "subagents", id, "cancel"]) => subagent_cancel(state, id).await,
+
         // ---- swarm --------------------------------------------------------
         ("GET", ["api", "swarm"]) => swarm_legacy(state).await,
         ("GET", ["api", "swarm", "snapshot"]) => swarm_snapshot(request, state).await,
@@ -225,11 +231,24 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
             Ok(slot) => (OrchSnapshot::of(slot.as_ref()), false),
             Err(_) => (guard.cached_snapshot(), true),
         };
-        let context_limit = guard
-            .catalog
-            .iter()
-            .find(|m| m.id == snapshot.model)
-            .and_then(|m| m.context_limit);
+        let context_limit = snapshot
+            .context_limit
+            .or_else(|| {
+                guard
+                    .catalog
+                    .iter()
+                    .find(|m| m.id == snapshot.model)
+                    .and_then(|m| m.context_limit)
+            })
+            .or_else(|| {
+                guard.provider_config.as_ref().and_then(|p| {
+                    p.cached_models()
+                        .into_iter()
+                        .find(|m| m.id == snapshot.model)
+                        .and_then(|m| m.context_limit)
+                })
+            })
+            .or_else(|| myriad_wire::ModelInfo::new(&snapshot.model).context_limit);
         let swarm_active = guard
             .swarm_monitor
             .lock()
@@ -247,6 +266,7 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
             .map(|a| json!({ "name": a.name, "description": a.description }))
             .collect();
         let (session_ws, _proj_id, proj_name) = active_project_info(&guard);
+        let total_tokens = guard.metrics.total_tokens.max(snapshot.context_tokens);
         (
             guard.workspace.display().to_string(),
             session_ws,
@@ -262,7 +282,7 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
                 .provider_config
                 .as_ref()
                 .map(|cfg| cfg.base_url.clone()),
-            guard.metrics.total_tokens,
+            total_tokens,
             guard.vault().list().unwrap_or_default(),
             guard.playbook.active().map(|entry| entry.version),
             guard
@@ -323,6 +343,8 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
             "planner_effort": snapshot.planner_effort,
             "executor_effort": snapshot.executor_effort,
             "context_limit": context_limit,
+            "context_tokens": snapshot.context_tokens,
+            "context_breakdown": snapshot.context_breakdown,
             "session_id": snapshot.session_id,
             "session_title": snapshot.session_title,
             "messages": snapshot.messages,
@@ -674,6 +696,18 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
                 orch.executor_slot().display_label()
             ));
         } else {
+            if payload.get("model").is_none()
+                && let Some(spec) = saved.model.as_ref()
+                && let Ok(restored) = resolve_web_slot(
+                    &guard.config,
+                    guard.provider_config.as_ref(),
+                    &guard.catalog,
+                    &guard.resilience,
+                    spec,
+                )
+            {
+                orch.set_active_slot(restored);
+            }
             message = Some("Orchestrator disabled — single-model mode".to_string());
         }
         saved.enabled = enabled;
@@ -757,14 +791,16 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
                 let label = new_slot.display_label();
                 let recorded = new_slot.spec();
                 orch.set_active_slot(new_slot);
-                if orch.is_enabled() {
+                if orch.is_enabled() && !orch.is_free_mode() {
                     match orch.mode() {
                         Mode::Plan => saved.planner = Some(recorded),
                         Mode::Execute => saved.executor = Some(recorded),
                     }
-                    if persist_global {
-                        let _ = saved.save_default();
-                    }
+                } else {
+                    saved.model = Some(recorded);
+                }
+                if persist_global {
+                    let _ = saved.save_default();
                 }
                 message = Some(format!("switched model → {label}"));
             }
@@ -902,9 +938,7 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
     let tools = ToolRegistry::core();
     let mut options = AgentOptions::new(&config.model);
     options.memory = guard.config.memory;
-    if let Some(rounds) = guard.config.agent.max_tool_rounds {
-        options.max_tool_rounds = rounds;
-    }
+    options.max_tool_rounds = guard.config.agent.max_tool_rounds.filter(|&r| r > 0);
     let cached_models = config.cached_models();
     options.reasoning_effort = cached_models
         .iter()
@@ -934,12 +968,53 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         Orchestrator::new(agent, Guardrails::default()).with_provider_name(provider.clone());
     guard.provider_config = Some(config.clone());
     guard.catalog.clear();
+    let saved = if guard.vault_dir.is_none() {
+        SavedOrchConfig::load_default()
+    } else {
+        SavedOrchConfig::default()
+    };
+    orchestrator.set_enabled(saved.enabled);
+    if let Some(spec) = saved.planner.as_ref()
+        && let Ok(slot) = resolve_web_slot(
+            &guard.config,
+            guard.provider_config.as_ref(),
+            &guard.catalog,
+            &guard.resilience,
+            spec,
+        )
+    {
+        orchestrator.set_planner(slot);
+    }
+    if let Some(spec) = saved.executor.as_ref()
+        && let Ok(slot) = resolve_web_slot(
+            &guard.config,
+            guard.provider_config.as_ref(),
+            &guard.catalog,
+            &guard.resilience,
+            spec,
+        )
+    {
+        orchestrator.set_executor(slot);
+    }
+    if !orchestrator.is_enabled()
+        && let Some(spec) = saved.model.as_ref()
+        && let Ok(slot) = resolve_web_slot(
+            &guard.config,
+            guard.provider_config.as_ref(),
+            &guard.catalog,
+            &guard.resilience,
+            spec,
+        )
+    {
+        orchestrator.set_active_slot(slot);
+    }
     apply_web_catalog_limits(
         &mut orchestrator,
         &guard.config,
         guard.provider_config.as_ref(),
         &guard.catalog,
     );
+    let _ = orchestrator.sync_session_meta(None, None);
     rebind_session_swarm(&guard, &mut orchestrator);
     let snapshot = OrchSnapshot::of(Some(&orchestrator));
     *slot = Some(orchestrator);
@@ -1668,6 +1743,9 @@ async fn session_new(request: &Request, state: &Arc<Mutex<WebState>>) -> Respons
     };
     if let Err(error) = tree.update_meta(|m| {
         m.orch_enabled = saved.enabled;
+        m.planner = saved.planner.clone();
+        m.executor = saved.executor.clone();
+        m.model = saved.model.clone();
         m.agent = Some(active_agent.clone());
     }) {
         return Response::error("500 Internal Server Error", error.to_string());
@@ -1699,6 +1777,24 @@ async fn session_new(request: &Request, state: &Arc<Mutex<WebState>>) -> Respons
     {
         orch.set_executor(slot);
     }
+    if !orch.is_enabled()
+        && let Some(spec) = saved.model.as_ref()
+        && let Ok(slot) = resolve_web_slot(
+            &guard.config,
+            guard.provider_config.as_ref(),
+            &guard.catalog,
+            &guard.resilience,
+            spec,
+        )
+    {
+        orch.set_active_slot(slot);
+    }
+    apply_web_catalog_limits(
+        orch,
+        &guard.config,
+        guard.provider_config.as_ref(),
+        &guard.catalog,
+    );
     let _ = orch.sync_session_meta(Some(&active_agent), None);
     rebind_session_swarm(&guard, orch);
     let snapshot = OrchSnapshot::of(Some(orch));
@@ -2619,23 +2715,256 @@ fn in_process_snapshot(state: &WebState, since: u64) -> Option<Value> {
 
 async fn swarm_snapshot(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
     let since = request.query_u64("since").unwrap_or(0);
-    let client = daemon(state).await;
-    let mut daemon_snap = client.snapshot(since).await;
-    if daemon_snap
-        .get("connected")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        if let Some(obj) = daemon_snap.as_object_mut() {
-            obj.insert("source".into(), json!("daemon"));
+    let (daemon_attached, socket_path, session_id, in_process, subagents) = {
+        let guard = state.lock().await;
+        let session_id = guard
+            .orchestrator
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|o| o.agent().session_id().to_string()))
+            .unwrap_or_else(|| guard.cached_snapshot().session_id);
+        let in_process = in_process_snapshot(&guard, since);
+        let subagents = list_session_subagents(&guard, &session_id);
+        (
+            guard.daemon_attached,
+            guard.socket_path.clone(),
+            session_id,
+            in_process,
+            subagents,
+        )
+    };
+    if daemon_attached && !session_id.is_empty() && socket_path.exists() {
+        let client = DaemonClient::new(&socket_path);
+        if let Ok(raw) = client.session_swarm(&session_id).await {
+            let workers = raw.get("workers").and_then(Value::as_array);
+            let board = raw.get("board").and_then(Value::as_array);
+            if workers.is_some_and(|w| !w.is_empty()) || board.is_some_and(|b| !b.is_empty()) {
+                let mut counts: serde_json::Map<String, Value> = serde_json::Map::new();
+                let tasks: Vec<Value> = workers
+                    .into_iter()
+                    .flatten()
+                    .map(|w| {
+                        let status_str = w.get("status").and_then(Value::as_str).unwrap_or("running");
+                        let prev = counts.get(status_str).and_then(Value::as_u64).unwrap_or(0);
+                        counts.insert(status_str.into(), json!(prev + 1));
+                        json!({
+                            "id": w.get("id").cloned().unwrap_or_else(|| json!("")),
+                            "title": w.get("title").cloned().unwrap_or_else(|| json!("")),
+                            "status": status_str,
+                            "deps": [],
+                            "worker": w.get("id").cloned().unwrap_or_else(|| json!("")),
+                            "worktree": w.get("worktree").cloned().unwrap_or(Value::Null),
+                            "model": w.get("model").cloned().unwrap_or_else(|| json!("")),
+                            "paused": w.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                        })
+                    })
+                    .collect();
+                let events: Vec<Value> = board
+                    .into_iter()
+                    .flatten()
+                    .filter(|ev| ev.get("seq").and_then(Value::as_u64).unwrap_or(0) > since)
+                    .cloned()
+                    .collect();
+                let cursor = board
+                    .and_then(|b| b.last())
+                    .and_then(|ev| ev.get("seq").and_then(Value::as_u64))
+                    .unwrap_or(since);
+                return Response::json(
+                    "200 OK",
+                    json!({
+                        "connected": true,
+                        "source": "daemon-session",
+                        "socket": socket_path.display().to_string(),
+                        "error": Value::Null,
+                        "tasks": tasks,
+                        "counts": Value::Object(counts),
+                        "ready": [],
+                        "events": events,
+                        "cursor": cursor,
+                        "subagents": subagents,
+                    }),
+                );
+            }
         }
-        return Response::json("200 OK", daemon_snap);
     }
-    let guard = state.lock().await;
-    if let Some(session_snap) = in_process_snapshot(&guard, since) {
+    if let Some(mut session_snap) = in_process {
+        if let Some(obj) = session_snap.as_object_mut() {
+            obj.insert("subagents".into(), json!(subagents));
+        }
         return Response::json("200 OK", session_snap);
     }
+    let client = daemon(state).await;
+    let mut daemon_snap = client.snapshot(since).await;
+    let daemon_connected = daemon_snap
+        .get("connected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(obj) = daemon_snap.as_object_mut() {
+        if daemon_connected {
+            obj.insert("source".into(), json!("daemon"));
+        }
+        obj.insert("subagents".into(), json!(subagents));
+    }
     Response::json("200 OK", daemon_snap)
+}
+
+fn list_session_subagents(guard: &WebState, parent_id: &str) -> Vec<Value> {
+    if parent_id.is_empty() {
+        return Vec::new();
+    }
+    guard
+        .store
+        .list_children_with_meta(parent_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(summary, meta)| {
+            let role = meta
+                .agent
+                .as_deref()
+                .and_then(|a| a.strip_prefix("subagent:"))
+                .unwrap_or("general")
+                .to_string();
+            let model = meta.model.as_ref().map(|m| m.label());
+            let effort = meta
+                .model
+                .as_ref()
+                .and_then(|m| m.reasoning_effort.clone());
+            let status = if meta.completed_at_ms.is_some() {
+                "done"
+            } else {
+                "running"
+            };
+            json!({
+                "id": summary.id,
+                "role": role,
+                "title": summary.title,
+                "model": model,
+                "reasoning_effort": effort,
+                "status": status,
+                "message_count": summary.message_count,
+                "updated_at_ms": summary.updated_at_ms,
+                "preview": summary.preview,
+            })
+        })
+        .collect()
+}
+
+async fn subagents_list(state: &Arc<Mutex<WebState>>) -> Response {
+    let guard = state.lock().await;
+    let parent_id = guard.cached_snapshot().session_id;
+    let subagents = list_session_subagents(&guard, &parent_id);
+    Response::json(
+        "200 OK",
+        json!({
+            "session_id": parent_id,
+            "subagents": subagents,
+        }),
+    )
+}
+
+async fn subagent_detail(state: &Arc<Mutex<WebState>>, id: &str) -> Response {
+    let guard = state.lock().await;
+    let parent_id = guard.cached_snapshot().session_id;
+    let Ok(tree) = guard.store.open_readonly(id) else {
+        return Response::error("404 Not Found", format!("unknown subagent `{id}`"));
+    };
+    if tree.meta().parent.as_deref() != Some(parent_id.as_str()) {
+        return Response::error("403 Forbidden", "subagent does not belong to this session");
+    }
+    let meta = tree.meta().clone();
+    let role = meta
+        .agent
+        .as_deref()
+        .and_then(|a| a.strip_prefix("subagent:"))
+        .unwrap_or("general")
+        .to_string();
+    let transcript = session_to_transcript(&tree);
+    Response::json(
+        "200 OK",
+        json!({
+            "id": meta.id,
+            "role": role,
+            "title": meta.title,
+            "model": meta.model.as_ref().map(|m| m.label()),
+            "reasoning_effort": meta.model.as_ref().and_then(|m| m.reasoning_effort.clone()),
+            "status": if meta.completed_at_ms.is_some() { "done" } else { "running" },
+            "updated_at_ms": meta.updated_at_ms,
+            "transcript": transcript,
+        }),
+    )
+}
+
+async fn subagent_steer(request: &Request, state: &Arc<Mutex<WebState>>, id: &str) -> Response {
+    let payload = request.json();
+    let instruction = string_field(&payload, "instruction");
+    if instruction.is_empty() {
+        return Response::error("400 Bad Request", "instruction is required");
+    }
+    let (orchestrator, store, parent_id) = {
+        let guard = state.lock().await;
+        (
+            Arc::clone(&guard.orchestrator),
+            guard.store.clone(),
+            guard.cached_snapshot().session_id,
+        )
+    };
+    let Ok(tree) = store.open_readonly(id) else {
+        return Response::error("404 Not Found", format!("unknown subagent `{id}`"));
+    };
+    if tree.meta().parent.as_deref() != Some(parent_id.as_str()) {
+        return Response::error("403 Forbidden", "subagent does not belong to this session");
+    }
+    let Ok(slot) = orchestrator.try_lock() else {
+        return Response::error(
+            "409 Conflict",
+            "lead agent turn is active; interrupt or wait to steer child",
+        );
+    };
+    let Some(orch) = slot.as_ref() else {
+        return Response::error("503 Service Unavailable", "no provider configured");
+    };
+    let res = if tree.meta().completed_at_ms.is_none() {
+        let steered = orch.agent().steer_subagent(id, &instruction).await;
+        if steered.is_error {
+            orch.agent().continue_subagent(id, &instruction).await
+        } else {
+            steered
+        }
+    } else {
+        orch.agent().continue_subagent(id, &instruction).await
+    };
+    if res.is_error {
+        return Response::error("400 Bad Request", res.content);
+    }
+    Response::json("200 OK", json!({ "ok": true, "message": res.content }))
+}
+
+async fn subagent_cancel(state: &Arc<Mutex<WebState>>, id: &str) -> Response {
+    let (orchestrator, store, parent_id) = {
+        let guard = state.lock().await;
+        (
+            Arc::clone(&guard.orchestrator),
+            guard.store.clone(),
+            guard.cached_snapshot().session_id,
+        )
+    };
+    let Ok(tree) = store.open_readonly(id) else {
+        return Response::error("404 Not Found", format!("unknown subagent `{id}`"));
+    };
+    if tree.meta().parent.as_deref() != Some(parent_id.as_str()) {
+        return Response::error("403 Forbidden", "subagent does not belong to this session");
+    }
+    let Ok(slot) = orchestrator.try_lock() else {
+        return Response::error("409 Conflict", "lead agent turn is active");
+    };
+    let Some(orch) = slot.as_ref() else {
+        return Response::error("503 Service Unavailable", "no provider configured");
+    };
+    let res = orch.agent().cancel_subagent(id).await;
+    if res.is_error {
+        return Response::error("400 Bad Request", res.content);
+    }
+    Response::json("200 OK", json!({ "ok": true, "message": res.content }))
 }
 
 async fn swarm_task_add(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
@@ -2686,7 +3015,7 @@ async fn swarm_task_transition(
 
 async fn worker_log(request: &Request, state: &Arc<Mutex<WebState>>, id: &str) -> Response {
     let since = request.query_u64("since").unwrap_or(0);
-    {
+    let (daemon_attached, socket_path, session_id) = {
         let guard = state.lock().await;
         if let Some(mon) = guard.swarm_monitor.lock().ok().and_then(|g| g.clone()) {
             let snap = mon.snapshot();
@@ -2708,19 +3037,84 @@ async fn worker_log(request: &Request, state: &Arc<Mutex<WebState>>, id: &str) -
                 );
             }
         }
+        let sid = guard
+            .orchestrator
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|o| o.agent().session_id().to_string()))
+            .unwrap_or_else(|| guard.cached_snapshot().session_id);
+        (guard.daemon_attached, guard.socket_path.clone(), sid)
+    };
+    if daemon_attached && !session_id.is_empty() && socket_path.exists() {
+        let client = DaemonClient::new(&socket_path);
+        if let Ok(raw) = client.session_swarm(&session_id).await
+            && let Some(worker) = raw
+                .get("workers")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find(|w| w.get("id").and_then(Value::as_str) == Some(id)))
+        {
+            let lines: Vec<String> = worker
+                .get("log")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let log_cursor = worker
+                .get("log_cursor")
+                .and_then(Value::as_u64)
+                .unwrap_or(lines.len() as u64);
+            let retained = lines.len() as u64;
+            let first_seq = log_cursor + 1 - retained.min(log_cursor + 1);
+            let skip = (since + 1).saturating_sub(first_seq) as usize;
+            let slice: Vec<String> = lines.into_iter().skip(skip).collect();
+            return Response::json(
+                "200 OK",
+                json!({
+                    "lines": slice,
+                    "next": log_cursor,
+                    "model": worker.get("model").and_then(Value::as_str).unwrap_or(""),
+                    "paused": worker.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                }),
+            );
+        }
     }
     let client = daemon(state).await;
     daemon_response(client.worker_log(id, since).await)
 }
 
 async fn worker_diff(state: &Arc<Mutex<WebState>>, id: &str) -> Response {
-    {
+    let (daemon_attached, socket_path, session_id) = {
         let guard = state.lock().await;
         if let Some(mon) = guard.swarm_monitor.lock().ok().and_then(|g| g.clone()) {
             let snap = mon.snapshot();
             if let Some(worker) = snap.workers.into_iter().find(|w| w.id == id) {
                 return Response::json("200 OK", json!({ "diff": worker.diff }));
             }
+        }
+        let sid = guard
+            .orchestrator
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|o| o.agent().session_id().to_string()))
+            .unwrap_or_else(|| guard.cached_snapshot().session_id);
+        (guard.daemon_attached, guard.socket_path.clone(), sid)
+    };
+    if daemon_attached && !session_id.is_empty() && socket_path.exists() {
+        let client = DaemonClient::new(&socket_path);
+        if let Ok(raw) = client.session_swarm(&session_id).await
+            && let Some(worker) = raw
+                .get("workers")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find(|w| w.get("id").and_then(Value::as_str) == Some(id)))
+        {
+            return Response::json(
+                "200 OK",
+                json!({ "diff": worker.get("diff").and_then(Value::as_str).unwrap_or("") }),
+            );
         }
     }
     let client = daemon(state).await;
@@ -2786,6 +3180,49 @@ async fn worker_action(
         }
     }
 
+    let (local_mon, daemon_attached, socket_path, session_id) = {
+        let guard = state.lock().await;
+        let mon = guard.swarm_monitor.lock().ok().and_then(|g| g.clone());
+        let sid = guard
+            .orchestrator
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|o| o.agent().session_id().to_string()))
+            .unwrap_or_else(|| guard.cached_snapshot().session_id);
+        (mon, guard.daemon_attached, guard.socket_path.clone(), sid)
+    };
+    if let Some(mon) = local_mon
+        && mon.contains_worker(id)
+    {
+        let result = match action {
+            "steer" => json!({ "delivered": mon.steer(id, extra["instruction"].as_str().unwrap_or_default()) }),
+            "pause" => json!({ "paused": mon.pause(id) }),
+            "resume" => json!({ "resumed": mon.resume(id) }),
+            "model" | "set_model" => {
+                json!({ "updated": mon.set_model(id, extra["model"].as_str().unwrap_or_default()) })
+            }
+            "kill" => json!({ "killed": mon.kill(id) }),
+            "verify" => match mon.verify(id, extra["target"].as_str().unwrap_or("main")).await {
+                Ok(passed) => json!({ "passed": passed }),
+                Err(err) => return Response::error("500 Internal Server Error", err.to_string()),
+            },
+            _ => return Response::error("400 Bad Request", "unsupported session action"),
+        };
+        return Response::json("200 OK", json!({ "ok": true, "result": result }));
+    }
+    if daemon_attached && !session_id.is_empty() && socket_path.exists() {
+        let client = DaemonClient::new(&socket_path);
+        match client
+            .session_swarm_action(&session_id, id, action, Value::Object(extra.clone()))
+            .await
+        {
+            Ok(result) => return Response::json("200 OK", json!({ "ok": true, "result": result })),
+            Err(err) if !err.message().contains("unknown worker") => {
+                return daemon_response(Err(err));
+            }
+            Err(_) => {}
+        }
+    }
     let client = daemon(state).await;
     daemon_response(client.worker_action(id, action, Value::Object(extra)).await)
 }
@@ -3061,6 +3498,8 @@ async fn projects_delete(request: &Request, state: &Arc<Mutex<WebState>>) -> Res
 
 async fn fs_dirs(request: &Request) -> Response {
     let raw = request.query_str("path").unwrap_or("").trim();
+    let q = request.query_str("q").unwrap_or("").trim().to_lowercase();
+    let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).display().to_string());
     let base = if raw.is_empty() {
         std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -3091,20 +3530,37 @@ async fn fs_dirs(request: &Request) -> Response {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            entries.push((name.starts_with('.'), name.to_string(), path.display().to_string()));
+            let name_lower = name.to_lowercase();
+            let rank = if q.is_empty() {
+                0u8
+            } else if name_lower == q {
+                0
+            } else if name_lower.starts_with(&q) {
+                1
+            } else if name_lower.contains(&q) {
+                2
+            } else {
+                continue;
+            };
+            entries.push((rank, name.starts_with('.'), name_lower, name.to_string(), path.display().to_string()));
         }
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    let total = entries.len();
     let dirs: Vec<Value> = entries
         .into_iter()
         .take(200)
-        .map(|(_, name, path)| json!({ "name": name, "path": path }))
+        .map(|(_, _, _, name, path)| json!({ "name": name, "path": path }))
         .collect();
+    let truncated = total > dirs.len();
     Response::json(
         "200 OK",
         json!({
             "path": canonical.display().to_string(),
             "parent": parent,
+            "home": home,
+            "total": total,
+            "truncated": truncated,
             "entries": dirs,
         }),
     )

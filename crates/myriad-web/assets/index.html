@@ -131,9 +131,9 @@
               <button type="button" class="ctx-ring" id="ctx-ring" style="--p:0"
                       aria-label="Context window usage" aria-describedby="ctx-pop"
                       aria-expanded="false" aria-controls="ctx-pop">
-                <svg viewBox="0 0 26 26" aria-hidden="true">
-                  <circle class="ctx-track" cx="13" cy="13" r="11" pathLength="100"></circle>
-                  <circle class="ctx-value" cx="13" cy="13" r="11" pathLength="100"></circle>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle class="ctx-track" cx="12" cy="12" r="8.5" pathLength="100"></circle>
+                  <circle class="ctx-value" cx="12" cy="12" r="8.5" pathLength="100"></circle>
                 </svg>
               </button>
               <div class="ctx-pop" id="ctx-pop">
@@ -167,17 +167,20 @@
     <div class="inspector-head">
       <div class="tabs" role="tablist" aria-label="Inspector sections">
         <button type="button" role="tab" id="tab-swarm" data-tab="swarm" class="active"
-                aria-selected="true" aria-controls="pane-swarm" tabindex="0"><i class="ti"></i>Swarm</button>
+                aria-selected="true" aria-controls="pane-swarm" tabindex="0"><i class="ti"></i><span class="tab-label">Swarm</span><span class="tab-count" id="tab-count-swarm" hidden></span></button>
+        <button type="button" role="tab" id="tab-agents" data-tab="agents"
+                aria-selected="false" aria-controls="pane-agents" tabindex="-1"><i class="ti"></i><span class="tab-label">Agents</span><span class="tab-count" id="tab-count-agents" hidden></span></button>
         <button type="button" role="tab" id="tab-board" data-tab="board"
-                aria-selected="false" aria-controls="pane-board" tabindex="-1"><i class="ti"></i>Board</button>
+                aria-selected="false" aria-controls="pane-board" tabindex="-1"><i class="ti"></i><span class="tab-label">Board</span><span class="tab-count" id="tab-count-board" hidden></span></button>
         <button type="button" role="tab" id="tab-context" data-tab="context"
-                aria-selected="false" aria-controls="pane-context" tabindex="-1"><i class="ti"></i>Context</button>
+                aria-selected="false" aria-controls="pane-context" tabindex="-1"><i class="ti"></i><span class="tab-label">Context</span></button>
         <button type="button" role="tab" id="tab-review" data-tab="review"
-                aria-selected="false" aria-controls="pane-review" tabindex="-1"><i class="ti"></i>Review</button>
+                aria-selected="false" aria-controls="pane-review" tabindex="-1"><i class="ti"></i><span class="tab-label">Review</span><span class="tab-count" id="tab-count-review" hidden></span></button>
       </div>
       <button type="button" class="icon-btn small" id="btn-inspector-close" title="Close inspector (Ctrl+I)" aria-label="Close inspector"></button>
     </div>
     <div class="pane" data-pane="swarm" id="pane-swarm" role="tabpanel" aria-labelledby="tab-swarm" tabindex="0"></div>
+    <div class="pane" data-pane="agents" id="pane-agents" role="tabpanel" aria-labelledby="tab-agents" tabindex="0" hidden></div>
     <div class="pane" data-pane="board" id="pane-board" role="tabpanel" aria-labelledby="tab-board" tabindex="0" hidden></div>
     <div class="pane" data-pane="context" id="pane-context" role="tabpanel" aria-labelledby="tab-context" tabindex="0" hidden></div>
     <div class="pane" data-pane="review" id="pane-review" role="tabpanel" aria-labelledby="tab-review" tabindex="0" hidden></div>
@@ -295,10 +298,15 @@
     <div class="modal-body">
       <form class="stack" id="project-form">
         <div class="project-path-row">
-          <input type="text" id="project-path-input" placeholder="/path/to/project" autocomplete="off" spellcheck="false" aria-label="Project directory path">
+          <input type="text" id="project-path-input" placeholder="/path/to/project" autocomplete="off" spellcheck="false"
+                 aria-label="Project directory path" aria-autocomplete="list" aria-controls="project-dir-list">
           <button type="button" class="btn small ghost" id="btn-project-up" title="Parent directory">Up</button>
         </div>
         <input type="text" id="project-name-input" placeholder="Display name (optional, defaults to folder name)" autocomplete="off" spellcheck="false" aria-label="Project name">
+        <div class="dir-browser-meta" id="project-dir-meta">
+          <span id="project-dir-count"></span>
+          <span class="dir-browser-hint">Tab complete · ↑↓ select</span>
+        </div>
         <div class="dir-browser" id="project-dir-list" role="listbox" aria-label="Subdirectories"></div>
         <div class="actions-row project-modal-actions">
           <button type="button" class="btn ghost" id="btn-project-cancel">Cancel</button>

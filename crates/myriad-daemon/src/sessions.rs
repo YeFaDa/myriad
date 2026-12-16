@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use myriad_core::agent::{Agent, AgentEvent, AgentOptions};
 use myriad_core::config::{Config, ProviderConfig};
 use myriad_core::orchestrator::{
-    Guardrails, Mode, ModelSlot, ModelSpec, Orchestrator, OrchestratorError,
+    Guardrails, Mode, ModelSlot, ModelSpec, Orchestrator, OrchestratorError, SavedOrchConfig,
 };
 use myriad_core::prompt::{SystemPrompt, discover_primary_agents, discover_project_rules};
 use myriad_core::session::SessionStore;
@@ -568,6 +568,62 @@ impl SessionManager {
         let mon = live.swarm_monitor.lock().ok()?.clone()?;
         Some(mon.snapshot())
     }
+
+    pub async fn swarm_action(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        action: &str,
+        params: &Value,
+    ) -> anyhow::Result<Value> {
+        let live = self
+            .get(session_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("session `{session_id}` is not active"))?;
+        let mon = live
+            .swarm_monitor
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| anyhow::anyhow!("swarm monitor unavailable for `{session_id}`"))?;
+        if !mon.contains_worker(task_id) {
+            anyhow::bail!("unknown worker `{task_id}`");
+        }
+        match action {
+            "steer" => {
+                let instruction = params
+                    .get("instruction")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("`instruction` is required"))?;
+                Ok(json!({ "delivered": mon.steer(task_id, instruction) }))
+            }
+            "pause" => Ok(json!({ "paused": mon.pause(task_id) })),
+            "resume" => Ok(json!({ "resumed": mon.resume(task_id) })),
+            "model" | "set_model" => {
+                let model = params
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("`model` is required"))?;
+                Ok(json!({ "updated": mon.set_model(task_id, model) }))
+            }
+            "kill" => Ok(json!({ "killed": mon.kill(task_id) })),
+            "verify" => {
+                let target = params
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("main");
+                let passed = mon.verify(task_id, target).await?;
+                Ok(json!({ "passed": passed }))
+            }
+            other => anyhow::bail!("unknown swarm action `{other}`"),
+        }
+    }
 }
 
 fn build_live_session(
@@ -612,9 +668,7 @@ fn build_live_session(
 
     let mut options = AgentOptions::new(&model);
     options.memory = config.memory;
-    if let Some(rounds) = config.agent.max_tool_rounds {
-        options.max_tool_rounds = rounds;
-    }
+    options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
     options.system = system.render();
     let agent = Agent::new(
         Arc::clone(&provider),
@@ -655,18 +709,22 @@ fn build_live_session(
             }
         }
     }
-    if !orch.is_enabled()
-        && let Some(spec) = meta.model.as_ref()
-    {
-        match resolve_slot(&config, &provider_config, &resilience, spec) {
-            Ok(slot) => orch.set_active_slot(slot),
-            Err(error) => {
-                eprintln!(
-                    "warn: failed to resolve model spec `{}` for session `{session_id}`: {error}",
-                    spec.label()
-                );
-                unresolved.model = Some(spec.clone());
+    if !orch.is_enabled() {
+        if let Some(spec) = meta.model.as_ref() {
+            match resolve_slot(&config, &provider_config, &resilience, spec) {
+                Ok(slot) => orch.set_active_slot(slot),
+                Err(error) => {
+                    eprintln!(
+                        "warn: failed to resolve model spec `{}` for session `{session_id}`: {error}",
+                        spec.label()
+                    );
+                    unresolved.model = Some(spec.clone());
+                }
             }
+        } else if let Some(spec) = SavedOrchConfig::load_default().model.as_ref()
+            && let Ok(slot) = resolve_slot(&config, &provider_config, &resilience, spec)
+        {
+            orch.set_active_slot(slot);
         }
     }
     apply_catalog_limits_for_active_slot(&mut orch, &config, &provider_config);

@@ -39,19 +39,71 @@ const RULE = /^\s*(?:-\s*){3,}$|^\s*(?:\*\s*){3,}$|^\s*(?:_\s*){3,}$/;
 const BULLET = /^(\s*)[-*+]\s+(.*)$/;
 const ORDERED = /^(\s*)(\d+)[.)]\s+(.*)$/;
 const QUOTE = /^\s*>\s?(.*)$/;
+const TABLE_SEP = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 
-function isBlockStart(line) {
+function splitTableCells(row) {
+  let s = String(row ?? '').trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  const cells = [];
+  let cur = '';
+  let inCode = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
+      cur += '|';
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableAlignments(sepRow) {
+  return splitTableCells(sepRow).map((cell) => {
+    const t = cell.trim();
+    const left = t.startsWith(':');
+    const right = t.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    if (left) return 'left';
+    return '';
+  });
+}
+
+function isTableStart(lines, index) {
+  if (index + 1 >= lines.length) return false;
+  if (!lines[index].includes('|')) return false;
+  if (!TABLE_SEP.test(lines[index + 1])) return false;
+  return splitTableCells(lines[index]).length >= 1;
+}
+
+function isBlockStart(lines, index) {
+  const line = lines[index];
   return (
     FENCE.test(line) ||
     HEADING.test(line) ||
     RULE.test(line) ||
     BULLET.test(line) ||
     ORDERED.test(line) ||
-    QUOTE.test(line)
+    QUOTE.test(line) ||
+    isTableStart(lines, index)
   );
 }
 
-/** Block-level markdown: headings, lists, quotes, fenced code, paragraphs. */
+/** Block-level markdown: headings, tables, lists, quotes, fenced code, paragraphs. */
 export function renderMarkdown(source) {
   const lines = String(source ?? '').replace(/\r\n?/g, '\n').split('\n');
   const out = [];
@@ -80,6 +132,35 @@ export function renderMarkdown(source) {
       const label = language ? escapeHtml(language) : 'text';
       out.push(
         `<div class="code-block"><div class="code-head"><span>${label}</span><span>${body.length} lines</span></div><pre><code>${code}</code></pre></div>`,
+      );
+      continue;
+    }
+
+    if (isTableStart(lines, index)) {
+      const headers = splitTableCells(lines[index]);
+      const aligns = parseTableAlignments(lines[index + 1]);
+      const cols = Math.max(headers.length, aligns.length);
+      index += 2;
+      const rows = [];
+      while (index < lines.length && lines[index].trim() && lines[index].includes('|')) {
+        if (FENCE.test(lines[index]) || HEADING.test(lines[index])) break;
+        rows.push(splitTableCells(lines[index]));
+        index += 1;
+      }
+      const alignAttr = (c) => (aligns[c] ? ` style="text-align:${aligns[c]}"` : '');
+      const ths = Array.from({ length: cols }, (_, c) =>
+        `<th${alignAttr(c)}>${renderInline(headers[c] ?? '')}</th>`,
+      ).join('');
+      const trs = rows
+        .map((row) => {
+          const tds = Array.from({ length: cols }, (_, c) =>
+            `<td${alignAttr(c)}>${renderInline(row[c] ?? '')}</td>`,
+          ).join('');
+          return `<tr>${tds}</tr>`;
+        })
+        .join('');
+      out.push(
+        `<div class="md-table-wrap"><table class="md-table"><thead><tr>${ths}</tr></thead>${trs ? `<tbody>${trs}</tbody>` : ''}</table></div>`,
       );
       continue;
     }
@@ -121,14 +202,23 @@ export function renderMarkdown(source) {
       }
       const tag = ordered ? 'ol' : 'ul';
       const body = items
-        .map((item) => `<li data-indent="${item.indent}">${renderInline(item.text)}</li>`)
+        .map((item) => {
+          if (!ordered) {
+            const task = item.text.match(/^\[([ xX])\]\s+(.*)$/);
+            if (task) {
+              const checked = task[1].toLowerCase() === 'x' ? ' checked' : '';
+              return `<li class="task-item" data-indent="${item.indent}"><input type="checkbox" disabled${checked}><span>${renderInline(task[2])}</span></li>`;
+            }
+          }
+          return `<li data-indent="${item.indent}">${renderInline(item.text)}</li>`;
+        })
         .join('');
       out.push(`<${tag}>${body}</${tag}>`);
       continue;
     }
 
     const paragraph = [];
-    while (index < lines.length && lines[index].trim() && !isBlockStart(lines[index])) {
+    while (index < lines.length && lines[index].trim() && !isBlockStart(lines, index)) {
       paragraph.push(lines[index]);
       index += 1;
     }

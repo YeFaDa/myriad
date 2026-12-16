@@ -2212,15 +2212,6 @@ fn draw_login_modal(
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     let planning = app.mode == "plan";
     let orch_on = app.orch_summary.is_some();
-    let default_target = if orch_on {
-        if planning {
-            PickerTarget::Planner
-        } else {
-            PickerTarget::Executor
-        }
-    } else {
-        PickerTarget::Active
-    };
     let agent_name = if app.agent_name.is_empty() {
         "build"
     } else {
@@ -2369,12 +2360,6 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
             right_segments.push(("verbose \u{00b7} ".to_string(), theme::dim(), None));
         }
         right_segments.push((
-            "^R sessions".to_string(),
-            theme::dim(),
-            Some(HitAction::OpenSessionPicker),
-        ));
-        right_segments.push((" \u{00b7} ".to_string(), theme::dim(), None));
-        right_segments.push((
             "^B swarm".to_string(),
             theme::dim(),
             Some(HitAction::ToggleRail),
@@ -2384,12 +2369,6 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
             "Tab agent".to_string(),
             theme::dim(),
             Some(HitAction::CycleAgent),
-        ));
-        right_segments.push((" \u{00b7} ".to_string(), theme::dim(), None));
-        right_segments.push((
-            "^M model".to_string(),
-            theme::dim(),
-            Some(HitAction::OpenModelPicker(default_target)),
         ));
         right_segments.push((" \u{00b7} ".to_string(), theme::dim(), None));
         right_segments.push((

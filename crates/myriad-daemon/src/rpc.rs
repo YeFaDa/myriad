@@ -145,7 +145,7 @@ impl DaemonState {
         let params = request.params.unwrap_or(Value::Null);
         if matches!(
             request.method.as_str(),
-            "session.events" | "session.turn.cancel" | "session.swarm"
+            "session.events" | "session.turn.cancel" | "session.swarm" | "session.swarm.action"
         ) && let Some(workspace) = params.get("workspace").and_then(Value::as_str)
             && let Ok(sid) = field(&params, "session_id")
             && let Some(live) = self.sessions.get(&sid).await
@@ -288,12 +288,31 @@ impl DaemonState {
                             "worktree": w.worktree,
                             "paused": w.paused,
                             "log": w.log,
+                            "log_cursor": w.log_cursor,
                             "diff": w.diff,
                         })).collect::<Vec<_>>(),
                         "board": snap.board,
                     })),
                     None => Ok(json!({ "workers": [], "board": [] })),
                 }
+            }
+            "session.swarm.action" => {
+                let sid = match field(&params, "session_id") {
+                    Ok(s) => s,
+                    Err(e) => return self.wrap_async_err(request.id, e),
+                };
+                let task_id = match field(&params, "task_id") {
+                    Ok(s) => s,
+                    Err(e) => return self.wrap_async_err(request.id, e),
+                };
+                let action = match field(&params, "action") {
+                    Ok(s) => s,
+                    Err(e) => return self.wrap_async_err(request.id, e),
+                };
+                self.sessions
+                    .swarm_action(&sid, &task_id, &action, &params)
+                    .await
+                    .map_err(session_rpc_error)
             }
             "session.config" => {
                 let sid = match field(&params, "session_id") {
@@ -461,9 +480,7 @@ impl DaemonState {
         let mut options = AgentOptions::new(&model);
         options.memory = config.memory;
         options.memory.extraction = false;
-        if let Some(rounds) = config.agent.max_tool_rounds {
-            options.max_tool_rounds = rounds;
-        }
+        options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
         options.system = system.render();
         let agent = Agent::new(
             Arc::clone(&provider),

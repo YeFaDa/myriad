@@ -503,17 +503,12 @@ pub fn history_to_transcript(messages: &[myriad_wire::Message]) -> Vec<Transcrip
                         _ => {}
                     }
                 }
-                if !user_text.trim().is_empty() {
-                    if user_text
+                if !user_text.trim().is_empty()
+                    && !user_text
                         .trim_start()
                         .starts_with("<background_subagent_result")
-                    {
-                        items.push(TranscriptItem::Notification {
-                            text: background_notification_text(&user_text),
-                        });
-                    } else {
-                        items.push(TranscriptItem::User { text: user_text });
-                    }
+                {
+                    items.push(TranscriptItem::User { text: user_text });
                 }
             }
             Role::Assistant => {
@@ -587,22 +582,6 @@ pub fn history_to_transcript(messages: &[myriad_wire::Message]) -> Vec<Transcrip
         }
     }
     items
-}
-
-fn background_notification_text(raw: &str) -> String {
-    let body = raw
-        .find('>')
-        .map(|start| &raw[start + 1..])
-        .unwrap_or(raw)
-        .split("</background_subagent_result>")
-        .next()
-        .unwrap_or(raw)
-        .trim();
-    if body.is_empty() {
-        "Background subagent completed.".to_string()
-    } else {
-        format!("Background subagent: {body}")
-    }
 }
 
 /// Convert a persisted active branch into UI items, attaching one historical
@@ -682,9 +661,10 @@ pub fn session_to_transcript(session: &crate::session::SessionTree) -> Vec<Trans
     out
 }
 
-/// Replace `Subagent` tool items whose persisted result names a child session
-/// with a nested [`TranscriptItem::Subagent`] group loaded from `store`.
-/// Children are only attached when their recorded parent is `parent_id`.
+/// Keep `Subagent` tool rows compact in the main human-AI transcript (never
+/// dumping child turns inline), enriching the tool summary with role, model,
+/// and child session id so users can inspect children in the dedicated Agents
+/// pane or TUI rail.
 pub fn attach_subagent_transcripts(
     items: &mut [TranscriptItem],
     store: &crate::session::SessionStore,
@@ -720,19 +700,12 @@ pub fn attach_subagent_transcripts(
             .unwrap_or("general")
             .to_string();
         let model = tree.meta().model.as_ref().map(|m| m.label());
-        let reasoning_effort = tree
-            .meta()
-            .model
-            .as_ref()
-            .and_then(|m| m.reasoning_effort.clone());
-        let child_items = session_to_transcript(&tree);
-        *item = TranscriptItem::Subagent {
-            id,
-            role,
-            model,
-            reasoning_effort,
-            items: child_items,
-        };
+        if let TranscriptItem::Tool { summary, .. } = item {
+            *summary = match model {
+                Some(model) => format!("Subagent({role} \u{00b7} {model} \u{00b7} {id})"),
+                None => format!("Subagent({role} \u{00b7} {id})"),
+            };
+        }
     }
 }
 

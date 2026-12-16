@@ -164,13 +164,15 @@ impl fmt::Display for ModelSpec {
     }
 }
 
-/// Persisted `/orch` dual-model configuration (`~/.config/myriad/orchestrator.json`).
+/// Persisted `/orch` dual-model and active single-model configuration
+/// (`~/.config/myriad/orchestrator.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SavedOrchConfig {
     pub enabled: bool,
     pub planner: Option<ModelSpec>,
     pub executor: Option<ModelSpec>,
+    pub model: Option<ModelSpec>,
 }
 
 impl SavedOrchConfig {
@@ -1370,9 +1372,33 @@ mod tests {
                     .unwrap()
                     .with_effort(Some("low".into())),
             ),
+            model: Some(
+                ModelSpec::parse("anthropic/claude-sonnet-4")
+                    .unwrap()
+                    .with_effort(Some("medium".into())),
+            ),
         };
         cfg.save(&path).unwrap();
         assert_eq!(SavedOrchConfig::load(&path), cfg);
+
+        // Explicit Auto (`reasoning_effort: None`) roundtrips as `None`.
+        let auto_cfg = SavedOrchConfig {
+            enabled: false,
+            planner: None,
+            executor: None,
+            model: Some(ModelSpec::parse("openai/gpt-5").unwrap().with_effort(None)),
+        };
+        auto_cfg.save(&path).unwrap();
+        let loaded = SavedOrchConfig::load(&path);
+        assert_eq!(loaded, auto_cfg);
+        assert_eq!(
+            loaded.model.as_ref().and_then(|m| m.reasoning_effort.as_deref()),
+            None
+        );
+
+        // Backward compatibility: older files without `model` parse cleanly.
+        std::fs::write(&path, r#"{"enabled":false,"planner":null,"executor":null}"#).unwrap();
+        assert_eq!(SavedOrchConfig::load(&path), SavedOrchConfig::default());
     }
 
     #[tokio::test]

@@ -305,6 +305,16 @@ impl WebState {
 }
 
 /// UI-facing snapshot of the orchestrator, readable without its lock.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ContextBreakdown {
+    pub system_tokens: u64,
+    pub message_tokens: u64,
+    pub tool_tokens: u64,
+    pub total_messages: usize,
+    pub visible_messages: usize,
+    pub active_folds: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OrchSnapshot {
     pub configured: bool,
@@ -325,6 +335,9 @@ pub struct OrchSnapshot {
     #[serde(default)]
     pub model_provider: Option<String>,
     pub model_effort: Option<String>,
+    pub context_limit: Option<u64>,
+    pub context_tokens: u64,
+    pub context_breakdown: Option<ContextBreakdown>,
     pub session_id: String,
     pub session_title: String,
     pub messages: usize,
@@ -351,6 +364,9 @@ impl Default for OrchSnapshot {
             model: "-".into(),
             model_provider: None,
             model_effort: None,
+            context_limit: None,
+            context_tokens: 0,
+            context_breakdown: None,
             session_id: String::new(),
             session_title: String::new(),
             messages: 0,
@@ -373,6 +389,43 @@ impl OrchSnapshot {
             .read()
             .ok()
             .and_then(|s| s.provider_name.clone());
+        let history = agent.history();
+        let projected = agent.compaction().project(&history);
+        let active_folds = agent.compaction().folds().len();
+        let system_tokens = (agent.options().system.len() as u64).div_ceil(4);
+        let mut message_tokens = 0u64;
+        let mut tool_tokens = 0u64;
+        for msg in &projected {
+            for block in &msg.content {
+                match block {
+                    myriad_wire::ContentBlock::Text(t)
+                    | myriad_wire::ContentBlock::Thinking(t)
+                    | myriad_wire::ContentBlock::ThinkingSigned { text: t, .. } => {
+                        message_tokens = message_tokens.saturating_add((t.len() as u64).div_ceil(4));
+                    }
+                    myriad_wire::ContentBlock::ToolCall(c) => {
+                        let bytes = c.name.len() + c.arguments.to_string().len();
+                        tool_tokens = tool_tokens.saturating_add((bytes as u64).div_ceil(4));
+                    }
+                    myriad_wire::ContentBlock::ToolResult(r) => {
+                        tool_tokens =
+                            tool_tokens.saturating_add((r.content.len() as u64).div_ceil(4));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let context_tokens = system_tokens
+            .saturating_add(message_tokens)
+            .saturating_add(tool_tokens);
+        let context_breakdown = Some(ContextBreakdown {
+            system_tokens,
+            message_tokens,
+            tool_tokens,
+            total_messages: history.len(),
+            visible_messages: projected.len(),
+            active_folds,
+        });
         Self {
             configured: true,
             orch_enabled: orchestrator.is_enabled(),
@@ -389,9 +442,12 @@ impl OrchSnapshot {
             model: agent.model().to_string(),
             model_provider,
             model_effort: agent.reasoning_effort().map(str::to_string),
+            context_limit: agent.context_limit(),
+            context_tokens,
+            context_breakdown,
             session_id: agent.session_id().to_string(),
             session_title: summary.title,
-            messages: agent.history().len(),
+            messages: history.len(),
             nodes: agent.session().len(),
             has_plan: orchestrator.last_plan().is_some(),
             last_plan: orchestrator.last_plan().map(str::to_string),
@@ -480,6 +536,7 @@ async fn swarm_event_worker(state: Arc<Mutex<WebState>>) {
     let mut daemon_event_cursor = 0u64;
     let mut daemon_event_session = String::new();
     let mut last_daemon = String::new();
+    let mut last_daemon_session = String::new();
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(150));
     loop {
         ticker.tick().await;
@@ -528,6 +585,20 @@ async fn swarm_event_worker(state: Arc<Mutex<WebState>>) {
                 );
             }
             if !daemon_session.is_empty() {
+                if let Ok(sess_snap) = client.session_swarm(&daemon_session).await {
+                    let sig = sess_snap.to_string();
+                    if sig != last_daemon_session {
+                        last_daemon_session = sig;
+                        events.emit(
+                            "swarm",
+                            serde_json::json!({
+                                "source": "daemon-session",
+                                "session_id": daemon_session,
+                                "snapshot": sess_snap,
+                            }),
+                        );
+                    }
+                }
                 if daemon_event_session != daemon_session {
                     daemon_event_session = daemon_session.clone();
                     daemon_event_cursor = 0;

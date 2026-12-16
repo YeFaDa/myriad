@@ -261,9 +261,7 @@ fn build_session(
     options.system = system_prompt.render();
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
-    if let Some(rounds) = config.agent.max_tool_rounds {
-        options.max_tool_rounds = rounds;
-    }
+    options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
 
     let session = store.new_session_in(session_workspace)?;
     let session_path = session
@@ -325,12 +323,25 @@ fn build_session(
         })
         .unwrap_or_else(|| orchestrator.executor_slot().clone());
     orchestrator = orchestrator.with_roles(planner_slot, executor_slot);
+    if !orchestrator.is_enabled()
+        && let Some(spec) = saved_orch.model.as_ref()
+        && let Ok(slot) = resolve_model_slot(
+            config,
+            &provider_config,
+            &initial_catalog,
+            &resilience,
+            spec,
+        )
+    {
+        orchestrator.set_active_slot(slot);
+    }
     apply_catalog_limits_for_active(
         &mut orchestrator,
         config,
         &provider_config,
         &initial_catalog,
     );
+    let _ = orchestrator.sync_session_meta(None, None);
 
     let resolver_cfg = config.clone();
     let resolver_pcfg = provider_config.clone();
@@ -1416,6 +1427,7 @@ impl Driver {
                         m.orch_enabled = saved.enabled;
                         m.planner = saved.planner.clone();
                         m.executor = saved.executor.clone();
+                        m.model = saved.model.clone();
                         m.agent = Some(self.active_agent_name());
                     });
                     self.load_session(tree, events);
@@ -1754,6 +1766,15 @@ impl Driver {
                     orch.set_enabled(false);
                     saved.enabled = false;
                     let _ = saved.save_default();
+                    if let Some(spec) = saved.model.as_ref() {
+                        let cat_snap = catalog.lock().unwrap().clone();
+                        if let Ok(slot) =
+                            resolve_model_slot(config, pcfg, &cat_snap, resilience, spec)
+                        {
+                            orch.set_active_slot(slot);
+                            apply_catalog_limits_for_active(orch, config, pcfg, &cat_snap);
+                        }
+                    }
                     let _ = orch.sync_session_meta(Some(&active_agent), None);
                     status(events, orch, false);
                     notice(
@@ -2351,14 +2372,16 @@ impl Driver {
                     let recorded = slot.spec();
                     orch.set_active_slot(slot);
                     apply_catalog_limits_for_active(orch, config, pcfg, &cat_snap);
-                    if orch.is_enabled() {
-                        let mut saved = SavedOrchConfig::load_default();
+                    let mut saved = SavedOrchConfig::load_default();
+                    if orch.is_enabled() && !orch.is_free_mode() {
                         match orch.mode() {
                             Mode::Plan => saved.planner = Some(recorded),
                             Mode::Execute => saved.executor = Some(recorded),
                         }
-                        let _ = saved.save_default();
+                    } else {
+                        saved.model = Some(recorded);
                     }
+                    let _ = saved.save_default();
                     let _ = orch.sync_session_meta(Some(&active_agent), None);
                     status(events, orch, false);
                     let role_note = if orch.is_enabled() {
@@ -3322,9 +3345,7 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     options.system = system_prompt.render();
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
-    if let Some(rounds) = config.agent.max_tool_rounds {
-        options.max_tool_rounds = rounds;
-    }
+    options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
 
     let session = store.new_session_in(session_workspace.as_deref())?;
     let session_path = session
@@ -3418,6 +3439,7 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             ) {
                 Ok(slot) => {
                     let label = slot.display_label();
+                    let recorded = slot.spec();
                     orchestrator.set_active_slot(slot);
                     apply_catalog_limits_for_active(
                         &mut orchestrator,
@@ -3425,6 +3447,16 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
                         provider_config,
                         &cached_catalog,
                     );
+                    let mut saved = SavedOrchConfig::load_default();
+                    if orchestrator.is_enabled() && !orchestrator.is_free_mode() {
+                        match orchestrator.mode() {
+                            Mode::Plan => saved.planner = Some(recorded),
+                            Mode::Execute => saved.executor = Some(recorded),
+                        }
+                    } else {
+                        saved.model = Some(recorded);
+                    }
+                    let _ = saved.save_default();
                     let _ = orchestrator.sync_session_meta(None, None);
                     println!("switched model -> {label}");
                 }

@@ -1053,6 +1053,108 @@ async fn in_process_swarm_monitor_populates_snapshot_when_daemon_offline() {
     assert_eq!(snap["source"], "session");
     assert_eq!(snap["tasks"].as_array().unwrap().len(), 1);
     assert_eq!(snap["tasks"][0]["id"], "t1");
+
+    // In-process worker log, diff, and steer work without a daemon.
+    let (status, _, log_body) =
+        call("GET", "/api/swarm/worker/t1/log?since=0", json!({}), &state).await;
+    assert_eq!(status, "200 OK", "{log_body}");
+    let (status, _, diff_body) =
+        call("GET", "/api/swarm/worker/t1/diff", json!({}), &state).await;
+    assert_eq!(status, "200 OK", "{diff_body}");
+    let (status, _, steer_body) = call(
+        "POST",
+        "/api/swarm/worker/t1/steer",
+        json!({ "instruction": "focus on tests" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK", "{steer_body}");
+    assert_eq!(steer_body["ok"], true);
+}
+
+#[tokio::test]
+async fn daemon_session_swarm_routes_snapshot_log_diff_and_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("myriadd.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            if let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap_or_default();
+                let result = match method {
+                    "session.swarm" => json!({
+                        "workers": [{
+                            "id": "w1",
+                            "title": "Audit core",
+                            "model": "gpt-5",
+                            "status": "running",
+                            "worktree": "in-place",
+                            "paused": false,
+                            "log": ["step 1", "step 2"],
+                            "log_cursor": 2,
+                            "diff": "--- a/x\n+++ b/x\n+ok\n",
+                        }],
+                        "board": [{ "seq": 1, "kind": "worker.spawned", "task_id": "w1", "message": "started" }],
+                    }),
+                    "session.swarm.action" => {
+                        assert_eq!(req["params"]["task_id"], "w1");
+                        assert_eq!(req["params"]["action"], "steer");
+                        assert_eq!(req["params"]["instruction"], "hurry");
+                        json!({ "delivered": true })
+                    }
+                    other => panic!("unexpected rpc method: {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                writer
+                    .write_all(format!("{resp}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    let orch = orchestrator(vec![], dir.path());
+    let state = state(dir.path(), Some(orch));
+    {
+        let mut guard = state.lock().await;
+        guard.daemon_attached = true;
+        guard.socket_path = sock;
+    }
+
+    let (status, _, snap) = call("GET", "/api/swarm/snapshot?since=0", json!({}), &state).await;
+    assert_eq!(status, "200 OK", "{snap}");
+    assert_eq!(snap["source"], "daemon-session");
+    assert_eq!(snap["tasks"][0]["id"], "w1");
+    assert_eq!(snap["events"].as_array().unwrap().len(), 1);
+
+    let (status, _, log_body) =
+        call("GET", "/api/swarm/worker/w1/log?since=0", json!({}), &state).await;
+    assert_eq!(status, "200 OK", "{log_body}");
+    assert_eq!(log_body["lines"], json!(["step 1", "step 2"]));
+    assert_eq!(log_body["next"], 2);
+
+    let (status, _, diff_body) =
+        call("GET", "/api/swarm/worker/w1/diff", json!({}), &state).await;
+    assert_eq!(status, "200 OK", "{diff_body}");
+    assert!(diff_body["diff"].as_str().unwrap().contains("+ok"));
+
+    let (status, _, act_body) = call(
+        "POST",
+        "/api/swarm/worker/w1/steer",
+        json!({ "instruction": "hurry" }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK", "{act_body}");
+    assert_eq!(act_body["result"]["delivered"], true);
+
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -1374,4 +1476,94 @@ async fn session_diff_rejects_traversal_and_foreign_backups_and_counts_full_chan
     assert_eq!(huge_file["status"], "modified");
     assert_eq!(huge_file["added"], 0);
     assert!(value["diff"].as_str().unwrap().contains("2 MiB"), "{value}");
+}
+
+#[tokio::test]
+async fn single_model_switch_records_model_and_effort_in_session_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let orch = orchestrator(vec![], dir.path());
+    let state = state(dir.path(), Some(orch));
+    {
+        let mut guard = state.lock().await;
+        guard.provider_config = Some(myriad_core::config::ProviderConfig {
+            kind: myriad_core::config::ProviderKind::OpenAi,
+            base_url: "https://api.example.com".into(),
+            api_key_env: "PATH".into(),
+            model: "gpt-5".into(),
+            headers: Default::default(),
+        });
+    }
+
+    let (status, _, body) = call(
+        "POST",
+        "/api/orch",
+        json!({
+            "model": {
+                "model": "gpt-5",
+                "reasoning_effort": "medium"
+            }
+        }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK", "{body}");
+    assert_eq!(body["model"], "gpt-5");
+    assert_eq!(body["model_effort"], "medium");
+
+    // Switching effort to Auto (`reasoning_effort: null`) clears effort in meta too.
+    let (status, _, body) = call(
+        "POST",
+        "/api/orch",
+        json!({
+            "model": {
+                "model": "gpt-5",
+                "reasoning_effort": null
+            }
+        }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK", "{body}");
+    assert_eq!(body["model"], "gpt-5");
+    assert!(body["model_effort"].is_null(), "{body}");
+
+    let guard = state.lock().await;
+    let slot = guard.orchestrator.lock().await;
+    let saved_meta = slot.as_ref().unwrap().agent().session().meta().model.clone();
+    assert_eq!(
+        saved_meta.as_ref().map(|m| m.model.as_str()),
+        Some("gpt-5")
+    );
+    assert_eq!(
+        saved_meta.as_ref().and_then(|m| m.reasoning_effort.as_deref()),
+        None
+    );
+}
+
+#[tokio::test]
+async fn fs_dirs_filters_and_ranks_matches_with_total_count() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["alpha-repo", "my-alpha", "Alpha", "beta"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let state = state(dir.path(), None);
+
+    let (status, _, body) = call(
+        "GET",
+        &format!("/api/fs/dirs?path={}&q=alpha", dir.path().display()),
+        json!({}),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK", "{body}");
+    assert_eq!(body["total"], 3);
+    assert_eq!(body["truncated"], false);
+    let names: Vec<&str> = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    // Exact match ("Alpha") first, then prefix ("alpha-repo"), then substring ("my-alpha").
+    assert_eq!(names, vec!["Alpha", "alpha-repo", "my-alpha"]);
 }

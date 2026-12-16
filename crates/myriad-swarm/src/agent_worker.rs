@@ -81,6 +81,12 @@ impl AgentWorker {
                 }
             }
             if next.is_empty() {
+                if let myriad_wire::StopReason::Other(reason) = &outcome.stop_reason
+                    && reason != "interrupted"
+                {
+                    log.push(format!("[stopped early: {reason}]\n"));
+                    bail!("worker stopped early: {reason}");
+                }
                 return Ok(last_text);
             }
             prompt = format!("Steering instruction: {}", next.join("\n"));

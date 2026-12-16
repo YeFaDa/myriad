@@ -28,6 +28,10 @@ use tokio::sync::watch;
 
 use crate::agent_worker::AgentWorker;
 use crate::board::BoardEvent;
+
+const DEFAULT_WORKER_TIMEOUT_SECS: u64 = 1200;
+const WORKER_MAX_REPEATED_CALLS: usize = 3;
+const WORKER_MAX_CONSECUTIVE_ERRORS: usize = 5;
 use crate::mailbox::Mailbox;
 use crate::runtime::{SwarmRuntime, WorkerContext, WorkerLog};
 use crate::task::TaskStatus;
@@ -101,7 +105,8 @@ pub fn build_swarm_directive(
 }
 
 /// Live snapshot of one worker's metadata, session log, and diff.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SwarmWorkerSnapshot {
     pub id: String,
     pub title: String,
@@ -116,8 +121,25 @@ pub struct SwarmWorkerSnapshot {
     pub diff: String,
 }
 
+impl Default for SwarmWorkerSnapshot {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            model: String::new(),
+            status: TaskStatus::Pending,
+            worktree: None,
+            paused: false,
+            log: Vec::new(),
+            log_cursor: 0,
+            diff: String::new(),
+        }
+    }
+}
+
 /// Live snapshot of an in-process [`SwarmTool`] run (workers + board events).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SwarmSnapshot {
     pub workers: Vec<SwarmWorkerSnapshot>,
     pub board: Vec<BoardEvent>,
@@ -224,6 +246,53 @@ impl SwarmMonitor {
         let board = self.runtime.board_delta(0);
 
         SwarmSnapshot { workers, board }
+    }
+
+    pub fn contains_worker(&self, task_id: &str) -> bool {
+        self.runtime.graph().get(task_id).is_some()
+            || self.in_place_workers.lock().unwrap().contains_key(task_id)
+    }
+
+    pub fn steer(&self, task_id: &str, instruction: &str) -> bool {
+        if let Some(handle) = self.in_place_workers.lock().unwrap().get(task_id) {
+            let delivered = handle.mailbox.steer(task_id, "lead", instruction) > 0;
+            if delivered {
+                self.runtime
+                    .publish_board("worker.steered", Some(task_id), instruction);
+            }
+            return delivered;
+        }
+        self.runtime.steer(task_id, instruction)
+    }
+
+    pub fn pause(&self, task_id: &str) -> bool {
+        self.runtime.pause(task_id)
+    }
+
+    pub fn resume(&self, task_id: &str) -> bool {
+        self.runtime.resume(task_id)
+    }
+
+    pub fn set_model(&self, task_id: &str, model: &str) -> bool {
+        self.runtime.set_model(task_id, model)
+    }
+
+    pub fn kill(&self, task_id: &str) -> bool {
+        if let Some(handle) = self.in_place_workers.lock().unwrap().get(task_id) {
+            let _ = handle.kill.send(true);
+            self.runtime
+                .publish_board("worker.killed", Some(task_id), "killed by user");
+            return true;
+        }
+        if self.runtime.graph().get(task_id).is_some() {
+            self.runtime.kill(task_id);
+            return true;
+        }
+        false
+    }
+
+    pub async fn verify(&self, task_id: &str, target: &str) -> anyhow::Result<bool> {
+        Ok(self.runtime.verify_and_merge(task_id, target)?.passed())
     }
 }
 
@@ -389,6 +458,8 @@ impl SwarmTool {
         slot: &ModelSlot,
         read_only: bool,
         sandbox: Option<SandboxPolicy>,
+        max_rounds: Option<usize>,
+        timeout_secs: u64,
     ) -> Agent {
         let mut system = SystemPrompt::new();
         if let Some(role_name) = role
@@ -403,6 +474,10 @@ impl SwarmTool {
 
         let mut options = AgentOptions::new(&slot.model);
         options.system = system.render();
+        options.max_tool_rounds = max_rounds;
+        options.max_repeated_tool_calls = WORKER_MAX_REPEATED_CALLS;
+        options.max_consecutive_error_rounds = WORKER_MAX_CONSECUTIVE_ERRORS;
+        options.turn_timeout = Some(Duration::from_secs(timeout_secs));
         options.reasoning_effort = slot.reasoning_effort.clone();
 
         // Workers inherit the lead's sandbox policy: previously they got a
@@ -439,10 +514,19 @@ impl SwarmTool {
         slot: ModelSlot,
         read_only: bool,
         sandbox: Option<SandboxPolicy>,
+        max_rounds: Option<usize>,
+        timeout_secs: u64,
     ) -> ToolResult {
         let model_label = slot.display_label();
-        let agent =
-            self.build_worker_agent(&self.workspace, role.as_deref(), &slot, read_only, sandbox);
+        let agent = self.build_worker_agent(
+            &self.workspace,
+            role.as_deref(),
+            &slot,
+            read_only,
+            sandbox,
+            max_rounds,
+            timeout_secs,
+        );
         let mailbox = Mailbox::new();
         let rx = mailbox.register(&task_id);
         // Without a declared parent the mailbox `allowed()` gate rejects
@@ -530,6 +614,8 @@ impl SwarmTool {
         role: Option<String>,
         slot: ModelSlot,
         sandbox: Option<SandboxPolicy>,
+        max_rounds: Option<usize>,
+        timeout_secs: u64,
     ) -> ToolResult {
         {
             let mut graph = self.runtime.graph();
@@ -572,6 +658,10 @@ impl SwarmTool {
 
                     let mut options = AgentOptions::new(&slot.model);
                     options.system = system.render();
+                    options.max_tool_rounds = max_rounds;
+                    options.max_repeated_tool_calls = WORKER_MAX_REPEATED_CALLS;
+                    options.max_consecutive_error_rounds = WORKER_MAX_CONSECUTIVE_ERRORS;
+                    options.turn_timeout = Some(Duration::from_secs(timeout_secs));
                     options.reasoning_effort = slot.reasoning_effort;
                     let context_limit = slot.context_limit;
 
@@ -645,7 +735,9 @@ impl Tool for SwarmTool {
                     "worktree": { "type": "boolean", "description": "Use isolated git worktree (forced false in Plan mode)." },
                     "instruction": { "type": "string", "description": "Steering instruction (for steer)." },
                     "target": { "type": "string", "description": "Target git branch for verify+merge (default main)." },
-                    "timeout_secs": { "type": "integer", "description": "Wait timeout in seconds (default 120)." }
+                    "timeout_secs": { "type": "integer", "description": "Wait timeout in seconds (default 120)." },
+                    "max_rounds": { "type": "integer", "description": "Optional per-turn worker tool-round cap (omit for unlimited, guarded by doom-loop, stagnation, and timeout).", "minimum": 1, "maximum": 500 },
+                    "worker_timeout_secs": { "type": "integer", "description": "Optional worker wall-clock timeout in seconds for spawn (30-7200, default 1200).", "minimum": 30, "maximum": 7200 }
                 },
                 "required": ["action"]
             }),
@@ -697,6 +789,16 @@ impl Tool for SwarmTool {
                     .get("worktree")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
+                let max_rounds = input
+                    .get("max_rounds")
+                    .and_then(Value::as_u64)
+                    .filter(|&n| n > 0)
+                    .map(|n| n.clamp(1, 500) as usize);
+                let timeout_secs = input
+                    .get("worker_timeout_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_WORKER_TIMEOUT_SECS)
+                    .clamp(30, 7200);
 
                 let slot = match self.resolve_worker_slot(model.as_deref(), effort.as_deref()) {
                     Ok(slot) => slot,
@@ -713,6 +815,8 @@ impl Tool for SwarmTool {
                         role,
                         slot,
                         sandbox,
+                        max_rounds,
+                        timeout_secs,
                     )
                 } else {
                     self.spawn_in_place(
@@ -722,6 +826,8 @@ impl Tool for SwarmTool {
                         slot,
                         in_plan_mode,
                         sandbox,
+                        max_rounds,
+                        timeout_secs,
                     )
                 }
             }
@@ -1263,5 +1369,39 @@ mod tests {
         assert_eq!(snap.workers[0].model, "deepseek-chat");
         assert!(!snap.workers[0].log.is_empty());
         assert!(!snap.board.is_empty());
+    }
+
+    #[test]
+    fn worker_agent_has_deterministic_round_error_doom_loop_and_timeout_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let prov: Arc<dyn Provider> = Arc::new(Scripted {
+            scripts: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let tool = SwarmTool::new(
+            dir.path(),
+            Arc::clone(&prov),
+            "deepseek-chat",
+            vec![],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let slot = ModelSlot::new(prov, "deepseek-chat");
+        let agent = tool.build_worker_agent(
+            dir.path(),
+            None,
+            &slot,
+            false,
+            None,
+            None,
+            DEFAULT_WORKER_TIMEOUT_SECS,
+        );
+        assert_eq!(agent.options().max_tool_rounds, None);
+        assert_eq!(agent.options().max_repeated_tool_calls, 3);
+        assert_eq!(agent.options().max_consecutive_error_rounds, 5);
+        assert_eq!(
+            agent.options().turn_timeout,
+            Some(Duration::from_secs(1200))
+        );
     }
 }

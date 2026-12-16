@@ -1,9 +1,9 @@
 //! The single-agent turn loop.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -50,7 +50,21 @@ pub struct AgentOptions {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub reasoning_effort: Option<String>,
-    pub max_tool_rounds: usize,
+    /// Optional per-turn tool-round cap (`None` = unlimited, guarded by
+    /// doom-loop, consecutive-error, and budget/timeout controls).
+    pub max_tool_rounds: Option<usize>,
+    /// Consecutive identical tool-call batches before tripping the doom-loop
+    /// guard (`0` disables).
+    pub max_repeated_tool_calls: usize,
+    /// Consecutive rounds where every tool call fails (`0` disables).
+    pub max_consecutive_error_rounds: usize,
+    /// Consecutive identical `(calls, results)` or alternating A-B-A-B
+    /// stagnant tool rounds before stopping (`0` disables).
+    pub max_stagnant_rounds: usize,
+    /// Consecutive empty/no-tool-call continuations before stopping (`0` disables).
+    pub max_empty_continuations: usize,
+    /// Optional wall-clock limit for an entire turn (`None` = unlimited).
+    pub turn_timeout: Option<Duration>,
     pub memory: crate::config::MemoryConfig,
 }
 
@@ -62,7 +76,12 @@ impl AgentOptions {
             max_tokens: None,
             temperature: None,
             reasoning_effort: None,
-            max_tool_rounds: 100,
+            max_tool_rounds: None,
+            max_repeated_tool_calls: 3,
+            max_consecutive_error_rounds: 6,
+            max_stagnant_rounds: 3,
+            max_empty_continuations: 3,
+            turn_timeout: None,
             memory: Default::default(),
         }
     }
@@ -236,6 +255,11 @@ impl Agent {
     /// Hide specific tools from schema and reject at dispatch (e.g. control tools when `/orch` is off).
     pub fn set_denylist(&mut self, tools: Option<Vec<String>>) {
         self.denylist = tools;
+    }
+
+    /// Static options and guardrails configured for this agent.
+    pub fn options(&self) -> &AgentOptions {
+        &self.options
     }
 
     /// Dynamic suffix appended at the end of the system prompt (preserves static prefix cache).
@@ -446,6 +470,45 @@ impl Agent {
                 "Subagent",
                 serde_json::json!({
                     "subagent_id": id, "task": task, "background": true
+                }),
+            )
+            .await
+    }
+
+    /// Steer a running background child immediately without waiting for its
+    /// current turn to finish. Falls back to `continue_subagent` if idle.
+    pub async fn steer_subagent(&self, id: &str, instruction: &str) -> LocalToolResult {
+        if id.trim().is_empty() || instruction.trim().is_empty() {
+            return LocalToolResult::error("subagent id and steering instruction are required");
+        }
+        if !self.tool_allowed("Subagent") {
+            return LocalToolResult::error("Subagent is disabled in the current mode");
+        }
+        self.tools
+            .execute(
+                &self.ctx,
+                "Subagent",
+                serde_json::json!({
+                    "subagent_id": id, "steer": instruction
+                }),
+            )
+            .await
+    }
+
+    /// Cancel a running background child immediately.
+    pub async fn cancel_subagent(&self, id: &str) -> LocalToolResult {
+        if id.trim().is_empty() {
+            return LocalToolResult::error("subagent id is required");
+        }
+        if !self.tool_allowed("Subagent") {
+            return LocalToolResult::error("Subagent is disabled in the current mode");
+        }
+        self.tools
+            .execute(
+                &self.ctx,
+                "Subagent",
+                serde_json::json!({
+                    "subagent_id": id, "cancel": true
                 }),
             )
             .await
@@ -697,20 +760,44 @@ impl Agent {
     ) -> anyhow::Result<TurnOutcome> {
         let mut generation_ms = 0u64;
         let mut rounds = 0;
-        // Keep the last completed round's output so a round-budget stop can
-        // return partial work instead of discarding the whole turn.
+        let deadline = self
+            .options
+            .turn_timeout
+            .map(|d| tokio::time::Instant::now() + d);
+        let timeout_label = self
+            .options
+            .turn_timeout
+            .map(|d| format!("timeout:{}s", d.as_secs()))
+            .unwrap_or_else(|| "timeout".to_string());
+        let mut last_round_sig: Option<Vec<(String, String)>> = None;
+        let mut repeated_rounds: usize = 0;
+        let mut consecutive_error_rounds: usize = 0;
+        let mut empty_continuations: usize = 0;
+        let mut stagnation_ring: std::collections::VecDeque<(Vec<(String, String)>, u64)> =
+            std::collections::VecDeque::with_capacity(6);
+        // Keep the last completed round's output so a round-budget / guard stop
+        // can return partial work instead of discarding the whole turn.
         let mut last_text = String::new();
         let mut last_usage = Usage::default();
         loop {
             rounds += 1;
-            if rounds > self.options.max_tool_rounds {
+            if let Some(limit) = self.options.max_tool_rounds
+                && rounds > limit
+            {
                 return Ok(TurnOutcome {
                     text: last_text,
                     usage: last_usage,
-                    stop_reason: StopReason::Other(format!(
-                        "max_tool_rounds:{}",
-                        self.options.max_tool_rounds
-                    )),
+                    stop_reason: StopReason::Other(format!("max_tool_rounds:{limit}")),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
+            }
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other(timeout_label.clone()),
                     model: self.options.model.clone(),
                     reasoning_effort: self.options.reasoning_effort.clone(),
                     elapsed_ms: generation_ms,
@@ -802,7 +889,8 @@ impl Agent {
                 session_id: Some(self.session_id.clone()),
             };
             let generation_started = Instant::now();
-            let mut stream = tokio::select! {
+            let mut timed_out_stream = false;
+            let stream = tokio::select! {
                 _ = wait_for_cancel(&mut self.cancel) => {
                     return Ok(TurnOutcome {
                         text: last_text,
@@ -814,7 +902,23 @@ impl Agent {
                             .saturating_add(generation_started.elapsed().as_millis() as u64),
                     });
                 }
-                stream = self.provider.stream(request) => stream?,
+                _ = sleep_until_deadline(deadline) => {
+                    timed_out_stream = true;
+                    None
+                }
+                stream = self.provider.stream(request) => Some(stream?),
+            };
+            let Some(mut stream) = stream else {
+                let _ = timed_out_stream;
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other(timeout_label.clone()),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms
+                        .saturating_add(generation_started.elapsed().as_millis() as u64),
+                });
             };
 
             let mut text = String::new();
@@ -830,6 +934,7 @@ impl Agent {
             let mut usage = Usage::default();
             let mut stop_reason = StopReason::EndTurn;
             let mut interrupted = false;
+            let mut stream_timed_out = false;
 
             loop {
                 if self.cancel_requested() {
@@ -837,9 +942,14 @@ impl Agent {
                     break;
                 }
                 let mut cancelled = false;
+                let mut timed_out = false;
                 let event = tokio::select! {
                     _ = wait_for_cancel(&mut self.cancel) => {
                         cancelled = true;
+                        None
+                    }
+                    _ = sleep_until_deadline(deadline) => {
+                        timed_out = true;
                         None
                     }
                     event = stream.next() => event,
@@ -850,6 +960,10 @@ impl Agent {
                 };
                 if cancelled {
                     interrupted = true;
+                    break;
+                }
+                if timed_out {
+                    stream_timed_out = true;
                     break;
                 }
                 let Some(event) = event else {
@@ -966,6 +1080,23 @@ impl Agent {
                     elapsed_ms: generation_ms,
                 });
             }
+            if stream_timed_out {
+                if !text.is_empty() {
+                    let turn_spec = crate::orchestrator::ModelSpec::new(self.options.model.clone())
+                        .with_effort(self.options.reasoning_effort.clone());
+                    let _ = self
+                        .session
+                        .append_with_model(Message::assistant(vec![ContentBlock::Text(text.clone())]), Some(turn_spec));
+                }
+                return Ok(TurnOutcome {
+                    text: if text.is_empty() { last_text } else { text },
+                    usage: last_usage,
+                    stop_reason: StopReason::Other(timeout_label.clone()),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
+            }
 
             // Assemble in stream order: completed thinking/redacted blocks
             // tagged with the tool-call count at their completion slot
@@ -1035,6 +1166,21 @@ impl Agent {
             last_usage.reasoning_tokens += usage.reasoning_tokens;
 
             if calls.is_empty() {
+                if text.trim().is_empty() {
+                    empty_continuations += 1;
+                    if self.options.max_empty_continuations > 0
+                        && empty_continuations >= self.options.max_empty_continuations
+                    {
+                        return Ok(TurnOutcome {
+                            text,
+                            usage: last_usage.clone(),
+                            stop_reason: StopReason::Other("empty_continuation".into()),
+                            model: self.options.model.clone(),
+                            reasoning_effort: self.options.reasoning_effort.clone(),
+                            elapsed_ms: generation_ms,
+                        });
+                    }
+                }
                 return Ok(TurnOutcome {
                     text,
                     // `last_usage` already includes this round (added
@@ -1047,16 +1193,23 @@ impl Agent {
                     elapsed_ms: generation_ms,
                 });
             }
+            empty_continuations = 0;
 
             on_event(AgentEvent::RoundUsage {
                 usage: last_usage.clone(),
                 elapsed_ms: generation_ms,
             });
+            let round_sig: Vec<(String, String)> = calls
+                .iter()
+                .map(|c| (c.name.clone(), canonical_json(&c.arguments)))
+                .collect();
+
             // All tool results of this round go into a single message:
             // Anthropic rejects consecutive `user` messages, so parallel
             // tool calls must not produce one message per result.
             let mut result_blocks = Vec::new();
             let mut tool_interrupted = false;
+            let mut tool_timed_out = false;
             for call in calls {
                 // Re-check cancellation between tools: a cancel that landed
                 // while the previous tool ran (and whose completion won the
@@ -1065,10 +1218,21 @@ impl Agent {
                 if !tool_interrupted && self.cancel_requested() {
                     tool_interrupted = true;
                 }
+                if !tool_timed_out && deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    tool_timed_out = true;
+                }
                 if tool_interrupted {
                     result_blocks.push(ContentBlock::ToolResult(WireToolResult {
                         tool_call_id: call.id,
                         content: "interrupted by user".into(),
+                        is_error: true,
+                    }));
+                    continue;
+                }
+                if tool_timed_out {
+                    result_blocks.push(ContentBlock::ToolResult(WireToolResult {
+                        tool_call_id: call.id,
+                        content: "timed out".into(),
                         is_error: true,
                     }));
                     continue;
@@ -1104,6 +1268,10 @@ impl Agent {
                                         tool_interrupted = true;
                                         break LocalToolResult::error("interrupted by user");
                                     }
+                                    _ = sleep_until_deadline(deadline) => {
+                                        tool_timed_out = true;
+                                        break LocalToolResult::error("timed out");
+                                    }
                                     result = &mut exec => break result,
                                     Some(progress) = progress_rx.recv() => {
                                         forward_progress(progress, on_event);
@@ -1135,6 +1303,21 @@ impl Agent {
                     is_error: result.is_error,
                 }));
             }
+            let all_errors = !result_blocks.is_empty()
+                && result_blocks
+                    .iter()
+                    .all(|b| matches!(b, ContentBlock::ToolResult(r) if r.is_error));
+            let result_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                for block in &result_blocks {
+                    if let ContentBlock::ToolResult(r) = block {
+                        r.is_error.hash(&mut hasher);
+                        r.content.hash(&mut hasher);
+                    }
+                }
+                hasher.finish()
+            };
             self.session
                 .append(Message::new(Role::Tool, result_blocks))?;
             if tool_interrupted {
@@ -1147,7 +1330,116 @@ impl Agent {
                     elapsed_ms: generation_ms,
                 });
             }
+            if tool_timed_out {
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other(timeout_label),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
+            }
+            if last_round_sig.as_ref() == Some(&round_sig) {
+                repeated_rounds += 1;
+            } else {
+                last_round_sig = Some(round_sig.clone());
+                repeated_rounds = 1;
+            }
+            if self.options.max_repeated_tool_calls > 0
+                && repeated_rounds >= self.options.max_repeated_tool_calls
+            {
+                let first_name = round_sig
+                    .first()
+                    .map(|(name, _)| name.as_str())
+                    .unwrap_or("tool");
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other(format!(
+                        "doom_loop: repeated `{first_name}` {repeated_rounds} times"
+                    )),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
+            }
+            if stagnation_ring.len() == 6 {
+                stagnation_ring.pop_front();
+            }
+            stagnation_ring.push_back((round_sig.clone(), result_hash));
+            let alternating_stagnant = stagnation_ring.len() == 6
+                && stagnation_ring[0] == stagnation_ring[2]
+                && stagnation_ring[2] == stagnation_ring[4]
+                && stagnation_ring[1] == stagnation_ring[3]
+                && stagnation_ring[3] == stagnation_ring[5]
+                && stagnation_ring[0] != stagnation_ring[1];
+            let consecutive_stagnant = self.options.max_stagnant_rounds > 0
+                && stagnation_ring.len() >= self.options.max_stagnant_rounds
+                && stagnation_ring
+                    .iter()
+                    .rev()
+                    .take(self.options.max_stagnant_rounds)
+                    .all(|entry| entry == &(round_sig.clone(), result_hash));
+            if self.options.max_stagnant_rounds > 0 && (alternating_stagnant || consecutive_stagnant)
+            {
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other("stagnation".into()),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
+            }
+            if all_errors {
+                consecutive_error_rounds += 1;
+            } else {
+                consecutive_error_rounds = 0;
+            }
+            if self.options.max_consecutive_error_rounds > 0
+                && consecutive_error_rounds >= self.options.max_consecutive_error_rounds
+            {
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other(format!(
+                        "consecutive_tool_errors:{consecutive_error_rounds}"
+                    )),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
+            }
         }
+    }
+}
+
+fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.as_str(), canonical_json(v));
+            }
+            let inner: Vec<String> = sorted
+                .into_iter()
+                .map(|(k, v)| format!("{}:{v}", serde_json::to_string(k).unwrap_or_default()))
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        serde_json::Value::Array(arr) => {
+            let inner: Vec<String> = arr.iter().map(canonical_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1523,7 +1815,7 @@ mod tests {
                     },
                     StreamEvent::ToolCallDelta {
                         id,
-                        arguments_delta: r#"{"action":"search","query":"goal"}"#.into(),
+                        arguments_delta: format!(r#"{{"action":"search","query":"goal-{round}"}}"#),
                     },
                     StreamEvent::Done {
                         stop_reason: StopReason::ToolUse,
@@ -1584,7 +1876,7 @@ mod tests {
             ]],
             dir.path(),
         );
-        agent.options.max_tool_rounds = 1;
+        agent.options.max_tool_rounds = Some(1);
 
         let outcome = agent.run_turn("go", |_| {}).await.unwrap();
 
@@ -2242,5 +2534,165 @@ mod tests {
         assert_eq!(agent.reasoning_effort(), Some("xhigh"));
         assert_eq!(agent.ctx.model(), Some("init-model"));
         assert_eq!(agent.ctx.reasoning_effort(), Some("xhigh"));
+    }
+
+    #[test]
+    fn default_agent_options_has_no_hard_round_limit() {
+        let opts = AgentOptions::new("test-model");
+        assert_eq!(opts.max_tool_rounds, None);
+        assert_eq!(opts.max_repeated_tool_calls, 3);
+        assert_eq!(opts.max_consecutive_error_rounds, 6);
+        assert_eq!(opts.turn_timeout, None);
+    }
+
+    #[tokio::test]
+    async fn doom_loop_guard_stops_repeated_identical_tool_calls_with_valid_history() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let scripts: Vec<_> = (0..5)
+            .map(|i| {
+                let id = format!("c{i}");
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: id.clone(),
+                        name: "Read".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id,
+                        arguments_delta: r#"{"path":"a.txt"}"#.into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ]
+            })
+            .collect();
+        let mut agent = agent_with(scripts, dir.path());
+        let outcome = agent.run_turn("go", |_| {}).await.unwrap();
+        assert_eq!(
+            outcome.stop_reason,
+            StopReason::Other("doom_loop: repeated `Read` 3 times".into())
+        );
+        // 1 user + 3*(assistant+tool) = 7 messages, all paired cleanly.
+        assert_eq!(agent.history().len(), 7);
+    }
+
+    #[tokio::test]
+    async fn consecutive_error_guard_stops_all_error_tool_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts: Vec<_> = (0..6)
+            .map(|i| {
+                let id = format!("c{i}");
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: id.clone(),
+                        name: "Read".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id,
+                        // Distinct missing path each round so doom-loop doesn't fire first.
+                        arguments_delta: format!(r#"{{"path":"missing-{i}.txt"}}"#),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ]
+            })
+            .collect();
+        let mut agent = agent_with(scripts, dir.path());
+        agent.options.max_consecutive_error_rounds = 4;
+        let outcome = agent.run_turn("go", |_| {}).await.unwrap();
+        assert_eq!(
+            outcome.stop_reason,
+            StopReason::Other("consecutive_tool_errors:4".into())
+        );
+        assert_eq!(agent.history().len(), 9);
+    }
+
+    #[tokio::test]
+    async fn turn_timeout_stops_gracefully_with_valid_history() {
+        struct SlowProvider;
+        #[async_trait]
+        impl Provider for SlowProvider {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            async fn stream(&self, _request: ChatRequest) -> WireResult<EventStream> {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(Box::pin(futures_util::stream::iter(Vec::new())))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = AgentOptions::new("slow-model");
+        opts.turn_timeout = Some(Duration::from_millis(20));
+        let mut agent = Agent::new(
+            Arc::new(SlowProvider),
+            ToolRegistry::core(),
+            ToolContext::new(dir.path()),
+            opts,
+        );
+        let outcome = agent.run_turn("go", |_| {}).await.unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::Other("timeout:0s".into()));
+    }
+
+    #[tokio::test]
+    async fn alternating_stagnation_guard_stops_ababab_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
+        let read_a = || {
+            vec![
+                StreamEvent::ToolCallStart {
+                    id: "ca".into(),
+                    name: "Read".into(),
+                },
+                StreamEvent::ToolCallDelta {
+                    id: "ca".into(),
+                    arguments_delta: r#"{"path":"a.txt"}"#.into(),
+                },
+                StreamEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                    usage: Usage::default(),
+                },
+            ]
+        };
+        let read_b = || {
+            vec![
+                StreamEvent::ToolCallStart {
+                    id: "cb".into(),
+                    name: "Read".into(),
+                },
+                StreamEvent::ToolCallDelta {
+                    id: "cb".into(),
+                    arguments_delta: r#"{"path":"b.txt"}"#.into(),
+                },
+                StreamEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                    usage: Usage::default(),
+                },
+            ]
+        };
+        let scripts = vec![
+            read_a(),
+            read_b(),
+            read_a(),
+            read_b(),
+            read_a(),
+            read_b(),
+            vec![
+                StreamEvent::TextDelta {
+                    text: "unreachable".into(),
+                },
+                StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: Usage::default(),
+                },
+            ],
+        ];
+        let mut agent = agent_with(scripts, dir.path());
+        let outcome = agent.run_turn("go", |_| {}).await.unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::Other("stagnation".into()));
     }
 }
