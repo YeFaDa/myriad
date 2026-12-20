@@ -23,7 +23,7 @@ impl Tool for Read {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File path relative to the workspace root." },
+                    "path": { "type": "string", "description": "File path (relative to workspace or absolute/~ path)." },
                     "offset": { "type": "integer", "description": "1-based first line to return." },
                     "limit": { "type": "integer", "description": "Maximum lines to return (default 2000)." }
                 },
@@ -60,6 +60,7 @@ impl Tool for Read {
                 ctx.display(&path)
             ));
         }
+        ctx.record_read_file(&path);
         let text = String::from_utf8_lossy(&bytes);
         let offset = input
             .get("offset")

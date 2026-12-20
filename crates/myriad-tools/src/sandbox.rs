@@ -76,9 +76,15 @@ impl SandboxPolicy {
             .add_rules(landlock::path_beneath_rules(&["/"], access_ro))?
             .add_rules(landlock::path_beneath_rules(&["/dev/null"], access_rw))?
             .no_new_privs(true);
-        if !self.writable_roots.is_empty() {
+        let existing_roots: Vec<PathBuf> = self
+            .writable_roots
+            .iter()
+            .filter(|p| p.exists())
+            .cloned()
+            .collect();
+        if !existing_roots.is_empty() {
             ruleset = ruleset.add_rules(landlock::path_beneath_rules(
-                &self.writable_roots,
+                &existing_roots,
                 access_rw,
             ))?;
         }
@@ -156,5 +162,42 @@ mod tests {
             "write outside root must be denied"
         );
         assert!(!outside.path().join("denied.txt").exists());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn workspace_write_allows_additional_read_file_without_unlocking_siblings() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let allowed_file = outside.path().join("allowed.txt");
+        let locked_file = outside.path().join("locked.txt");
+        std::fs::write(&allowed_file, "before\n").unwrap();
+        std::fs::write(&locked_file, "secret\n").unwrap();
+
+        let mut policy = SandboxPolicy::workspace_write(workspace.path());
+        policy.writable_roots.push(allowed_file.clone());
+
+        let write_allowed = run(
+            &policy,
+            workspace.path(),
+            &format!("echo after > {}", allowed_file.display()),
+        );
+        assert!(
+            write_allowed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&write_allowed.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&allowed_file).unwrap(), "after\n");
+
+        let write_locked = run(
+            &policy,
+            workspace.path(),
+            &format!("echo hacked > {}", locked_file.display()),
+        );
+        assert!(
+            !write_locked.status.success(),
+            "sibling outside file must stay locked"
+        );
+        assert_eq!(std::fs::read_to_string(&locked_file).unwrap(), "secret\n");
     }
 }

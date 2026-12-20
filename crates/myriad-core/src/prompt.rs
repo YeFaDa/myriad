@@ -13,6 +13,7 @@ Guidelines:
 - Verify changes by running real builds, tests, or checks with Bash; never claim a result without running it.
 - For authorized security analysis, trace real code paths and trust boundaries and ground every finding in observed file/line evidence.
 - Use Subagent for bounded parallel read-only exploration when you need isolated searches.
+- Put temporary scripts, probes, and intermediate outputs in the session scratch directory ($MYRIAD_SCRATCH_DIR under /tmp) rather than cluttering the workspace; Read, Glob, Grep, and Bash may inspect other directories, and any file or directory you have read/inspected becomes writable.
 - Keep responses concise, technical, and in the user's language.
 ";
 
@@ -87,6 +88,34 @@ impl Default for SystemPrompt {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Build the dynamic workspace / scratch context lines appended to the system
+/// prompt for the active session.
+pub fn workspace_context_lines(
+    cwd: &Path,
+    session_workspace: Option<&Path>,
+    scratch_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(ws) = session_workspace {
+        lines.push(format!("Workspace: {}", ws.display()));
+        if let Some(scratch) = scratch_dir
+            && scratch != ws
+        {
+            lines.push(format!(
+                "Scratch directory ($MYRIAD_SCRATCH_DIR): {} (place temporary scripts and intermediate files here, not in the workspace)",
+                scratch.display()
+            ));
+        }
+    } else {
+        lines.push(format!(
+            "Workspace: none (standalone session; temporary working directory: {}). You may Read, Glob, Grep, or inspect other directories by path (and write/edit files or directories you have read); keep temporary scripts and scratch files in {}.",
+            cwd.display(),
+            cwd.display()
+        ));
+    }
+    lines
 }
 
 /// A profile/role name must be a simple file stem: non-empty, with no path
@@ -443,5 +472,20 @@ mod tests {
         std::fs::write(sub.join("AGENTS.override.md"), "中文规则".repeat(20)).unwrap();
         let capped = discover_project_rules_in(Some(&global), &sub, 80).unwrap();
         assert!(capped.contains("[truncated to 32 KiB project rules budget]"));
+    }
+
+    #[test]
+    fn workspace_context_lines_cover_project_and_standalone() {
+        let project = PathBuf::from("/tmp/myriad-test-project");
+        let scratch = PathBuf::from("/tmp/myriad-scratch/sess-1");
+        let proj_lines = workspace_context_lines(&project, Some(&project), Some(&scratch));
+        assert!(proj_lines[0].contains("Workspace: /tmp/myriad-test-project"));
+        assert!(proj_lines[1].contains("$MYRIAD_SCRATCH_DIR"));
+
+        let standalone = PathBuf::from("/tmp/myriad-123");
+        let standalone_lines = workspace_context_lines(&standalone, None, Some(&standalone));
+        assert_eq!(standalone_lines.len(), 1);
+        assert!(standalone_lines[0].contains("standalone session"));
+        assert!(standalone_lines[0].contains("inspect other directories"));
     }
 }

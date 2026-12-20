@@ -48,10 +48,27 @@ impl Tool for Bash {
             .arg(command)
             .current_dir(ctx.root())
             .kill_on_drop(true);
-        if let Some(sandbox) = ctx.sandbox()
-            && let Err(error) = sandbox.apply_to(builder.as_std_mut())
-        {
-            return ToolResult::error(format!("sandbox setup failed: {error}"));
+        if let Some(scratch) = ctx.scratch_dir() {
+            let _ = std::fs::create_dir_all(scratch);
+            builder.env("MYRIAD_SCRATCH_DIR", scratch);
+        }
+        if let Some(sandbox) = ctx.sandbox() {
+            let mut effective = sandbox.clone();
+            if effective.mode == crate::sandbox::SandboxMode::WorkspaceWrite {
+                if let Some(scratch) = ctx.scratch_dir()
+                    && !effective.writable_roots.iter().any(|r| r == scratch)
+                {
+                    effective.writable_roots.push(scratch.to_path_buf());
+                }
+                for path in ctx.read_write_roots() {
+                    if !effective.writable_roots.iter().any(|r| r == &path) {
+                        effective.writable_roots.push(path);
+                    }
+                }
+            }
+            if let Err(error) = effective.apply_to(builder.as_std_mut()) {
+                return ToolResult::error(format!("sandbox setup failed: {error}"));
+            }
         }
         let child = builder.output();
 

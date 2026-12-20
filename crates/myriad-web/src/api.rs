@@ -443,17 +443,21 @@ fn render_agent_system_for_web(
     def: &AgentDef,
     workspace: &std::path::Path,
     session_workspace: Option<&std::path::Path>,
+    scratch_dir: Option<&std::path::Path>,
 ) -> String {
     let mut system = SystemPrompt::new().base(&def.prompt);
-    if let Some(ws) = session_workspace {
-        if let Some(rules) = discover_project_rules(ws) {
-            system = system.project_rules(rules);
-        }
-        system = system.dynamic(format!("Workspace: {}", ws.display()));
-    } else {
-        system = system.dynamic("Workspace: none (standalone session)".to_string());
+    if let Some(ws) = session_workspace
+        && let Some(rules) = discover_project_rules(ws)
+    {
+        system = system.project_rules(rules);
     }
-    let _ = workspace;
+    for line in myriad_core::prompt::workspace_context_lines(
+        workspace,
+        session_workspace,
+        scratch_dir,
+    ) {
+        system = system.dynamic(line);
+    }
     system.render()
 }
 
@@ -594,10 +598,22 @@ fn rebind_web_workspace(
         }
     }
     if let Some(def) = guard.agents.get(guard.active_agent) {
+        let scratch = orch
+            .agent()
+            .scratch_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| {
+                if myriad_core::agent::is_ephemeral_workspace(&guard.workspace) {
+                    guard.workspace.clone()
+                } else {
+                    myriad_core::agent::scratch_root_for(orch.agent().session_id())
+                }
+            });
         let sys = render_agent_system_for_web(
             def,
             &guard.workspace,
             guard.session_workspace.as_deref(),
+            Some(&scratch),
         );
         orch.agent_mut().set_system(sys);
     }
@@ -828,6 +844,7 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
             &def,
             &guard.workspace,
             guard.session_workspace.as_deref(),
+            orch.agent().scratch_dir(),
         );
         orch.agent_mut().set_system(sys);
         let agent_changed_name = Some(def.name.clone());
@@ -945,25 +962,35 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         .find(|m| m.id == config.model)
         .and_then(myriad_wire::ModelInfo::default_reasoning_effort)
         .or_else(|| myriad_wire::ModelInfo::new(&config.model).default_reasoning_effort());
-    options.system = match guard.session_workspace.as_deref() {
-        Some(ws) => SystemPrompt::new()
-            .dynamic(format!("Workspace: {}", ws.display()))
-            .render(),
-        None => SystemPrompt::new()
-            .dynamic("Workspace: none (standalone session)")
-            .render(),
-    };
     let session = guard
         .store
         .new_session_in(guard.session_workspace.as_deref())
         .unwrap_or_else(|_| SessionTree::in_memory());
-    let agent = Agent::new(
-        provider_arc,
-        tools,
-        ToolContext::new(&guard.workspace),
-        options,
-    )
-    .with_session(session);
+    let scratch_dir = if myriad_core::agent::is_ephemeral_workspace(&guard.workspace) {
+        guard.workspace.clone()
+    } else {
+        myriad_core::agent::scratch_root_for(session.id())
+    };
+    let mut sys = SystemPrompt::new();
+    if let Some(ws) = guard.session_workspace.as_deref()
+        && let Some(rules) = discover_project_rules(ws)
+    {
+        sys = sys.project_rules(rules);
+    }
+    for line in myriad_core::prompt::workspace_context_lines(
+        &guard.workspace,
+        guard.session_workspace.as_deref(),
+        Some(&scratch_dir),
+    ) {
+        sys = sys.dynamic(line);
+    }
+    options.system = sys.render();
+    let mut tool_ctx =
+        ToolContext::new(&guard.workspace).with_hooks(guard.config.hooks.hooks());
+    if let Ok(Some(policy)) = guard.config.sandbox.policy(&guard.workspace) {
+        tool_ctx = tool_ctx.with_sandbox(policy);
+    }
+    let agent = Agent::new(provider_arc, tools, tool_ctx, options).with_session(session);
     let mut orchestrator =
         Orchestrator::new(agent, Guardrails::default()).with_provider_name(provider.clone());
     guard.provider_config = Some(config.clone());
@@ -1847,8 +1874,18 @@ async fn session_resume(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
     {
         guard.active_agent = idx;
     }
+    let scratch = if myriad_core::agent::is_ephemeral_workspace(&guard.workspace) {
+        guard.workspace.clone()
+    } else {
+        myriad_core::agent::scratch_root_for(tree.id())
+    };
     let rendered_system = guard.agents.get(guard.active_agent).map(|def| {
-        render_agent_system_for_web(def, &guard.workspace, guard.session_workspace.as_deref())
+        render_agent_system_for_web(
+            def,
+            &guard.workspace,
+            guard.session_workspace.as_deref(),
+            Some(&scratch),
+        )
     });
     if let Some(sys) = rendered_system {
         orch.agent_mut().set_system(sys);

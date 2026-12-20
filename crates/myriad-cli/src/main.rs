@@ -48,7 +48,7 @@ myriad - native high-performance Coding & Cyber swarm agent
 Usage:
   myriad [--workspace <dir>] [--resume [id]] [--standalone]
                                           Launch the interactive TUI (auto-starts myriadd).
-                                          Defaults to the current directory, except home uses scratch.
+                                          Defaults to the current directory.
   myriad web [--workspace <dir>] [--port 4848] [--no-open] [--standalone]
                                           Launch the local Web Hub and open it in your browser.
                                           Web and REPL use scratch unless --workspace is specified.
@@ -152,8 +152,9 @@ async fn main() -> anyhow::Result<()> {
 
 /// Resolve the tool workspace and the workspace recorded in session metadata.
 ///
-/// TUI supplies the launch directory by default. Home and unscoped sessions
-/// run in scratch, without recording the transient path in metadata.
+/// TUI supplies the launch directory by default (including `~`, which is
+/// treated like any other workspace). Unscoped Web/REPL sessions run in a
+/// temporary `/tmp` scratch directory with `session_workspace = None`.
 fn resolve_workspace(
     explicit: Option<std::path::PathBuf>,
 ) -> (std::path::PathBuf, Option<std::path::PathBuf>) {
@@ -161,14 +162,7 @@ fn resolve_workspace(
         Some(path) => {
             let path = expand_home_path(path);
             let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-            let at_home = std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .is_some_and(|home| home.canonicalize().unwrap_or(home) == canonical);
-            if at_home {
-                (myriad_core::session::ephemeral_workspace(), None)
-            } else {
-                (canonical.clone(), Some(canonical))
-            }
+            (canonical.clone(), Some(canonical))
         }
         None => (myriad_core::session::ephemeral_workspace(), None),
     }
@@ -254,7 +248,23 @@ fn build_session(
     if let Some(rules) = discover_project_rules(cwd) {
         system_prompt = system_prompt.project_rules(rules);
     }
-    system_prompt = system_prompt.dynamic(format!("Workspace: {}", cwd.display()));
+    let session = store.new_session_in(session_workspace)?;
+    let session_path = session
+        .path()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let scratch_dir = if myriad_core::agent::is_ephemeral_workspace(cwd) {
+        cwd.to_path_buf()
+    } else {
+        myriad_core::agent::scratch_root_for(session.id())
+    };
+    for line in myriad_core::prompt::workspace_context_lines(
+        cwd,
+        session_workspace,
+        Some(&scratch_dir),
+    ) {
+        system_prompt = system_prompt.dynamic(line);
+    }
 
     let mut options = myriad_core::agent::AgentOptions::new(&model);
     options.memory = config.memory;
@@ -262,12 +272,6 @@ fn build_session(
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
     options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
-
-    let session = store.new_session_in(session_workspace)?;
-    let session_path = session
-        .path()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_default();
     // Seed the catalog (shared live catalog first, then on-disk cache) so
     // context-limit folding and effort ladders work from turn 1.
     let initial_catalog = {
@@ -434,7 +438,13 @@ fn orch_summary_label(orch: &Orchestrator) -> Option<String> {
     })
 }
 
-fn render_agent_system(agent_def: &AgentDef, config: &Config, cwd: &std::path::Path) -> String {
+fn render_agent_system(
+    agent_def: &AgentDef,
+    config: &Config,
+    cwd: &std::path::Path,
+    session_workspace: Option<&std::path::Path>,
+    scratch_dir: Option<&std::path::Path>,
+) -> String {
     let config_path = Config::default_path();
     let profile_dirs = vec![
         cwd.join("profiles"),
@@ -452,9 +462,10 @@ fn render_agent_system(agent_def: &AgentDef, config: &Config, cwd: &std::path::P
     if let Some(rules) = discover_project_rules(cwd) {
         system_prompt = system_prompt.project_rules(rules);
     }
-    system_prompt
-        .dynamic(format!("Workspace: {}", cwd.display()))
-        .render()
+    for line in myriad_core::prompt::workspace_context_lines(cwd, session_workspace, scratch_dir) {
+        system_prompt = system_prompt.dynamic(line);
+    }
+    system_prompt.render()
 }
 
 /// Owns the live session and turns submitted lines into UI events.
@@ -829,9 +840,19 @@ impl Driver {
             self.active_agent = idx;
         }
         let active_def = self.agents.get(self.active_agent).cloned();
-        let rendered_system = active_def
+        let scratch_dir = self
+            .session
             .as_ref()
-            .map(|def| render_agent_system(def, &self.config, &self.cwd));
+            .and_then(|(_, _, _, orch)| orch.agent().scratch_dir().map(std::path::Path::to_path_buf));
+        let rendered_system = active_def.as_ref().map(|def| {
+            render_agent_system(
+                def,
+                &self.config,
+                &self.cwd,
+                self.session_workspace.as_deref(),
+                scratch_dir.as_deref(),
+            )
+        });
 
         let cat_snap = {
             let live = self.catalog.lock().unwrap().clone();
@@ -898,7 +919,7 @@ impl Driver {
         register_project: bool,
         events: &UiEventSender,
     ) {
-        let next_bound = match target {
+        let (next_cwd, next_bound) = match target {
             Some(dir) => {
                 if !dir.is_dir() {
                     notice(
@@ -912,13 +933,10 @@ impl Driver {
                 if register_project {
                     let _ = self.projects.add(&canonical, None);
                 }
-                Some(canonical)
+                (canonical.clone(), Some(canonical))
             }
-            None => None,
+            None => (myriad_core::session::ephemeral_workspace(), None),
         };
-        let next_cwd = next_bound
-            .clone()
-            .unwrap_or_else(myriad_core::session::ephemeral_workspace);
         self.session_workspace = next_bound.clone();
         self.cwd = next_cwd.clone();
 
@@ -930,10 +948,22 @@ impl Driver {
             .position(|a| a.name.eq_ignore_ascii_case(&prev_agent))
             .unwrap_or(0);
         let active_agent = self.active_agent_name();
-        let active_sys = self
-            .agents
-            .get(self.active_agent)
-            .map(|def| render_agent_system(def, &self.config, &self.cwd));
+        let scratch_dir = self.session.as_ref().map(|(_, _, _, orch)| {
+            if myriad_core::agent::is_ephemeral_workspace(&self.cwd) {
+                self.cwd.clone()
+            } else {
+                myriad_core::agent::scratch_root_for(orch.agent().session_id())
+            }
+        });
+        let active_sys = self.agents.get(self.active_agent).map(|def| {
+            render_agent_system(
+                def,
+                &self.config,
+                &self.cwd,
+                self.session_workspace.as_deref(),
+                scratch_dir.as_deref(),
+            )
+        });
 
         let mut loaded_tree: Option<SessionTree> = None;
         if let Some((_, _, _, orch)) = self.session.as_mut() {
@@ -1138,8 +1168,18 @@ impl Driver {
                 }
             };
             self.active_agent = target_idx;
+            let scratch_dir = self
+                .session
+                .as_ref()
+                .and_then(|(_, _, _, orch)| orch.agent().scratch_dir().map(std::path::Path::to_path_buf));
             let def = &self.agents[target_idx];
-            let rendered = render_agent_system(def, &self.config, &self.cwd);
+            let rendered = render_agent_system(
+                def,
+                &self.config,
+                &self.cwd,
+                self.session_workspace.as_deref(),
+                scratch_dir.as_deref(),
+            );
             let names = self.agent_names();
             let active_agent_name = def.name.clone();
             if let Some((_, _, _, orch)) = self.session.as_mut() {
@@ -3337,7 +3377,23 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     if let Some(rules) = discover_project_rules(&cwd) {
         system_prompt = system_prompt.project_rules(rules);
     }
-    system_prompt = system_prompt.dynamic(format!("Workspace: {}", cwd.display()));
+    let session = store.new_session_in(session_workspace.as_deref())?;
+    let session_path = session
+        .path()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let scratch_dir = if myriad_core::agent::is_ephemeral_workspace(&cwd) {
+        cwd.clone()
+    } else {
+        myriad_core::agent::scratch_root_for(session.id())
+    };
+    for line in myriad_core::prompt::workspace_context_lines(
+        &cwd,
+        session_workspace.as_deref(),
+        Some(&scratch_dir),
+    ) {
+        system_prompt = system_prompt.dynamic(line);
+    }
 
     let mut options = myriad_core::agent::AgentOptions::new(&model);
     options.memory = config.memory;
@@ -3346,12 +3402,6 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
     options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
-
-    let session = store.new_session_in(session_workspace.as_deref())?;
-    let session_path = session
-        .path()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_default();
     let mut cached_catalog = provider_config.cached_models();
     let (provider, _, _) =
         provider_config.build_for_model(&model, &cached_catalog, resilience.clone())?;
@@ -3578,4 +3628,32 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_workspace;
+
+    #[test]
+    fn resolve_workspace_treats_home_like_any_workspace() {
+        let (ephemeral_cwd, ephemeral_ws) = resolve_workspace(None);
+        assert!(myriad_core::agent::is_ephemeral_workspace(&ephemeral_cwd));
+        assert!(ephemeral_ws.is_none());
+
+        let project = std::env::temp_dir().join(format!("myriad-cli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&project).unwrap();
+        let (proj_cwd, proj_ws) = resolve_workspace(Some(project.clone()));
+        let expected = project.canonicalize().unwrap();
+        assert_eq!(proj_cwd, expected);
+        assert_eq!(proj_ws.as_deref(), Some(expected.as_path()));
+        let _ = std::fs::remove_dir_all(&project);
+
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let home_path = std::path::PathBuf::from(home);
+            let canonical_home = home_path.canonicalize().unwrap_or(home_path);
+            let (home_cwd, home_ws) = resolve_workspace(Some(canonical_home.clone()));
+            assert_eq!(home_cwd, canonical_home);
+            assert_eq!(home_ws.as_deref(), Some(canonical_home.as_path()));
+        }
+    }
 }

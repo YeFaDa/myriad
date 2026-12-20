@@ -458,6 +458,7 @@ impl SwarmTool {
         slot: &ModelSlot,
         read_only: bool,
         sandbox: Option<SandboxPolicy>,
+        confine_reads: bool,
         max_rounds: Option<usize>,
         timeout_secs: u64,
     ) -> Agent {
@@ -482,7 +483,7 @@ impl SwarmTool {
 
         // Workers inherit the lead's sandbox policy: previously they got a
         // bare ToolContext, so a sandboxed lead spawned unsandboxed Bash.
-        let mut worker_ctx = ToolContext::new(work_dir);
+        let mut worker_ctx = ToolContext::new(work_dir).with_confined_reads(confine_reads);
         if let Some(sandbox) = sandbox {
             worker_ctx = worker_ctx.with_sandbox(sandbox);
         }
@@ -514,6 +515,7 @@ impl SwarmTool {
         slot: ModelSlot,
         read_only: bool,
         sandbox: Option<SandboxPolicy>,
+        confine_reads: bool,
         max_rounds: Option<usize>,
         timeout_secs: u64,
     ) -> ToolResult {
@@ -524,6 +526,7 @@ impl SwarmTool {
             &slot,
             read_only,
             sandbox,
+            confine_reads,
             max_rounds,
             timeout_secs,
         );
@@ -614,6 +617,7 @@ impl SwarmTool {
         role: Option<String>,
         slot: ModelSlot,
         sandbox: Option<SandboxPolicy>,
+        confine_reads: bool,
         max_rounds: Option<usize>,
         timeout_secs: u64,
     ) -> ToolResult {
@@ -666,7 +670,8 @@ impl SwarmTool {
                     let context_limit = slot.context_limit;
 
                     // Inherit the lead's sandbox policy (see build_worker_agent).
-                    let mut worker_ctx = ToolContext::new(&ctx.worktree.path);
+                    let mut worker_ctx =
+                        ToolContext::new(&ctx.worktree.path).with_confined_reads(confine_reads);
                     if let Some(sandbox) = sandbox {
                         worker_ctx = worker_ctx.with_sandbox(sandbox);
                     }
@@ -808,6 +813,7 @@ impl Tool for SwarmTool {
                 // Hard Plan-mode guardrail: force read-only in-place scouts.
                 let use_worktree = !in_plan_mode && requested_wt && self.is_git_repo();
                 let sandbox = ctx.sandbox().cloned();
+                let confine_reads = ctx.reads_confined();
                 if use_worktree {
                     self.spawn_worktree(
                         task_id.to_string(),
@@ -815,6 +821,7 @@ impl Tool for SwarmTool {
                         role,
                         slot,
                         sandbox,
+                        confine_reads,
                         max_rounds,
                         timeout_secs,
                     )
@@ -826,6 +833,7 @@ impl Tool for SwarmTool {
                         slot,
                         in_plan_mode,
                         sandbox,
+                        confine_reads,
                         max_rounds,
                         timeout_secs,
                     )
@@ -1393,6 +1401,7 @@ mod tests {
             &slot,
             false,
             None,
+            false,
             None,
             DEFAULT_WORKER_TIMEOUT_SECS,
         );

@@ -664,19 +664,28 @@ fn build_live_session(
     if let Some(rules) = discover_project_rules(workspace) {
         system = system.project_rules(rules);
     }
-    system = system.dynamic(format!("Workspace: {}", workspace.display()));
+    let scratch_dir = if myriad_core::agent::is_ephemeral_workspace(workspace) {
+        workspace.to_path_buf()
+    } else {
+        myriad_core::agent::scratch_root_for(tree.id())
+    };
+    for line in myriad_core::prompt::workspace_context_lines(
+        workspace,
+        meta.workspace.as_deref().map(Path::new),
+        Some(&scratch_dir),
+    ) {
+        system = system.dynamic(line);
+    }
 
     let mut options = AgentOptions::new(&model);
     options.memory = config.memory;
     options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
     options.system = system.render();
-    let agent = Agent::new(
-        Arc::clone(&provider),
-        tools,
-        ToolContext::new(workspace),
-        options,
-    )
-    .with_session(tree);
+    let mut ctx = ToolContext::new(workspace).with_hooks(config.hooks.hooks());
+    if let Some(policy) = config.sandbox.policy(workspace)? {
+        ctx = ctx.with_sandbox(policy);
+    }
+    let agent = Agent::new(Arc::clone(&provider), tools, ctx, options).with_session(tree);
 
     let mut orch = Orchestrator::new(agent, Guardrails::default())
         .with_enabled(meta.orch_enabled)

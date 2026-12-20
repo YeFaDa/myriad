@@ -23,7 +23,7 @@ impl Tool for Grep {
                 "type": "object",
                 "properties": {
                     "pattern": { "type": "string" },
-                    "path": { "type": "string", "description": "Directory or file to search (default: workspace root)." },
+                    "path": { "type": "string", "description": "Directory or file to search (relative to workspace, or an absolute/~ path; default: workspace root)." },
                     "glob": { "type": "string", "description": "Only search files matching this glob, e.g. `*.rs`." },
                     "case_sensitive": { "type": "boolean", "default": true },
                     "max_results": { "type": "integer", "default": 100 }
@@ -54,12 +54,17 @@ impl Tool for Grep {
             Err(error) => return ToolResult::error(format!("invalid regex: {error}")),
         };
         let base = match input.get("path").and_then(Value::as_str) {
-            Some(path) => match ctx.resolve(path) {
+            Some(path) => match ctx.resolve_read(path) {
                 Ok(path) => path,
                 Err(error) => return ToolResult::error(error.to_string()),
             },
             None => ctx.root().to_path_buf(),
         };
+        if base.is_dir() {
+            ctx.record_read_dir(&base);
+        } else if base.is_file() {
+            ctx.record_read_file(&base);
+        }
         let file_glob = match input.get("glob").and_then(Value::as_str) {
             Some(glob) => match globset::Glob::new(glob) {
                 Ok(glob) => Some(glob.compile_matcher()),

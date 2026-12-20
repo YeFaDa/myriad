@@ -16,17 +16,46 @@ fn new_session_id() -> String {
     format!("myriad-{stamp:x}-{seq:04x}")
 }
 
-/// Per-session artifact root for `session_id`. Ids are internal identifiers,
-/// but guard against path separators / dot segments so a malformed id can
-/// never address artifacts outside the artifacts directory.
-fn artifact_root_for(session_id: &str) -> std::path::PathBuf {
-    let base = crate::session::default_home().join("artifacts");
+fn safe_session_subdir(base: std::path::PathBuf, session_id: &str) -> std::path::PathBuf {
     let safe = !session_id.is_empty()
         && session_id != "."
         && session_id != ".."
         && !session_id.contains('/')
         && !session_id.contains('\\');
     if safe { base.join(session_id) } else { base }
+}
+
+/// Per-session artifact root for `session_id`. Ids are internal identifiers,
+/// but guard against path separators / dot segments so a malformed id can
+/// never address artifacts outside the artifacts directory.
+fn artifact_root_for(session_id: &str) -> std::path::PathBuf {
+    safe_session_subdir(crate::session::default_home().join("artifacts"), session_id)
+}
+
+/// Per-session `/tmp` scratch root for temporary scripts and intermediate files.
+pub fn scratch_root_for(session_id: &str) -> std::path::PathBuf {
+    safe_session_subdir(std::env::temp_dir().join("myriad-scratch"), session_id)
+}
+
+/// Whether `path` is a per-session ephemeral workspace created by
+/// [`crate::session::ephemeral_workspace`] under the system temp directory.
+pub fn is_ephemeral_workspace(path: &std::path::Path) -> bool {
+    let temp = std::env::temp_dir();
+    let canonical_temp = temp.canonicalize().unwrap_or(temp);
+    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canonical_path.starts_with(&canonical_temp)
+        && canonical_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("myriad-"))
+}
+
+fn resolve_scratch_dir(root: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+    if is_ephemeral_workspace(root) {
+        root.to_path_buf()
+    } else {
+        scratch_root_for(session_id)
+    }
 }
 
 use futures_util::StreamExt;
@@ -204,6 +233,8 @@ impl Agent {
         ctx.set_session_id(Some(session_id.clone()));
         ctx.set_model(Some(options.model.clone()));
         ctx.set_reasoning_effort(options.reasoning_effort.clone());
+        let scratch = resolve_scratch_dir(ctx.root(), &session_id);
+        ctx.set_scratch_dir(Some(scratch));
         ctx = ctx.with_artifact_root(artifacts.root().to_path_buf());
         Self {
             provider,
@@ -239,6 +270,8 @@ impl Agent {
         self.artifacts = ArtifactStore::new(root.clone());
         self.ctx.set_session_id(Some(self.session_id.clone()));
         self.ctx.set_artifact_root(Some(root));
+        let scratch = resolve_scratch_dir(self.ctx.root(), &self.session_id);
+        self.ctx.set_scratch_dir(Some(scratch));
     }
 
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
@@ -448,7 +481,13 @@ impl Agent {
     /// Rebind the agent's workspace root and project memory runtime.
     pub fn set_workspace(&mut self, root: impl Into<std::path::PathBuf>) {
         self.ctx.set_root(root);
+        let scratch = resolve_scratch_dir(self.ctx.root(), &self.session_id);
+        self.ctx.set_scratch_dir(Some(scratch));
         self.bind_memory();
+    }
+
+    pub fn scratch_dir(&self) -> Option<&std::path::Path> {
+        self.ctx.scratch_dir()
     }
 
     pub fn tools_mut(&mut self) -> &mut ToolRegistry {
@@ -551,6 +590,7 @@ impl Agent {
         } else {
             session.id().to_string()
         };
+        self.ctx.clear_read_access();
         self.sync_session_identity();
         self.compaction = session.saved_compaction().clone();
         self.session = session;
@@ -581,6 +621,7 @@ impl Agent {
 
     pub fn clear_history(&mut self) -> anyhow::Result<()> {
         self.last_revert = None;
+        self.ctx.clear_read_access();
         self.reset_compaction();
         self.session.clear()
     }

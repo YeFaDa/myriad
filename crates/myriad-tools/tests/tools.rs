@@ -139,8 +139,9 @@ async fn bash_reports_output_and_exit_code() {
 #[tokio::test]
 async fn read_rejects_escaping_path() {
     let (_dir, ctx, registry) = setup();
+    let confined = ctx.with_confined_reads(true);
     let result = registry
-        .execute(&ctx, "Read", json!({"path": "../outside.txt"}))
+        .execute(&confined, "Read", json!({"path": "../outside.txt"}))
         .await;
     assert!(result.is_error);
     assert!(result.content.contains("escapes"), "{}", result.content);
@@ -284,4 +285,95 @@ async fn web_tools_are_registered_and_validate_inputs() {
         .execute(&ctx, "web_search", json!({"query": "   "}))
         .await;
     assert!(search_err.is_error);
+}
+
+#[tokio::test]
+async fn read_glob_grep_allow_other_directories_while_write_stays_confined() {
+    let (_ws, ctx, registry) = setup();
+    let outside = tempfile::tempdir().unwrap();
+    let outside2 = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let notes_path = outside.path().join("notes.md");
+    let sibling_path = outside.path().join("sibling.txt");
+    std::fs::write(&notes_path, "alpha target\nbeta\n").unwrap();
+    std::fs::write(&sibling_path, "sibling\n").unwrap();
+
+    let ctx = ctx.with_scratch_dir(scratch.path());
+
+    // 1. Unread outside file cannot be written.
+    let unread_write = registry
+        .execute(
+            &ctx,
+            "Write",
+            json!({"path": &notes_path, "content": "nope"}),
+        )
+        .await;
+    assert!(unread_write.is_error);
+    assert!(unread_write.content.contains("escapes"), "{}", unread_write.content);
+
+    // 2. Reading notes.md unlocks editing/writing notes.md, without unlocking sibling.txt.
+    let read_res = registry
+        .execute(&ctx, "Read", json!({"path": &notes_path}))
+        .await;
+    assert!(!read_res.is_error, "{}", read_res.content);
+    assert!(read_res.content.contains("alpha target"));
+
+    let edit_res = registry
+        .execute(
+            &ctx,
+            "Edit",
+            json!({"path": &notes_path, "old_string": "alpha target", "new_string": "updated target"}),
+        )
+        .await;
+    assert!(!edit_res.is_error, "{}", edit_res.content);
+
+    let sibling_write = registry
+        .execute(
+            &ctx,
+            "Write",
+            json!({"path": &sibling_path, "content": "still locked"}),
+        )
+        .await;
+    assert!(sibling_write.is_error);
+    assert!(sibling_write.content.contains("escapes"), "{}", sibling_write.content);
+
+    // 3. Glob/Grep on outside unlocks writing inside that directory.
+    let glob_res = registry
+        .execute(&ctx, "Glob", json!({"pattern": "*.md", "path": outside.path()}))
+        .await;
+    assert!(!glob_res.is_error, "{}", glob_res.content);
+    assert!(glob_res.content.contains("notes.md"));
+
+    let grep_res = registry
+        .execute(&ctx, "Grep", json!({"pattern": "updated", "path": outside.path()}))
+        .await;
+    assert!(!grep_res.is_error, "{}", grep_res.content);
+    assert!(grep_res.content.contains("updated target"));
+
+    let new_file_write = registry
+        .execute(
+            &ctx,
+            "Write",
+            json!({"path": outside.path().join("new_file.txt"), "content": "ok\n"}),
+        )
+        .await;
+    assert!(!new_file_write.is_error, "{}", new_file_write.content);
+
+    // 4. Scratch dir is writable for temporary scripts/artifacts.
+    let scratch_script = scratch.path().join("probe.py");
+    let scratch_write = registry
+        .execute(&ctx, "Write", json!({"path": scratch_script, "content": "print(1)\n"}))
+        .await;
+    assert!(!scratch_write.is_error, "{}", scratch_write.content);
+
+    // 5. Another unread outside directory remains locked.
+    let outside_write = registry
+        .execute(
+            &ctx,
+            "Write",
+            json!({"path": outside2.path().join("blocked.txt"), "content": "nope"}),
+        )
+        .await;
+    assert!(outside_write.is_error);
+    assert!(outside_write.content.contains("escapes"), "{}", outside_write.content);
 }

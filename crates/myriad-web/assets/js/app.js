@@ -2760,9 +2760,10 @@ function scheduleMarkdown(block) {
   });
 }
 
-function insertThinkingNode(turnEl, node) {
-  const firstAnswer = turnEl.querySelector(':scope > .turn-block.md');
-  if (firstAnswer) turnEl.insertBefore(node, firstAnswer);
+function insertBeforeFinalAnswer(turnEl, node) {
+  const answers = $$(':scope > .turn-block.md', turnEl);
+  const lastAnswer = answers[answers.length - 1];
+  if (lastAnswer) turnEl.insertBefore(node, lastAnswer);
   else turnEl.append(node);
 }
 
@@ -2781,7 +2782,7 @@ function appendThinking(turn, delta) {
   clearTurnPending(turn);
   finalizeStreamingText(turn);
   let block = turn.thinking;
-  if (!block || block.done) {
+  if (!block || block.done || block.el !== turn.el.lastElementChild) {
     const pre = h('pre');
     const title = h('span', { class: 'thinking-title', text: 'Thinking…' });
     const preview = h('span', { class: 'thinking-preview' });
@@ -2794,7 +2795,7 @@ function appendThinking(turn, delta) {
     summary.addEventListener('click', () => {
       block.touched = true;
     });
-    insertThinkingNode(turn.el, details);
+    turn.el.append(details);
     const startedAt = Date.now();
     block = {
       el: details,
@@ -2828,16 +2829,21 @@ function appendThinking(turn, delta) {
   pinToBottom();
 }
 
-function appendThinkingRedacted(turn, label = 'Thought · summary omitted by provider') {
+function appendThinkingRedacted(turn, label = 'Thought · summary omitted by provider', { beforeAnswer = false } = {}) {
   clearTurnPending(turn);
   finalizeStreamingText(turn);
   finalizeThinkingBlock(turn.thinking);
-  if (turn.el.querySelector(':scope > .thinking.redacted')) return;
+  if (beforeAnswer) {
+    if (turn.el.querySelector(':scope > .thinking.redacted')) return;
+  } else if (turn.el.lastElementChild?.classList?.contains('redacted')) {
+    return;
+  }
   const el = h('div', { class: 'thinking redacted' }, [
     h('i', { class: 'thinking-dot static' }),
     h('span', { class: 'thinking-title', text: label }),
   ]);
-  insertThinkingNode(turn.el, el);
+  if (beforeAnswer) insertBeforeFinalAnswer(turn.el, el);
+  else turn.el.append(el);
   const block = { el, redacted: true, done: true };
   turn.thinkings.push(block);
   turn.thinking = block;
@@ -3028,6 +3034,7 @@ function finalizeTurn(turn, event) {
     appendThinkingRedacted(
       turn,
       `Thought · ${formatCount(reasoningTokens)} reasoning tokens (summary omitted by provider)`,
+      { beforeAnswer: true },
     );
   }
   const foot = [h('span', { text: `stop: ${event.stop_reason}` })];
@@ -3106,8 +3113,7 @@ function renderTranscript(items) {
     }
     if (item.type === 'thinking') {
       if (item.redacted || !item.text) {
-        insertThinkingNode(
-          turn,
+        turn.append(
           h('div', { class: 'thinking redacted' }, [
             h('i', { class: 'thinking-dot static' }),
             h('span', { class: 'thinking-title', text: 'Thought · summary omitted by provider' }),
@@ -3123,7 +3129,7 @@ function renderTranscript(items) {
           ]),
           h('pre', { text: item.text }),
         ]);
-        insertThinkingNode(turn, details);
+        turn.append(details);
       }
     } else if (item.type === 'assistant') {
       turn.append(h('div', { class: 'turn-block md', html: renderMarkdown(item.text) }));
