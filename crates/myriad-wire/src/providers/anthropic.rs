@@ -595,6 +595,7 @@ fn split_system_for_cache(system: &str) -> Value {
         "\n\n<orchestrator_",
         "\n\n<free_mode>",
         "\n\n<memory>",
+        "\n\n<routing>",
     ];
     let split_at = BOUNDARIES
         .iter()

@@ -6,6 +6,7 @@ pub mod edit;
 pub mod glob;
 pub mod grep;
 pub mod read;
+pub mod symbols;
 pub mod web_fetch;
 pub mod web_search;
 pub mod write;
@@ -21,6 +22,7 @@ pub fn core_tools() -> Vec<Box<dyn Tool>> {
         Box::new(apply_patch::ApplyPatch),
         Box::new(bash::Bash),
         Box::new(grep::Grep),
+        Box::new(symbols::Symbols),
         Box::new(glob::Glob),
         Box::new(web_search::WebSearch),
         Box::new(web_fetch::WebFetch),

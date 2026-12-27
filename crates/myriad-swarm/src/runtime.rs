@@ -1,7 +1,7 @@
 //! Swarm runtime: concurrent workers in isolated worktrees, wired to the
 //! mailbox (steer/kill) and the board, gated by the verifier before merge.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -111,7 +111,7 @@ pub struct SwarmRuntime {
     pool: WorktreePool,
     verifier: Verifier,
     workers: Mutex<HashMap<String, WorkerHandle>>,
-    finished: Arc<Mutex<HashSet<String>>>,
+    finished: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl SwarmRuntime {
@@ -123,7 +123,7 @@ impl SwarmRuntime {
             pool: WorktreePool::new(repo),
             verifier,
             workers: Mutex::new(HashMap::new()),
-            finished: Arc::new(Mutex::new(HashSet::new())),
+            finished: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -170,9 +170,7 @@ impl SwarmRuntime {
     {
         let worker_name = format!("worker-{task_id}");
         // Reserve the task (Running + deps-merged check) *before* creating
-        // the worktree: pool.create force-deletes any existing worktree for
-        // the branch, so creating first and failing the transition here
-        // would destroy a still-running worker's directory. On create
+        // the worktree to avoid duplicate workers. On create
         // failure, roll the reservation back to Failed so it stays visible.
         {
             let mut graph = self.graph.lock().unwrap();
@@ -230,13 +228,16 @@ impl SwarmRuntime {
                 log,
             })
             .await;
-            finished.lock().unwrap().insert(task_id_finished);
+            finished
+                .lock()
+                .unwrap()
+                .insert(task_id_finished, result.is_ok());
             result
         }))
     }
 
     pub fn worker_finished(&self, task_id: &str) -> bool {
-        self.finished.lock().unwrap().contains(task_id)
+        self.finished.lock().unwrap().contains_key(task_id)
     }
 
     /// Single-point steer of one running worker.
@@ -347,53 +348,132 @@ impl SwarmRuntime {
             .publish("worker.killed", Some(task_id), "kill requested");
     }
 
-    /// Verifier gate: real diff + checks, then commit, merge and reclaim.
+    /// Explicit recovery after restart. Never restart the worker command.
+    pub fn recover_candidate(&self, id: &str) -> anyhow::Result<()> {
+        let name = format!("worker-{id}");
+        let mut graph = self.graph();
+        let task = graph.get(id).context("unknown task")?;
+        anyhow::ensure!(
+            task.status == TaskStatus::Waiting && task.worker.as_ref() == Some(&name),
+            "not a suspended worker"
+        );
+        let wt = self.pool.recover(std::path::Path::new(
+            task.worktree.as_deref().context("missing worktree")?,
+        ))?;
+        let mut workers = self.workers.lock().unwrap();
+        anyhow::ensure!(!workers.contains_key(&name), "worker is still resident");
+        graph.transition(id, TaskStatus::Running)?;
+        workers.insert(
+            name,
+            WorkerHandle {
+                branch: wt.branch,
+                path: wt.path,
+                kill: watch::channel(false).0,
+                pause: watch::channel(true).0,
+                model: watch::channel(String::new()).0,
+                log: WorkerLog::default(),
+            },
+        );
+        self.finished.lock().unwrap().insert(id.to_string(), true);
+        self.board
+            .publish("worker.recovered", Some(id), "recovered for review only");
+        Ok(())
+    }
+
+    pub async fn check(
+        self: &Arc<Self>,
+        task: &str,
+        target: &str,
+        publish: bool,
+    ) -> anyhow::Result<VerificationReport> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Cancel(Arc<AtomicBool>);
+        impl Drop for Cancel {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release)
+            }
+        }
+        let guard = Cancel(Arc::new(AtomicBool::new(false)));
+        let flag = guard.0.clone();
+        let (runtime, id, target) = (self.clone(), task.to_owned(), target.to_owned());
+        tokio::task::spawn_blocking(move || runtime.integrate(&id, &target, publish, &flag)).await?
+    }
+
     pub fn verify_and_merge(
         &self,
         task_id: &str,
         target: &str,
     ) -> anyhow::Result<VerificationReport> {
-        let worker_name = format!("worker-{task_id}");
+        self.integrate(
+            task_id,
+            target,
+            true,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    fn integrate(
+        &self,
+        task_id: &str,
+        target: &str,
+        publish: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<VerificationReport> {
+        match self.finished.lock().unwrap().get(task_id) {
+            Some(true) => {}
+            Some(false) => anyhow::bail!("worker failed; inspect its worktree before retrying"),
+            None => anyhow::bail!("worker still running"),
+        }
+        let name = format!("worker-{task_id}");
         let handle = self
             .workers
             .lock()
             .unwrap()
-            .get(&worker_name)
+            .get(&name)
             .cloned()
-            .with_context(|| format!("no worker for task `{task_id}`"))?;
+            .context("unknown worker")?;
         let worktree = Worktree {
-            path: handle.path.clone(),
-            branch: handle.branch.clone(),
+            path: handle.path,
+            branch: handle.branch,
         };
-
-        self.graph
-            .lock()
-            .unwrap()
-            .transition(task_id, TaskStatus::Verifying)?;
-        let report = self.verifier.verify_worktree(&worktree.path);
-        if !report.passed() {
-            self.graph
-                .lock()
-                .unwrap()
-                .transition(task_id, TaskStatus::Failed)?;
-            self.board
-                .publish("verify.failed", Some(task_id), report.diff_stat.clone());
-            return Ok(report);
+        self.graph().transition(task_id, TaskStatus::Verifying)?;
+        let result = self
+            .pool
+            .integrate(&worktree, target, &self.verifier, cancel, publish);
+        let merged = publish && result.as_ref().is_ok_and(VerificationReport::passed);
+        self.graph().transition(
+            task_id,
+            if merged {
+                TaskStatus::Merged
+            } else if publish && result.as_ref().is_ok_and(|r| !r.passed()) {
+                TaskStatus::Failed
+            } else {
+                TaskStatus::Running
+            },
+        )?;
+        if merged {
+            if let Err(err) = self.pool.release(&worktree, false) {
+                self.board
+                    .publish("cleanup.failed", Some(task_id), err.to_string());
+            }
+            self.workers.lock().unwrap().remove(&name);
+            self.mailbox.unregister(&name);
         }
-
-        self.pool
-            .commit_all(&worktree, &format!("task {task_id}"))?;
-        self.pool.merge(&worktree, target)?;
-        self.pool.release(&worktree, true)?;
-        self.graph
-            .lock()
-            .unwrap()
-            .transition(task_id, TaskStatus::Merged)?;
-        self.workers.lock().unwrap().remove(&worker_name);
-        self.mailbox.unregister(&worker_name);
-        self.board
-            .publish("verify.merged", Some(task_id), report.diff_stat.clone());
-        Ok(report)
+        self.board.publish(
+            if merged {
+                "verify.merged"
+            } else if result.as_ref().is_ok_and(VerificationReport::passed) {
+                "verify.checked"
+            } else {
+                "verify.failed"
+            },
+            Some(task_id),
+            match &result {
+                Ok(r) => r.diff_stat.clone(),
+                Err(e) => e.to_string(),
+            },
+        );
+        result
     }
 }
 
@@ -423,6 +503,90 @@ mod tests {
         std::fs::write(dir.join("base.txt"), "base\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "base"]);
+    }
+
+    #[tokio::test]
+    async fn integration_checks_latest_tip_and_recovers_without_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        let make = || {
+            Arc::new(
+                SwarmRuntime::new(
+                    dir.path(),
+                    Verifier::new(vec![CheckSpec::new(
+                        "integration",
+                        "test ! -e a || test ! -e b",
+                    )]),
+                )
+                .unwrap(),
+            )
+        };
+        let runtime = make();
+        for id in ["a", "b"] {
+            runtime.add_task(id, id, vec![]);
+            runtime
+                .spawn_worker(id, &format!("worker/{id}"), None, move |ctx| async move {
+                    std::fs::write(ctx.worktree.path.join(id), "x")?;
+                    Ok(String::new())
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(runtime.check(id, "main", false).await.unwrap().passed());
+            assert!(!dir.path().join(id).exists());
+        }
+        let restored = make();
+        *restored.graph() = runtime.graph().clone();
+        drop(runtime);
+        for id in ["a", "b"] {
+            restored.graph().restore_status(id, TaskStatus::Waiting);
+            restored.recover_candidate(id).unwrap();
+        }
+        assert!(restored.check("a", "main", true).await.unwrap().passed());
+        assert!(!restored.check("b", "main", true).await.unwrap().passed());
+        assert!(!dir.path().join("b").exists());
+        assert!(restored.worker_diff("b").unwrap().contains("+x"));
+    }
+
+    #[tokio::test]
+    async fn worker_error_prevents_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        let runtime =
+            Arc::new(SwarmRuntime::new(dir.path(), Verifier::configured(dir.path())).unwrap());
+        runtime.add_task("failed", "failed", vec![]);
+        runtime
+            .spawn_worker("failed", "worker/failed", None, |ctx| async move {
+                std::fs::write(ctx.worktree.path.join("partial"), "partial")?;
+                anyhow::bail!("worker error")
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(runtime.check("failed", "main", true).await.is_err());
+        assert!(!dir.path().join("partial").exists());
+    }
+
+    #[tokio::test]
+    async fn untracked_whitespace_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        let runtime =
+            Arc::new(SwarmRuntime::new(dir.path(), Verifier::configured(dir.path())).unwrap());
+        runtime.add_task("bad", "bad", vec![]);
+        runtime
+            .spawn_worker("bad", "worker/bad", None, |ctx| async move {
+                std::fs::write(ctx.worktree.path.join("bad.rs"), "bad   \n")?;
+                Ok(String::new())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!runtime.check("bad", "main", true).await.unwrap().passed());
+        assert!(!dir.path().join("bad.rs").exists());
     }
 
     #[tokio::test]

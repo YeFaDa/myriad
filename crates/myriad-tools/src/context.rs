@@ -35,6 +35,7 @@ struct ReadAccess {
 /// Per-run context: workspace root plus checkpoint storage.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
+    pub budget: Arc<crate::budget::Budget>,
     root: PathBuf,
     checkpoints: CheckpointStore,
     hooks: Hooks,
@@ -84,6 +85,7 @@ impl ToolContext {
         let (progress_tx, progress_rx) = tokio::sync::mpsc::channel(64);
         drop(progress_rx);
         Self {
+            budget: Default::default(),
             root,
             checkpoints,
             hooks: Hooks::new(),
@@ -195,7 +197,12 @@ impl ToolContext {
                     replaced = true;
                 }
             }
-            if !replaced && !sandbox.writable_roots.iter().any(|entry| *entry == self.root) {
+            if !replaced
+                && !sandbox
+                    .writable_roots
+                    .iter()
+                    .any(|entry| *entry == self.root)
+            {
                 sandbox.writable_roots.push(self.root.clone());
             }
         }
@@ -441,9 +448,7 @@ impl ToolContext {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let lexical_ok = allowed_dirs
-            .iter()
-            .any(|root| normalized.starts_with(root))
+        let lexical_ok = allowed_dirs.iter().any(|root| normalized.starts_with(root))
             || access.files.contains(&normalized)
             || access.dirs.iter().any(|dir| normalized.starts_with(dir));
         if !lexical_ok {
@@ -616,8 +621,9 @@ mod tests {
 
     #[test]
     fn set_root_updates_workspace_write_sandbox_root() {
-        let mut ctx = ToolContext::new("/tmp/old_ws")
-            .with_sandbox(crate::sandbox::SandboxPolicy::workspace_write("/tmp/old_ws"));
+        let mut ctx = ToolContext::new("/tmp/old_ws").with_sandbox(
+            crate::sandbox::SandboxPolicy::workspace_write("/tmp/old_ws"),
+        );
         ctx.set_root("/tmp/new_ws");
         let sandbox = ctx.sandbox().unwrap();
         assert_eq!(sandbox.writable_roots, vec![PathBuf::from("/tmp/new_ws")]);

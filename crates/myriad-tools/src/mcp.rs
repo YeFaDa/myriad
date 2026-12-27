@@ -204,6 +204,9 @@ impl McpToolAdapter {
 
 #[async_trait::async_trait]
 impl Tool for McpToolAdapter {
+    fn deferred(&self) -> bool {
+        true
+    }
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.exposed_name.clone(),

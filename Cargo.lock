@@ -958,7 +958,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "fs2",
  "futures-util",
+ "libc",
  "myriad-core",
  "myriad-tools",
  "myriad-wire",
@@ -978,10 +980,12 @@ dependencies = [
  "globset",
  "ignore",
  "landlock",
+ "proc-macro2",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "tokio",
 ]

@@ -21,16 +21,18 @@
 
 ## 核心能力与内置工具
 
-- **9 个核心工作区工具**：
-  - 文件读写与检索：`Read`、`Grep`、`Glob`
+[自适应编排、共享预算、项目学习、候选比较与恢复指南](docs/runtime.md)
+
+- **10 个核心工作区工具**：
+  - 文件读写与检索：`Read`、`Grep`、`Glob`、`Symbols`（Rust 语法树）
   - 代码修改：`Edit`（精确上下文替换）、`Write`（新建/覆盖）、`apply_patch`（多文件原子补丁 + 四级模糊定位）
   - 命令执行：`Bash`（支持 Linux Landlock / macOS sandbox-exec 沙箱）
   - 联网检索与抓取：`web_search`（零配置 DuckDuckGo 回退，支持 `TAVILY_API_KEY` / `BRAVE_API_KEY` / `SEARXNG_URL`）、`web_fetch`（HTML 正文提取与大小上限保护）
 - **4 个编排与控制工具**：`Subagent`、`Swarm`、`enter_plan_mode`、`exit_plan_mode`
 - **扩展与可靠性**：
-  - **MCP & LSP 内核**：MCP 客户端/工具适配器与 LSP 诊断客户端已内置并覆盖协议测试；当前 live session 尚未从配置自动挂载 MCP，LSP 仍需显式注入 registry
+  - **MCP & LSP 内核**：MCP 客户端/工具适配器与 LSP 诊断客户端已内置并覆盖协议测试；会话可从配置挂载扩展，`ToolSearch` 按需加载 MCP 工具定义
   - **加密凭证 Vault**：AES-256-GCM 本地密文保存 API Key（`~/.config/myriad/credentials.enc`）
-  - **文件 Checkpoint 与上下文折叠**：每次写操作前自动保存快照；支持 LSM 式可逆分层 Compaction（`fold` / `unfold` / `search`）
+  - **文件 Checkpoint 与上下文折叠**：每次写操作前自动保存快照；支持 LSM 式可逆分层 Compaction（`fold` / `unfold` / `search` / `pin` / `unpin`）
   - **层级规则与自定义 Agent**：自动发现 `~/.config/myriad/AGENTS.md` 到项目目录的层级 `AGENTS.md` / `AGENTS.override.md`，以及 `.myriad/agents/*.md`
 
 ---
@@ -101,7 +103,7 @@ myriad-wire → myriad-tools → myriad-core → myriad-swarm → myriad-daemon 
 | Crate | 职责 |
 | :--- | :--- |
 | `myriad-wire` | 多协议 LLM 流式客户端（OpenAI Chat/Responses、Anthropic Messages、Google Gemini GenerateContent）、动态 `/models` 路由、Token Bucket 限流与预算熔断 |
-| `myriad-tools` | 9 个核心工具、Checkpoint、Linux Landlock 沙箱、Hooks、MCP 与 LSP 客户端 |
+| `myriad-tools` | 10 个核心工具、Checkpoint、Linux Landlock 沙箱、Hooks、MCP 与 LSP 客户端 |
 | `myriad-core` | Agent Turn Loop、`TurnEvent` 事件流、双模 Orchestrator、JSONL 分支会话树、可逆 Compaction、Vault 与提示词组装 |
 | `myriad-swarm` | Task DAG、Mailbox/Board 游标增量、Git Worktree 池、Verifier 门禁、`Hunt → Refute → Verify` 审计模板与 Playbook |
 | `myriad-daemon` | `myriadd` 常驻守护进程、Unix Socket JSON-RPC 2.0、SQLite 持久化 |

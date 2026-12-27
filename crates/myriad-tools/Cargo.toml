@@ -16,6 +16,8 @@ reqwest.workspace = true
 ignore.workspace = true
 globset.workspace = true
 regex = "1"
+syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 anyhow.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

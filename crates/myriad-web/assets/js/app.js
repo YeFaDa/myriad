@@ -2400,6 +2400,22 @@ function renderContextPane() {
         stat(`${Math.max(saved, 0)}%`, 'saved'),
       ]),
       h('form', {
+        class: 'field-row',
+        onsubmit: (event) => {
+          event.preventDefault();
+          setPin(Number(event.currentTarget.elements.index.value), true);
+        },
+      }, [
+        h('input', { name: 'index', type: 'number', min: '0', required: true,
+          max: String(Math.max(0, (compaction.visible_messages ?? 1) - 1)),
+          placeholder: 'Visible index (0-based)', 'aria-label': 'Visible message index' }),
+        h('button', { class: 'btn small', type: 'submit', text: 'Pin message',
+          disabled: !compaction.visible_messages }),
+      ]),
+      ...(compaction.pinned || []).map((index) =>
+        h('button', { class: 'btn small', text: `Unpin message ${index}`,
+          onclick: () => setPin(index, false) })),
+      h('form', {
         class: 'stack',
         onsubmit: (event) => {
           event.preventDefault();
@@ -3879,6 +3895,15 @@ async function compactOldest() {
   if (total < 2) return toast('Nothing to fold yet', 'info');
   const end = Math.max(Math.floor(total / 2) - 1, 0);
   return foldRange(0, end, `Folded the first ${end + 1} messages from the hub`);
+}
+
+async function setPin(index, enabled) {
+  try {
+    await api.pin(index, enabled);
+    await refreshOptimize();
+  } catch (error) {
+    reportError(error);
+  }
 }
 
 async function foldRange(start, end, summary) {

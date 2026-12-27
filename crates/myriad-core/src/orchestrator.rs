@@ -301,6 +301,7 @@ impl Default for Guardrails {
             read_only_tools: vec![
                 "Read".into(),
                 "Grep".into(),
+                "Symbols".into(),
                 "Glob".into(),
                 "web_search".into(),
                 "web_fetch".into(),
@@ -338,6 +339,7 @@ fn is_interrupted_tool_result(result: &myriad_tools::registry::ToolResult) -> bo
 
 /// Drives an [`Agent`] through normal single-model mode or Plan <-> Execute dual-model phases.
 pub struct Orchestrator {
+    restore_slot: Option<ModelSlot>,
     agent: Agent,
     enabled: bool,
     mode: Mode,
@@ -365,6 +367,7 @@ impl Orchestrator {
             .with_effort(agent.reasoning_effort().map(str::to_string));
         let active_slot = Arc::new(RwLock::new(slot.clone()));
         let mut orchestrator = Self {
+            restore_slot: None,
             agent,
             enabled: true,
             mode: Mode::Execute,
@@ -708,6 +711,7 @@ impl Orchestrator {
                     "Bash",
                     "Read",
                     "Grep",
+                    "Symbols",
                     "Glob",
                     "Edit",
                     "Write",
@@ -991,9 +995,112 @@ impl Orchestrator {
         self.set_mode(Mode::Execute);
     }
 
-    /// Ensure every new user message in `/orch` mode starts on the Planner model,
-    /// clearing any stale `<plan_review>` except an immediate post-interrupt review.
+    pub const MAX_HANDOFFS: usize = 2;
+
+    pub fn continuation(
+        &mut self,
+        round: usize,
+        error: Option<&OrchestratorError>,
+    ) -> Option<(Mode, &'static str)> {
+        if !self.enabled || round >= Self::MAX_HANDOFFS {
+            return None;
+        }
+        match error {
+            Some(OrchestratorError::StepLimit { .. } | OrchestratorError::FailureLimit { .. }) => {
+                Some((
+                    self.mode,
+                    concat!(
+                        "Review the guardrail pause above, inspect what was completed, and either ",
+                        "hand off a corrected continuation plan via `exit_plan_mode` or report the block to the user."
+                    ),
+                ))
+            }
+            Some(_) => None,
+            None => {
+                let mode = self.take_last_handoff()?;
+                let prompt = match mode {
+                    Mode::Execute => {
+                        "Plan approved. Execute the plan in order and verify each check."
+                    }
+                    Mode::Plan => {
+                        "Review the execution report above and provide an updated continuation plan or final answer."
+                    }
+                };
+                Some((mode, prompt))
+            }
+        }
+    }
+
+    /// Driver for non-interactive clients. Streaming clients use the same
+    /// continuation policy but refresh UI state between handoffs.
+    pub async fn run_goal(
+        &mut self,
+        input: &str,
+        mut emit: impl FnMut(AgentEvent),
+    ) -> Result<TurnOutcome, OrchestratorError> {
+        self.begin_goal(input);
+        let mut prompt = input;
+        let mut total = myriad_wire::Usage::default();
+        let mut elapsed = 0u64;
+        let mut round = 0;
+        loop {
+            let mut outcome = self.turn(prompt, &mut emit).await;
+            if let Ok(out) = &mut outcome {
+                total.input_tokens += out.usage.input_tokens;
+                total.output_tokens += out.usage.output_tokens;
+                total.cache_read_tokens += out.usage.cache_read_tokens;
+                total.cache_write_tokens += out.usage.cache_write_tokens;
+                total.reasoning_tokens += out.usage.reasoning_tokens;
+                elapsed = elapsed.saturating_add(out.elapsed_ms);
+                out.elapsed_ms = elapsed;
+                out.usage = total.clone();
+                if is_interrupted_outcome(out) {
+                    self.on_user_interrupt();
+                    return outcome;
+                }
+            }
+            if let Some((_, next)) = self.continuation(round, outcome.as_ref().err()) {
+                prompt = next;
+                round += 1;
+            } else {
+                self.finish_user_turn();
+                return outcome;
+            }
+        }
+    }
+
+    pub fn begin_goal(&mut self, goal: &str) {
+        self.begin_routed(goal, std::env::var("MYRIAD_ADAPTIVE").as_deref() == Ok("1"));
+    }
+
+    fn begin_routed(&mut self, goal: &str, adaptive: bool) {
+        if adaptive
+            && !self.enabled
+            && !self.free_mode
+            && self.mode == Mode::Execute
+            && !goal.trim_start().starts_with('/')
+        {
+            let route = crate::routing::Strategy::choose(goal, self.agent.prefer_serial());
+            self.agent.route = Some(route);
+            if route.plans() {
+                self.restore_slot = Some(self.active_slot.read().unwrap().clone());
+                self.set_enabled(true);
+            }
+        }
+        self.begin_user_turn();
+    }
+
+    fn end_route(&mut self) {
+        self.agent.route = None;
+        if let Some(slot) = self.restore_slot.take() {
+            self.mode = Mode::Execute;
+            self.set_enabled(false);
+            self.set_active_slot(slot);
+        }
+    }
+
     pub fn begin_user_turn(&mut self) {
+        self.agent.set_budget(Default::default());
         if !self.enabled {
             return;
         }
@@ -1010,6 +1117,7 @@ impl Orchestrator {
 
     /// Immediately return to Planner when the user interrupts an in-flight turn.
     pub fn on_user_interrupt(&mut self) {
+        self.end_route();
         if !self.enabled {
             return;
         }
@@ -1025,6 +1133,7 @@ impl Orchestrator {
     /// Return idle `/orch` state back to Planner after execution completes so
     /// subsequent messages never land on the cheaper Executor model.
     pub fn finish_user_turn(&mut self) {
+        self.end_route();
         if self.enabled && self.mode == Mode::Execute {
             self.mode = Mode::Plan;
             self.apply_mode();
@@ -1114,6 +1223,27 @@ mod tests {
             AgentOptions::new("test-model"),
         );
         Orchestrator::new(agent, guardrails)
+    }
+
+    #[test]
+    fn adaptive_scope_restores_slot_and_respects_explicit_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut orch = orchestrator_with(
+            Arc::new(ScriptedProvider::new("test", vec![])),
+            dir.path(),
+            Guardrails::default(),
+        )
+        .with_enabled(false);
+        orch.begin_routed("并行重构", true);
+        assert!(orch.is_enabled());
+        assert_eq!(orch.mode(), Mode::Plan);
+        orch.finish_user_turn();
+        assert!(!orch.is_enabled());
+        assert_eq!(orch.mode(), Mode::Execute);
+        orch.set_mode(Mode::Plan);
+        orch.begin_routed("重构", true);
+        assert!(!orch.is_enabled());
+        assert!(orch.plan_mode_flag().load(Ordering::SeqCst));
     }
 
     fn tool_round(id: &str, name: &str, args: &str) -> Vec<StreamEvent> {
@@ -1402,7 +1532,10 @@ mod tests {
         let loaded = SavedOrchConfig::load(&path);
         assert_eq!(loaded, auto_cfg);
         assert_eq!(
-            loaded.model.as_ref().and_then(|m| m.reasoning_effort.as_deref()),
+            loaded
+                .model
+                .as_ref()
+                .and_then(|m| m.reasoning_effort.as_deref()),
             None
         );
 

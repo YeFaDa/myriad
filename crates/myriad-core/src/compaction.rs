@@ -27,6 +27,8 @@ pub struct FoldedRange {
 /// Summary of current context compaction state (`acp_status`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionStatus {
+    #[serde(default)]
+    pub pinned: Vec<usize>,
     pub total_messages: usize,
     pub visible_messages: usize,
     pub active_folds: usize,
@@ -45,6 +47,8 @@ pub struct SearchHit {
 /// Tracks reversible folded ranges for one conversation branch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionIndex {
+    #[serde(default)]
+    pins: std::collections::BTreeSet<usize>,
     folds: Vec<FoldedRange>,
     next_seq: u64,
     /// Projected byte watermark at the last soft-growth fold. This lets long
@@ -57,6 +61,22 @@ pub struct CompactionIndex {
 impl CompactionIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn pin(&mut self, len: usize, index: usize, enabled: bool) -> anyhow::Result<()> {
+        let raw = self
+            .projected_to_raw(len, index)
+            .ok_or_else(|| anyhow::anyhow!("invalid projected index"))?;
+        anyhow::ensure!(
+            !self.folds.iter().any(|f| f.active && f.start == raw),
+            "unfold marker first"
+        );
+        if enabled {
+            self.pins.insert(raw);
+        } else {
+            self.pins.remove(&raw);
+        }
+        Ok(())
     }
 
     pub fn folds(&self) -> &[FoldedRange] {
@@ -81,6 +101,10 @@ impl CompactionIndex {
             !messages.is_empty() && start <= end && end < messages.len(),
             "invalid fold range {start}..={end} for {} messages",
             messages.len()
+        );
+        anyhow::ensure!(
+            self.pins.range(start..=end).next().is_none(),
+            "range contains pinned messages"
         );
         validate_atomic_tool_pairs(messages, start, end)?;
 
@@ -265,6 +289,45 @@ impl CompactionIndex {
             if end == 0 {
                 continue;
             }
+            if !self.pins.is_empty() {
+                // Select the largest unpinned gap, keeping tool pairs intact.
+                let mut start = 0;
+                let mut best = None;
+                for stop in self
+                    .pins
+                    .range(..=end)
+                    .copied()
+                    .chain(std::iter::once(end + 1))
+                {
+                    let mut until = stop;
+                    if start < until && is_tool_result_turn(&messages[start]) {
+                        start += 1;
+                    }
+                    if start < until && has_tool_call(&messages[until - 1]) {
+                        until -= 1;
+                    }
+                    if until > start + 1
+                        && !self
+                            .folds
+                            .iter()
+                            .any(|f| f.active && f.start <= start && f.end >= until - 1)
+                    {
+                        let size = range_projected_bytes(&self.folds, messages, start, until - 1);
+                        best = best.max(Some((size, start, until - 1)));
+                    }
+                    start = stop + 1;
+                }
+                if let Some((size, a, b)) = best {
+                    let summary: String =
+                        summarize_range(messages, a, b).chars().take(3000).collect();
+                    if summary.len() + 64 < size
+                        && let Ok(id) = self.fold(messages, a, b, summary)
+                    {
+                        return Some(id);
+                    }
+                }
+                continue;
+            }
             // Amortize prefix rewrites: extending an existing [0, covered)
             // fold changes the first projected message (new id + summary),
             // which busts the provider prompt cache. Only pay that when the
@@ -371,6 +434,11 @@ impl CompactionIndex {
         let projected_bytes: usize = projected.iter().map(message_bytes).sum();
         let active_folds = self.folds.iter().filter(|f| f.active).count();
         CompactionStatus {
+            pinned: self
+                .pins
+                .iter()
+                .filter_map(|&raw| self.raw_to_projected(messages.len(), raw))
+                .collect(),
             total_messages: messages.len(),
             visible_messages: projected.len(),
             active_folds,
@@ -610,6 +678,39 @@ fn message_bytes(message: &Message) -> usize {
 /// Bytes the provider receives for an already-projected history.
 fn projected_bytes_of(projected: &[Message]) -> usize {
     projected.iter().map(message_bytes).sum()
+}
+
+/// Currently-projected bytes contributed by raw range `start..=end`, counting
+/// any active fold inside it at its marker size rather than raw original size.
+fn range_projected_bytes(
+    folds: &[FoldedRange],
+    messages: &[Message],
+    start: usize,
+    end: usize,
+) -> usize {
+    let mut active: Vec<&FoldedRange> = folds
+        .iter()
+        .filter(|f| f.active && f.start >= start && f.end <= end)
+        .collect();
+    active.sort_by_key(|f| f.start);
+    let mut total = 0usize;
+    let mut cursor = start;
+    for fold in active {
+        if fold.start < cursor {
+            continue;
+        }
+        total += projected_bytes_of(&messages[cursor..fold.start]);
+        total += format!(
+            "[folded:{} L{} msgs {}..={}] {}",
+            fold.id, fold.level, fold.start, fold.end, fold.summary
+        )
+        .len();
+        cursor = fold.end + 1;
+    }
+    if cursor <= end {
+        total += projected_bytes_of(&messages[cursor..=end]);
+    }
+    total
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -936,4 +1037,18 @@ mod tests {
         assert_eq!(outer_fold.level, 2);
         assert_eq!(index.status(&msgs).active_folds, 1);
     }
+}
+
+#[test]
+fn pinned_survives_pressure_and_reload() {
+    let history = vec![Message::user("x".repeat(4000)); 15];
+    let mut index = CompactionIndex::new();
+    index.pin(history.len(), 0, true).unwrap();
+    let mut index: CompactionIndex =
+        serde_json::from_str(&serde_json::to_string(&index).unwrap()).unwrap();
+    assert!(index.auto_fold(&history, Some(1000)).is_some());
+    assert_eq!(index.project(&history)[0], history[0]);
+    assert!(index.fold(&history, 0, 0, "hidden").is_err());
+    index.pin(history.len(), 0, false).unwrap();
+    index.fold(&history, 0, 0, "hidden").unwrap();
 }

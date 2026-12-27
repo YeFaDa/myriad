@@ -14,6 +14,7 @@ pub mod optimizer;
 pub mod orchestrator;
 pub mod project;
 pub mod prompt;
+pub mod routing;
 pub mod session;
 pub mod session_builder;
 pub mod skills;

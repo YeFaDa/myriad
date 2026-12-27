@@ -239,78 +239,60 @@ async fn serve(stream: UnixStream, state: Arc<DaemonState>) -> anyhow::Result<()
                 writer.write_all(ack.to_string().as_bytes()).await?;
                 writer.write_all(b"\n").await?;
 
-                let mut last_seq: Option<usize> = None;
-                let mut finished = false;
-                for (seq, ev) in backlog {
-                    last_seq = Some(seq);
-                    finished = matches!(ev, TurnEvent::Done { .. } | TurnEvent::Error { .. });
-                    let frame = json!({
-                        "jsonrpc": "2.0",
-                        "method": "session.event",
-                        "params": { "session_id": sid, "seq": seq, "event": ev }
-                    });
-                    writer.write_all(frame.to_string().as_bytes()).await?;
-                    writer.write_all(b"\n").await?;
-                }
-                writer.flush().await?;
-
-                if !finished {
-                    let mut busy_now = busy;
-                    loop {
+                let mut next = since;
+                let mut pending = std::collections::VecDeque::from(backlog);
+                let mut running = busy;
+                loop {
+                    let item = if let Some(item) = pending.pop_front() {
+                        Ok(item)
+                    } else if running {
+                        rx.recv().await
+                    } else {
                         match rx.try_recv() {
-                            Ok((seq, ev)) => {
-                                if last_seq.is_some_and(|prev| seq <= prev) {
-                                    continue;
-                                }
-                                last_seq = Some(seq);
-                                finished =
-                                    matches!(ev, TurnEvent::Done { .. } | TurnEvent::Error { .. });
-                                let frame = json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "session.event",
-                                    "params": { "session_id": sid, "seq": seq, "event": ev }
-                                });
-                                writer.write_all(frame.to_string().as_bytes()).await?;
-                                writer.write_all(b"\n").await?;
-                                writer.flush().await?;
-                                if finished {
-                                    break;
-                                }
+                            Ok(item) => Ok(item),
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n))
                             }
-                            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                                if !busy_now {
-                                    break;
-                                }
-                                match rx.recv().await {
-                                    Ok((seq, ev)) => {
-                                        if last_seq.is_some_and(|prev| seq <= prev) {
-                                            continue;
-                                        }
-                                        last_seq = Some(seq);
-                                        finished = matches!(
-                                            ev,
-                                            TurnEvent::Done { .. } | TurnEvent::Error { .. }
-                                        );
-                                        let frame = json!({
-                                            "jsonrpc": "2.0",
-                                            "method": "session.event",
-                                            "params": { "session_id": sid, "seq": seq, "event": ev }
-                                        });
-                                        writer.write_all(frame.to_string().as_bytes()).await?;
-                                        writer.write_all(b"\n").await?;
-                                        writer.flush().await?;
-                                        if finished {
-                                            break;
-                                        }
-                                    }
-                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                }
-                                busy_now = state.session_manager().is_busy(&sid).await;
-                            }
-                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                            Err(_) => break,
                         }
+                    };
+                    let (seq, ev) = match item {
+                        Ok(item) => item,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let Some((batch, receiver, active)) = state
+                                .session_manager()
+                                .subscribe(&sid, next, workspace)
+                                .await
+                            else {
+                                break;
+                            };
+                            pending = batch.into();
+                            rx = receiver;
+                            running = active;
+                            continue;
+                        }
+                    };
+                    if seq < next {
+                        continue;
+                    }
+                    let gap = seq > next;
+                    let ev = if gap {
+                        TurnEvent::Error {
+                            message: format!(
+                                "event history expired at {next}, reload session snapshot"
+                            ),
+                        }
+                    } else {
+                        ev
+                    };
+                    let finished = matches!(ev, TurnEvent::Done { .. } | TurnEvent::Error { .. });
+                    let frame = json!({"jsonrpc":"2.0","method":"session.event","params":{"session_id":sid,"seq":seq,"event":ev,"snapshot_required":gap}});
+                    writer.write_all(format!("{frame}\n").as_bytes()).await?;
+                    writer.flush().await?;
+                    next = seq + 1;
+                    if gap || (finished && pending.is_empty()) {
+                        break;
                     }
                 }
             } else {
@@ -326,7 +308,16 @@ async fn serve(stream: UnixStream, state: Arc<DaemonState>) -> anyhow::Result<()
             continue;
         }
 
-        if let Some(response) = state.handle_line_async(&line).await {
+        let response = if serde_json::from_str::<Value>(&line)
+            .ok()
+            .is_some_and(|r| r["method"] == "swarm.verify")
+        {
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || state.handle_line(&line)).await?
+        } else {
+            state.handle_line_async(&line).await
+        };
+        if let Some(response) = response {
             writer.write_all(response.as_bytes()).await?;
             writer.write_all(b"\n").await?;
             writer.flush().await?;

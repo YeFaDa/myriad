@@ -1,4 +1,5 @@
 //! The single-agent turn loop.
+mod catalog;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -187,6 +188,7 @@ struct UndoSnapshot {
 /// A conversational agent bound to one provider, tool set and workspace.
 pub struct Agent {
     provider: Arc<dyn Provider>,
+    discovered: Vec<String>,
     tools: ToolRegistry,
     ctx: ToolContext,
     options: AgentOptions,
@@ -195,6 +197,7 @@ pub struct Agent {
     artifacts: ArtifactStore,
     allowlist: Option<Vec<String>>,
     denylist: Option<Vec<String>>,
+    pub(crate) route: Option<crate::routing::Strategy>,
     turn_suffix: Option<String>,
     last_revert: Option<UndoSnapshot>,
     /// Monotonic interrupt signal shared with the frontend (TUI/CLI driver).
@@ -242,6 +245,7 @@ impl Agent {
         ctx.set_scratch_dir(Some(scratch));
         ctx = ctx.with_artifact_root(artifacts.root().to_path_buf());
         Self {
+            discovered: Default::default(),
             provider,
             tools,
             ctx,
@@ -251,6 +255,7 @@ impl Agent {
             artifacts,
             allowlist: None,
             denylist: None,
+            route: None,
             turn_suffix: None,
             last_revert: None,
             cancel: None,
@@ -259,6 +264,26 @@ impl Agent {
             context_limit: None,
             effort_levels: None,
         }
+    }
+
+    pub(crate) fn prefer_serial(&self) -> bool {
+        std::env::var("MYRIAD_LEARN").as_deref() == Ok("1")
+            && self
+                .memory
+                .as_ref()
+                .is_some_and(|memory| memory.prefer_serial())
+    }
+
+    pub fn inherit_worker_policy(&mut self, parent: &ToolContext) {
+        self.ctx.budget = parent.budget.clone();
+        self.ctx = self.ctx.clone().with_hooks(parent.hooks().clone());
+        if let Some(policy) = parent.approval() {
+            self.ctx = self.ctx.clone().with_approval(policy.clone());
+        }
+    }
+
+    pub fn set_budget(&mut self, budget: Arc<myriad_tools::budget::Budget>) {
+        self.ctx.budget = budget;
     }
 
     pub fn session_id(&self) -> &str {
@@ -271,6 +296,7 @@ impl Agent {
     /// `clear_history`) must funnel through here; a stale context id makes
     /// subagent ownership checks and artifact isolation lie.
     fn sync_session_identity(&mut self) {
+        self.discovered.clear();
         let root = artifact_root_for(&self.session_id);
         self.artifacts = ArtifactStore::new(root.clone());
         self.ctx.set_session_id(Some(self.session_id.clone()));
@@ -337,78 +363,6 @@ impl Agent {
 
     pub fn persist_compaction(&mut self) -> anyhow::Result<()> {
         self.session.save_compaction(&self.compaction)
-    }
-
-    /// Execute a model-driven context-management tool against the live
-    /// compaction index and the active branch history.
-    fn handle_context_tool(&mut self, arguments: &serde_json::Value) -> LocalToolResult {
-        let history = self.session.active_history();
-        match arguments.get("action").and_then(serde_json::Value::as_str) {
-            Some("fold") => {
-                let start = arguments.get("start").and_then(serde_json::Value::as_u64);
-                let end = arguments.get("end").and_then(serde_json::Value::as_u64);
-                let summary = arguments.get("summary").and_then(serde_json::Value::as_str);
-                match (start, end, summary) {
-                    (Some(s), Some(e), Some(sum)) => {
-                        // The model sees the projected history (folded ranges
-                        // compressed to one marker), so its indices are
-                        // projected indices and must be translated to raw
-                        // history indices before folding.
-                        match self.compaction.projected_range_to_raw(
-                            history.len(),
-                            s as usize,
-                            e as usize,
-                        ) {
-                            Some((raw_start, raw_end)) => {
-                                match self.compaction.fold(&history, raw_start, raw_end, sum) {
-                                    Ok(id) => LocalToolResult::ok(format!(
-                                        "folded projected messages {s}..={e} (raw {raw_start}..={raw_end}) as {id}"
-                                    )),
-                                    Err(error) => LocalToolResult::error(error.to_string()),
-                                }
-                            }
-                            None => LocalToolResult::error(format!(
-                                "context fold indices {s}..={e} are out of range for the {} visible messages",
-                                self.compaction.project(&history).len()
-                            )),
-                        }
-                    }
-                    _ => LocalToolResult::error("context fold requires start, end and summary"),
-                }
-            }
-            Some("unfold") => match arguments.get("fold_id").and_then(serde_json::Value::as_str) {
-                Some(id) => match self.compaction.unfold(id) {
-                    Ok(()) => LocalToolResult::ok(format!("unfolded {id}")),
-                    Err(error) => LocalToolResult::error(error.to_string()),
-                },
-                None => LocalToolResult::error("context unfold requires fold_id"),
-            },
-            Some("search") => match arguments.get("query").and_then(serde_json::Value::as_str) {
-                Some(query) => {
-                    let hits = self.compaction.search(&history, query);
-                    if hits.is_empty() {
-                        LocalToolResult::ok("no hits")
-                    } else {
-                        LocalToolResult::ok(
-                            hits.iter()
-                                .map(|h| {
-                                    format!(
-                                        "msg {} fold={} {}",
-                                        h.message_index,
-                                        h.fold_id.as_deref().unwrap_or("-"),
-                                        h.snippet
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        )
-                    }
-                }
-                None => LocalToolResult::error("context search requires query"),
-            },
-            Some(other) => LocalToolResult::error(format!("unknown context action `{other}`")),
-            None => LocalToolResult::error("context requires action=fold|unfold|search"),
-        }
     }
 
     /// Context window of the active model, when known.
@@ -764,7 +718,10 @@ impl Agent {
                 .join("\n");
             if !text.trim().is_empty() {
                 text
-            } else if blocks.iter().any(|b| matches!(b, ContentBlock::Image { .. })) {
+            } else if blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Image { .. }))
+            {
                 "[image]".into()
             } else {
                 String::new()
@@ -776,6 +733,7 @@ impl Agent {
         let pre_git_tree =
             CheckpointStore::capture_git_tree(self.ctx.root(), self.ctx.checkpoints().root());
         self.ctx.checkpoints().begin_turn(self.ctx.root());
+        self.session.reconcile_pending_calls()?;
         let user_node_id = self.session.append(Message::user_blocks(blocks))?;
         let timestamp_ms = self
             .session
@@ -820,7 +778,13 @@ impl Agent {
             && self.tool_allowed("Write")
             && let Some(memory) = &mut self.memory
         {
-            memory.after_turn(&input, out, self.provider.clone(), &self.session_id);
+            memory.after_turn(
+                &input,
+                out,
+                self.provider.clone(),
+                &self.session_id,
+                self.ctx.budget.clone(),
+            );
         }
         res
     }
@@ -836,6 +800,7 @@ impl Agent {
             .options
             .turn_timeout
             .map(|d| tokio::time::Instant::now() + d);
+        let deadline = deadline.into_iter().chain(self.ctx.budget.deadline).min();
         let timeout_label = self
             .options
             .turn_timeout
@@ -852,6 +817,16 @@ impl Agent {
         let mut last_text = String::new();
         let mut last_usage = Usage::default();
         loop {
+            if self.ctx.budget.exhausted() {
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other("shared_budget_exhausted".into()),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
+            }
             rounds += 1;
             if let Some(limit) = self.options.max_tool_rounds
                 && rounds > limit
@@ -894,6 +869,9 @@ impl Agent {
                 }
                 _ => self.options.system.clone(),
             };
+            if let Some(route) = self.route {
+                system.push_str(&format!("\n\n<routing>{}</routing>", route.guidance()));
+            }
             let history = self.session.active_history();
             if self
                 .compaction
@@ -917,44 +895,7 @@ impl Agent {
                 messages: self.compaction.project(&history),
                 // Plan mode hides write tools from the schema as well as
                 // rejecting them at dispatch time (defence in depth).
-                tools: {
-                    let mut specs: Vec<ToolSpec> = self
-                        .tools
-                        .specs()
-                        .into_iter()
-                        .filter(|spec| self.tool_allowed(&spec.name))
-                        .map(|spec| ToolSpec {
-                            name: spec.name,
-                            description: spec.description,
-                            input_schema: spec.input_schema,
-                        })
-                        .collect();
-                    if self.memory.is_some() && self.tool_allowed("memory") {
-                        specs.push(crate::memory_runtime::spec(memory_writable));
-                    }
-                    // Model-driven context management (billion-context style)
-                    // is one stable meta-tool so it cannot consume several
-                    // provider tool slots or drift across mode allowlists.
-                    if self.tool_allowed("context") {
-                        specs.push(ToolSpec {
-                            name: "context".into(),
-                            description: "Manage reversible conversation context. action=fold replaces a projected message range with your summary; action=unfold restores a fold; action=search searches visible and folded history. Fold indices are projected indices and never split tool_call/tool_result pairs.".into(),
-                            input_schema: serde_json::json!({
-                                "type":"object",
-                                "properties":{
-                                    "action":{"type":"string","enum":["fold","unfold","search"]},
-                                    "start":{"type":"integer"},
-                                    "end":{"type":"integer"},
-                                    "summary":{"type":"string","description":"Faithful summary: decisions, file paths, errors, open threads."},
-                                    "fold_id":{"type":"string"},
-                                    "query":{"type":"string"}
-                                },
-                                "required":["action"]
-                            }),
-                        });
-                    }
-                    specs
-                },
+                tools: self.request_tools(memory_writable),
                 max_tokens: self.options.max_tokens,
                 temperature: self.options.temperature,
                 reasoning_effort: self.options.reasoning_effort.clone(),
@@ -1100,6 +1041,9 @@ impl Agent {
                         usage: reported,
                     } => {
                         stop_reason = reason;
+                        self.ctx
+                            .budget
+                            .charge(reported.input_tokens.saturating_add(reported.output_tokens));
                         usage = reported;
                     }
                 }
@@ -1156,9 +1100,10 @@ impl Agent {
                 if !text.is_empty() {
                     let turn_spec = crate::orchestrator::ModelSpec::new(self.options.model.clone())
                         .with_effort(self.options.reasoning_effort.clone());
-                    let _ = self
-                        .session
-                        .append_with_model(Message::assistant(vec![ContentBlock::Text(text.clone())]), Some(turn_spec));
+                    let _ = self.session.append_with_model(
+                        Message::assistant(vec![ContentBlock::Text(text.clone())]),
+                        Some(turn_spec),
+                    );
                 }
                 return Ok(TurnOutcome {
                     text: if text.is_empty() { last_text } else { text },
@@ -1282,6 +1227,27 @@ impl Agent {
             // Contiguous batches of eligible read-only tools execute
             // concurrently via `join_all`; mutating / Bash / control tools run
             // sequentially. Results always stay in original call order.
+            if self.ctx.budget.exhausted() || !self.ctx.budget.reserve_calls(calls.len() as u64) {
+                let results = calls
+                    .iter()
+                    .map(|call| {
+                        ContentBlock::ToolResult(WireToolResult {
+                            tool_call_id: call.id.clone(),
+                            content: "Shared budget exceeded; batch skipped".into(),
+                            is_error: true,
+                        })
+                    })
+                    .collect();
+                self.session.append(Message::new(Role::Tool, results))?;
+                return Ok(TurnOutcome {
+                    text: last_text,
+                    usage: last_usage,
+                    stop_reason: StopReason::Other("shared_budget_exhausted".into()),
+                    model: self.options.model.clone(),
+                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    elapsed_ms: generation_ms,
+                });
+            }
             let mut result_blocks = Vec::new();
             let mut tool_interrupted = false;
             let mut tool_timed_out = false;
@@ -1400,6 +1366,8 @@ impl Agent {
                                 "tool `{}` is disabled in the current mode",
                                 call.name
                             ))
+                        } else if call.name == "ToolSearch" {
+                            self.discover_tools(&call.arguments)
                         } else if call.name == "memory" {
                             self.memory.as_mut().map_or_else(
                                 || LocalToolResult::error("project memory is disabled"),
@@ -1438,6 +1406,12 @@ impl Agent {
                         }
                     }
                 };
+                if memory_writable
+                    && self.tool_allowed("memory")
+                    && let Some(memory) = &mut self.memory
+                {
+                    memory.observe(&call.name, &call.arguments, &result);
+                }
                 on_event(AgentEvent::ToolCallFinished {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -1533,7 +1507,8 @@ impl Agent {
                     .rev()
                     .take(self.options.max_stagnant_rounds)
                     .all(|entry| entry == &(round_sig.clone(), result_hash));
-            if self.options.max_stagnant_rounds > 0 && (alternating_stagnant || consecutive_stagnant)
+            if self.options.max_stagnant_rounds > 0
+                && (alternating_stagnant || consecutive_stagnant)
             {
                 return Ok(TurnOutcome {
                     text: last_text,
@@ -1612,7 +1587,7 @@ async fn wait_for_cancel(cancel: &mut Option<watch::Receiver<u64>>) {
 fn is_parallel_read_only_tool(name: &str) -> bool {
     matches!(
         name,
-        "Read" | "Grep" | "Glob" | "web_search" | "web_fetch" | "Subagent"
+        "Read" | "Symbols" | "Grep" | "Glob" | "web_search" | "web_fetch" | "Subagent"
     )
 }
 
@@ -1627,8 +1602,15 @@ fn forward_progress(
     on_event: &mut impl FnMut(AgentEvent),
 ) {
     if progress.tool != "Subagent"
-        && progress.event.get("type").and_then(serde_json::Value::as_str) == Some("tool_output")
-        && let Some(chunk) = progress.event.get("chunk").and_then(serde_json::Value::as_str)
+        && progress
+            .event
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            == Some("tool_output")
+        && let Some(chunk) = progress
+            .event
+            .get("chunk")
+            .and_then(serde_json::Value::as_str)
     {
         on_event(AgentEvent::ToolOutput {
             id: progress.source,
@@ -1834,6 +1816,39 @@ mod tests {
         let id = session.id().to_string();
         let agent = agent.with_session(session);
         assert_eq!(agent.ctx.session_id(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn discovery_appends_schemas_and_respects_mode_changes() {
+        struct Extension;
+        #[async_trait]
+        impl Tool for Extension {
+            fn deferred(&self) -> bool {
+                true
+            }
+            fn spec(&self) -> myriad_tools::ToolSpec {
+                myriad_tools::ToolSpec {
+                    name: "project__build".into(),
+                    description: "Compile".into(),
+                    input_schema: serde_json::json!({}),
+                }
+            }
+            async fn run(&self, _: &ToolContext, _: Value) -> LocalToolResult {
+                unreachable!()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = agent_with(vec![], dir.path());
+        agent.tools_mut().push(Box::new(Extension));
+        let initial = agent.request_tools(true);
+        assert!(initial.iter().any(|s| s.name == "ToolSearch"));
+        assert!(!initial.iter().any(|s| s.name == "project__build"));
+        agent.discover_tools(&serde_json::json!({"query":"compile"}));
+        let loaded = agent.request_tools(true);
+        assert_eq!(&loaded[..initial.len()], initial.as_slice());
+        assert_eq!(loaded.last().unwrap().name, "project__build");
+        agent.set_allowlist(Some(vec!["Read".into()]));
+        assert_eq!(agent.request_tools(false).len(), 1);
     }
 
     struct SlowTool {
@@ -2888,11 +2903,7 @@ mod tests {
                 }
             }
 
-            async fn run(
-                &self,
-                _ctx: &ToolContext,
-                input: serde_json::Value,
-            ) -> LocalToolResult {
+            async fn run(&self, _ctx: &ToolContext, input: serde_json::Value) -> LocalToolResult {
                 // If executed sequentially, wait() would deadlock/timeout.
                 let _ = tokio::time::timeout(Duration::from_secs(2), self.barrier.wait()).await;
                 let tag = input["tag"].as_str().unwrap_or("?");

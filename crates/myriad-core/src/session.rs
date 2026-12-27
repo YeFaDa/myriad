@@ -209,16 +209,36 @@ impl SessionTree {
             .to_string();
 
         if path.exists() {
-            let mut lock_file = File::open(&path)?;
-            FileExt::lock_shared(&lock_file)?;
-            let mut content = String::new();
-            let read_result = lock_file.read_to_string(&mut content);
-            let unlock_result = FileExt::unlock(&lock_file);
-            if let Err(error) = read_result {
-                let _ = unlock_result;
-                return Err(error).with_context(|| format!("reading session `{}`", path.display()));
+            let mut lock_file = OpenOptions::new()
+                .read(true)
+                .append(!readonly)
+                .open(&path)?;
+            if readonly {
+                FileExt::lock_shared(&lock_file)?;
+            } else {
+                FileExt::lock_exclusive(&lock_file)?;
             }
-            unlock_result?;
+            let mut bytes = Vec::new();
+            lock_file
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("reading session `{}`", path.display()))?;
+            // Repair only an unterminated suffix. Never remove complete records,
+            // including unknown future log variants. Readers leave disk untouched.
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                if serde_json::from_slice::<serde_json::Value>(&bytes[start..])
+                    .is_err_and(|e| e.is_eof())
+                {
+                    bytes.truncate(start);
+                    if !readonly {
+                        lock_file.set_len(start as u64)?;
+                    }
+                } else if !readonly {
+                    lock_file.write_all(b"\n")?;
+                }
+            }
+            FileExt::unlock(&lock_file)?;
+            let content = String::from_utf8(bytes)?;
             let lines: Vec<&str> = content.lines().collect();
             for (index, line) in lines.iter().enumerate() {
                 if line.trim().is_empty() {
@@ -462,6 +482,29 @@ impl SessionTree {
         }
         messages.reverse();
         messages
+    }
+
+    /// A crash can leave the assistant's calls durable but the corresponding
+    /// result batch absent. Close the protocol gap without repeating effects.
+    pub fn reconcile_pending_calls(&mut self) -> anyhow::Result<usize> {
+        let Some(node) = self.cursor().and_then(|id| self.node(id)) else {
+            return Ok(0);
+        };
+        if node.message.role != Role::Assistant {
+            return Ok(0);
+        }
+        let results:Vec<_>=node.message.content.iter().filter_map(|block|{
+            let ContentBlock::ToolCall(call)=block else{return None};
+            Some(ContentBlock::ToolResult(myriad_wire::ToolResult{
+                tool_call_id:call.id.clone(),is_error:true,
+                content:"Interrupted before durable result. Effects unknown. Inspect state before retrying. Do not repeat external actions without confirmation.".into()
+            }))
+        }).collect();
+        let count = results.len();
+        if count > 0 {
+            self.append(Message::new(Role::Tool, results))?;
+        }
+        Ok(count)
     }
 
     /// Append a message as a child of the cursor and advance it.
@@ -1122,8 +1165,14 @@ mod tests {
         file.write_all(b"{\"type\":\"no").unwrap();
         drop(file);
 
-        let reopened = SessionTree::open(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(SessionTree::open_readonly(&path).unwrap().len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut reopened = SessionTree::open(&path).unwrap();
         assert_eq!(reopened.active_history().len(), 1);
+        reopened.append(Message::user("next")).unwrap();
+        drop(reopened);
+        assert_eq!(SessionTree::open(&path).unwrap().len(), 2);
     }
 
     #[test]
@@ -1344,4 +1393,31 @@ mod tests {
         assert_eq!(turns[0].files_changed, 1);
         assert!(turns[0].has_git_tree);
     }
+}
+
+#[test]
+fn pending_tools_reconcile_once_across_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let mut tree = SessionTree::open(&path).unwrap();
+    tree.append(Message::assistant(
+        ["one", "two"]
+            .into_iter()
+            .map(|id| {
+                ContentBlock::ToolCall(myriad_wire::ToolCall {
+                    id: id.into(),
+                    name: "Write".into(),
+                    arguments: serde_json::json!({}),
+                })
+            })
+            .collect(),
+    ))
+    .unwrap();
+    drop(tree);
+    let mut tree = SessionTree::open(&path).unwrap();
+    assert_eq!(tree.reconcile_pending_calls().unwrap(), 2);
+    drop(tree);
+    let mut tree = SessionTree::open(&path).unwrap();
+    assert_eq!(tree.reconcile_pending_calls().unwrap(), 0);
+    assert_eq!(tree.active_history().len(), 2);
 }

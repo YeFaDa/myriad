@@ -168,6 +168,12 @@ pub fn tool_summary(name: &str, arguments: &Value) -> String {
             }
         }
         "Bash" => format!("Bash({})", truncate(text("command").unwrap_or("?"), 72)),
+        "Symbols" => format!(
+            "Symbols({} {})",
+            text("action").unwrap_or("map"),
+            truncate(text("symbol").unwrap_or(""), 48)
+        ),
+        "ToolSearch" => format!("ToolSearch({})", truncate(text("query").unwrap_or(""), 60)),
         "Grep" => format!(
             "Grep({}{})",
             truncate(text("pattern").unwrap_or("?"), 48),
@@ -969,7 +975,9 @@ mod tests {
         let items = history_to_transcript(&messages);
         assert_eq!(items.len(), 4);
         assert!(matches!(&items[0], TranscriptItem::User { text } if text == "check lib.rs"));
-        assert!(matches!(&items[1], TranscriptItem::Thinking { text, redacted: false } if text == "let me read"));
+        assert!(
+            matches!(&items[1], TranscriptItem::Thinking { text, redacted: false } if text == "let me read")
+        );
         assert!(matches!(
             &items[2],
             TranscriptItem::Tool { id, summary, preview, bytes, is_error, .. }

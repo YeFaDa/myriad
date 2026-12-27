@@ -46,14 +46,31 @@ impl ToolResult {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+    /// Discovery changes schema visibility only. Dispatch policy remains separate.
+    fn deferred(&self) -> bool {
+        false
+    }
     async fn run(&self, ctx: &ToolContext, input: Value) -> ToolResult;
 }
 
 /// Fixed set of tools available to an agent.
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: Vec<Box<dyn Tool>>,
+    tools: Vec<Registered>,
     diagnostics: Vec<DiagnosticsConfig>,
+}
+
+struct Registered {
+    spec: ToolSpec,
+    tool: Box<dyn Tool>,
+}
+impl Registered {
+    fn new(tool: Box<dyn Tool>) -> Self {
+        Self {
+            spec: tool.spec(),
+            tool,
+        }
+    }
 }
 
 /// Post-edit LSP diagnostics configuration.
@@ -82,7 +99,10 @@ impl ToolRegistry {
     /// Registry containing the core tools.
     pub fn core() -> Self {
         Self {
-            tools: crate::tools::core_tools(),
+            tools: crate::tools::core_tools()
+                .into_iter()
+                .map(Registered::new)
+                .collect(),
             diagnostics: Vec::new(),
         }
     }
@@ -113,25 +133,38 @@ impl ToolRegistry {
     }
 
     pub fn push(&mut self, tool: Box<dyn Tool>) {
-        self.tools.push(tool);
+        self.tools.push(Registered::new(tool));
     }
 
     /// Insert `tool`, replacing any existing tool with the same name.
     pub fn insert_or_replace(&mut self, tool: Box<dyn Tool>) {
-        let name = tool.spec().name;
-        if let Some(slot) = self.tools.iter_mut().find(|t| t.spec().name == name) {
+        let tool = Registered::new(tool);
+        if let Some(slot) = self
+            .tools
+            .iter_mut()
+            .find(|t| t.spec.name == tool.spec.name)
+        {
             *slot = tool;
         } else {
             self.tools.push(tool);
         }
     }
 
+    pub fn catalog(&self) -> impl Iterator<Item = (&ToolSpec, bool)> {
+        self.tools
+            .iter()
+            .map(|entry| (&entry.spec, entry.tool.deferred()))
+    }
+
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools.iter().map(|tool| tool.spec()).collect()
+        self.tools.iter().map(|entry| entry.spec.clone()).collect()
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.tools.iter().map(|tool| tool.spec().name).collect()
+        self.tools
+            .iter()
+            .map(|entry| entry.spec.name.clone())
+            .collect()
     }
 
     /// Execute `name` with `input`, returning an error result when unknown.
@@ -144,8 +177,8 @@ impl ToolRegistry {
         {
             return ToolResult::error(reason);
         }
-        let result = match self.tools.iter().find(|tool| tool.spec().name == name) {
-            Some(tool) => tool.run(ctx, input.clone()).await,
+        let result = match self.tools.iter().find(|entry| entry.spec.name == name) {
+            Some(entry) => entry.tool.run(ctx, input.clone()).await,
             None => return ToolResult::error(format!("unknown tool `{name}`")),
         };
         if result.is_error || self.diagnostics.is_empty() {
@@ -312,13 +345,21 @@ for msg in iter(read_msg, None):
         let ctx = ToolContext::new(dir.path());
 
         let md = registry
-            .execute(&ctx, "Write", json!({"path": "README.md", "content": "# hi\n"}))
+            .execute(
+                &ctx,
+                "Write",
+                json!({"path": "README.md", "content": "# hi\n"}),
+            )
             .await;
         assert!(!md.is_error);
         assert!(!md.content.contains("[LSP diagnostics]"), "{}", md.content);
 
         let rs = registry
-            .execute(&ctx, "Write", json!({"path": "lib.rs", "content": "pub fn x() {}\n"}))
+            .execute(
+                &ctx,
+                "Write",
+                json!({"path": "lib.rs", "content": "pub fn x() {}\n"}),
+            )
             .await;
         assert!(!rs.is_error);
         assert!(rs.content.contains("[LSP diagnostics]"), "{}", rs.content);

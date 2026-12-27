@@ -768,6 +768,32 @@ async fn compaction_fold_and_unfold_roundtrip() {
 
     let (status, _, value) = call(
         "POST",
+        "/api/compaction/pin",
+        json!({"index":0,"enabled":true}),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(value["compaction"]["pinned"], json!([0]));
+    let (status, _, _) = call(
+        "POST",
+        "/api/compaction/fold",
+        json!({"start":0,"end":1}),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "400 Bad Request");
+    let (status, _, _) = call(
+        "POST",
+        "/api/compaction/pin",
+        json!({"index":0,"enabled":false}),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+
+    let (status, _, value) = call(
+        "POST",
         "/api/compaction/fold",
         json!({ "start": 0, "end": 1, "summary": "greeting" }),
         &state,
@@ -1058,8 +1084,7 @@ async fn in_process_swarm_monitor_populates_snapshot_when_daemon_offline() {
     let (status, _, log_body) =
         call("GET", "/api/swarm/worker/t1/log?since=0", json!({}), &state).await;
     assert_eq!(status, "200 OK", "{log_body}");
-    let (status, _, diff_body) =
-        call("GET", "/api/swarm/worker/t1/diff", json!({}), &state).await;
+    let (status, _, diff_body) = call("GET", "/api/swarm/worker/t1/diff", json!({}), &state).await;
     assert_eq!(status, "200 OK", "{diff_body}");
     let (status, _, steer_body) = call(
         "POST",
@@ -1139,8 +1164,7 @@ async fn daemon_session_swarm_routes_snapshot_log_diff_and_action() {
     assert_eq!(log_body["lines"], json!(["step 1", "step 2"]));
     assert_eq!(log_body["next"], 2);
 
-    let (status, _, diff_body) =
-        call("GET", "/api/swarm/worker/w1/diff", json!({}), &state).await;
+    let (status, _, diff_body) = call("GET", "/api/swarm/worker/w1/diff", json!({}), &state).await;
     assert_eq!(status, "200 OK", "{diff_body}");
     assert!(diff_body["diff"].as_str().unwrap().contains("+ok"));
 
@@ -1529,13 +1553,19 @@ async fn single_model_switch_records_model_and_effort_in_session_meta() {
 
     let guard = state.lock().await;
     let slot = guard.orchestrator.lock().await;
-    let saved_meta = slot.as_ref().unwrap().agent().session().meta().model.clone();
+    let saved_meta = slot
+        .as_ref()
+        .unwrap()
+        .agent()
+        .session()
+        .meta()
+        .model
+        .clone();
+    assert_eq!(saved_meta.as_ref().map(|m| m.model.as_str()), Some("gpt-5"));
     assert_eq!(
-        saved_meta.as_ref().map(|m| m.model.as_str()),
-        Some("gpt-5")
-    );
-    assert_eq!(
-        saved_meta.as_ref().and_then(|m| m.reasoning_effort.as_deref()),
+        saved_meta
+            .as_ref()
+            .and_then(|m| m.reasoning_effort.as_deref()),
         None
     );
 }

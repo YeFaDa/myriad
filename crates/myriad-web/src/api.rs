@@ -114,6 +114,7 @@ pub async fn route(request: &Request, state: &Arc<Mutex<WebState>>) -> Response 
 
         // ---- self-optimization -------------------------------------------
         ("GET", ["api", "optimize"]) => optimize(state).await,
+        ("POST", ["api", "compaction", "pin"]) => compaction_pin(request, state).await,
         ("POST", ["api", "compaction", "fold"]) => compaction_fold(request, state).await,
         ("POST", ["api", "compaction", "unfold"]) => compaction_unfold(request, state).await,
 
@@ -476,7 +477,11 @@ fn active_project_info(guard: &WebState) -> (Option<String>, Option<String>, Opt
         .filter(|s| !s.is_empty())
         .unwrap_or("workspace")
         .to_string();
-    (Some(canonical.clone()), Some(project_id_for(&canonical)), Some(name))
+    (
+        Some(canonical.clone()),
+        Some(project_id_for(&canonical)),
+        Some(name),
+    )
 }
 
 fn build_workspace_groups(guard: &WebState) -> (Vec<SessionSummary>, Vec<Value>) {
@@ -485,7 +490,11 @@ fn build_workspace_groups(guard: &WebState) -> (Vec<SessionSummary>, Vec<Value>)
     let mut by_ws: Vec<(String, Vec<SessionSummary>)> = Vec::new();
 
     for summary in all {
-        match summary.workspace.as_deref().filter(|s| !s.trim().is_empty()) {
+        match summary
+            .workspace
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             None => standalone.push(summary),
             Some(ws) => {
                 let canon = canonical_path_string(Path::new(ws));
@@ -564,7 +573,11 @@ fn rebind_web_workspace(
     let active_name = guard.active_agent_name();
     match target {
         Some(dir) => {
-            anyhow::ensure!(dir.is_dir(), "workspace directory does not exist: {}", dir.display());
+            anyhow::ensure!(
+                dir.is_dir(),
+                "workspace directory does not exist: {}",
+                dir.display()
+            );
             let canonical = dir.canonicalize().unwrap_or(dir);
             guard.session_workspace = Some(canonical.clone());
             guard.workspace = canonical.clone();
@@ -949,8 +962,12 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
     };
     let provider_arc: Arc<dyn myriad_wire::Provider> = Arc::from(built);
     let mut tools = ToolRegistry::core();
-    for warn in
-        myriad_core::session_builder::attach_configured_extensions(&mut tools, &guard.config, &guard.workspace).await
+    for warn in myriad_core::session_builder::attach_configured_extensions(
+        &mut tools,
+        &guard.config,
+        &guard.workspace,
+    )
+    .await
     {
         eprintln!("warn: {warn}");
     }
@@ -979,8 +996,9 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         guard.session_workspace.as_deref(),
         Some(&scratch_dir),
     );
-    let tool_ctx = myriad_core::session_builder::build_tool_context(&guard.config, &guard.workspace)
-        .unwrap_or_else(|_| ToolContext::new(&guard.workspace));
+    let tool_ctx =
+        myriad_core::session_builder::build_tool_context(&guard.config, &guard.workspace)
+            .unwrap_or_else(|_| ToolContext::new(&guard.workspace));
     let agent = Agent::new(provider_arc, tools, tool_ctx, options).with_session(session);
     let mut orchestrator =
         Orchestrator::new(agent, Guardrails::default()).with_provider_name(provider.clone());
@@ -1259,7 +1277,7 @@ pub async fn run_turn_with_images(
         };
     };
 
-    orch.begin_user_turn();
+    orch.begin_goal(&message);
     orch.agent_mut().set_cancel(Some(cancel_rx.clone()));
     sink(TurnEvent::Mode {
         mode: orch.mode().to_string(),
@@ -1298,7 +1316,7 @@ pub async fn run_turn_with_images(
     let mut result = Err(OrchestratorError::Agent(anyhow::anyhow!("not run")));
     let mut interrupted = false;
 
-    for handoff_round in 0..=2 {
+    for handoff_round in 0..=myriad_core::Orchestrator::MAX_HANDOFFS {
         // Refresh catalog-derived limits per round (the active slot may have
         // swapped in a handoff): context limit gates auto-folding, effort
         // ladder gates effort selection (contract (c), mirroring the CLI driver).
@@ -1336,36 +1354,11 @@ pub async fn run_turn_with_images(
             interrupted = true;
             break;
         }
-        if let Err(err) = &result {
-            let guardrail_tripped = matches!(
-                err,
-                OrchestratorError::StepLimit { .. } | OrchestratorError::FailureLimit { .. }
-            );
-            if guardrail_tripped && orch.is_enabled() && handoff_round < 2 {
-                sink(TurnEvent::Mode {
-                    mode: orch.mode().to_string(),
-                });
-                current_prompt = "Review the guardrail pause above, inspect what was completed, and either hand off a corrected continuation plan via `exit_plan_mode` or report the block to the user.".into();
-                is_plan_prefix = false;
-                continue;
-            }
-            break;
-        }
-        if orch.is_enabled()
-            && handoff_round < 2
-            && let Some(next_mode) = orch.take_last_handoff()
-        {
+        if let Some((mode, prompt)) = orch.continuation(handoff_round, result.as_ref().err()) {
             sink(TurnEvent::Mode {
-                mode: next_mode.to_string(),
+                mode: mode.to_string(),
             });
-            current_prompt = match next_mode {
-                myriad_core::Mode::Execute => {
-                    "Plan approved. Execute the plan in order and verify each check.".into()
-                }
-                myriad_core::Mode::Plan => {
-                    "Review the execution report above and provide an updated continuation plan or final answer.".into()
-                }
-            };
+            current_prompt = prompt.into();
             is_plan_prefix = false;
             continue;
         }
@@ -2841,7 +2834,8 @@ async fn swarm_snapshot(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
                     .into_iter()
                     .flatten()
                     .map(|w| {
-                        let status_str = w.get("status").and_then(Value::as_str).unwrap_or("running");
+                        let status_str =
+                            w.get("status").and_then(Value::as_str).unwrap_or("running");
                         let prev = counts.get(status_str).and_then(Value::as_u64).unwrap_or(0);
                         counts.insert(status_str.into(), json!(prev + 1));
                         json!({
@@ -2922,10 +2916,7 @@ fn list_session_subagents(guard: &WebState, parent_id: &str) -> Vec<Value> {
                 .unwrap_or("general")
                 .to_string();
             let model = meta.model.as_ref().map(|m| m.label());
-            let effort = meta
-                .model
-                .as_ref()
-                .and_then(|m| m.reasoning_effort.clone());
+            let effort = meta.model.as_ref().and_then(|m| m.reasoning_effort.clone());
             let status = if meta.completed_at_ms.is_some() {
                 "done"
             } else {
@@ -3148,7 +3139,10 @@ async fn worker_log(request: &Request, state: &Arc<Mutex<WebState>>, id: &str) -
             && let Some(worker) = raw
                 .get("workers")
                 .and_then(Value::as_array)
-                .and_then(|arr| arr.iter().find(|w| w.get("id").and_then(Value::as_str) == Some(id)))
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|w| w.get("id").and_then(Value::as_str) == Some(id))
+                })
         {
             let lines: Vec<String> = worker
                 .get("log")
@@ -3206,7 +3200,10 @@ async fn worker_diff(state: &Arc<Mutex<WebState>>, id: &str) -> Response {
             && let Some(worker) = raw
                 .get("workers")
                 .and_then(Value::as_array)
-                .and_then(|arr| arr.iter().find(|w| w.get("id").and_then(Value::as_str) == Some(id)))
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|w| w.get("id").and_then(Value::as_str) == Some(id))
+                })
         {
             return Response::json(
                 "200 OK",
@@ -3292,14 +3289,19 @@ async fn worker_action(
         && mon.contains_worker(id)
     {
         let result = match action {
-            "steer" => json!({ "delivered": mon.steer(id, extra["instruction"].as_str().unwrap_or_default()) }),
+            "steer" => {
+                json!({ "delivered": mon.steer(id, extra["instruction"].as_str().unwrap_or_default()) })
+            }
             "pause" => json!({ "paused": mon.pause(id) }),
             "resume" => json!({ "resumed": mon.resume(id) }),
             "model" | "set_model" => {
                 json!({ "updated": mon.set_model(id, extra["model"].as_str().unwrap_or_default()) })
             }
             "kill" => json!({ "killed": mon.kill(id) }),
-            "verify" => match mon.verify(id, extra["target"].as_str().unwrap_or("main")).await {
+            "verify" => match mon
+                .verify(id, extra["target"].as_str().unwrap_or("main"))
+                .await
+            {
                 Ok(passed) => json!({ "passed": passed }),
                 Err(err) => return Response::error("500 Internal Server Error", err.to_string()),
             },
@@ -3403,6 +3405,38 @@ async fn optimize(state: &Arc<Mutex<WebState>>) -> Response {
                 "entries": guard.playbook.entries(),
             },
         }),
+    )
+}
+
+async fn compaction_pin(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
+    let payload = request.json();
+    let (Some(index), Some(enabled)) = (payload["index"].as_u64(), payload["enabled"].as_bool())
+    else {
+        return Response::error("400 Bad Request", "index and enabled required");
+    };
+    let guard = state.lock().await;
+    let Ok(mut slot) = guard.orchestrator.try_lock() else {
+        return Response::error("409 Conflict", "a turn is in progress");
+    };
+    let Some(orch) = slot.as_mut() else {
+        return Response::error("503 Service Unavailable", "no provider configured");
+    };
+    let agent = orch.agent_mut();
+    let history = agent.history();
+    let previous = agent.compaction().clone();
+    if let Err(e) = agent
+        .compaction_mut()
+        .pin(history.len(), index as usize, enabled)
+    {
+        return Response::error("400 Bad Request", e.to_string());
+    }
+    if let Err(e) = agent.persist_compaction() {
+        *agent.compaction_mut() = previous;
+        return Response::error("500 Internal Server Error", e.to_string());
+    }
+    Response::json(
+        "200 OK",
+        json!({"compaction":agent.compaction().status(&history)}),
     )
 }
 
@@ -3601,7 +3635,10 @@ async fn fs_dirs(request: &Request) -> Response {
         std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"))
-    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| (raw == "~").then_some("")) {
+    } else if let Some(rest) = raw
+        .strip_prefix("~/")
+        .or_else(|| (raw == "~").then_some(""))
+    {
         std::env::var_os("HOME")
             .map(PathBuf::from)
             .map(|h| h.join(rest))
@@ -3639,10 +3676,20 @@ async fn fs_dirs(request: &Request) -> Response {
             } else {
                 continue;
             };
-            entries.push((rank, name.starts_with('.'), name_lower, name.to_string(), path.display().to_string()));
+            entries.push((
+                rank,
+                name.starts_with('.'),
+                name_lower,
+                name.to_string(),
+                path.display().to_string(),
+            ));
         }
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    entries.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     let total = entries.len();
     let dirs: Vec<Value> = entries
         .into_iter()

@@ -51,8 +51,8 @@ impl TaskStatus {
             (Pending, Running)
                 | (Running, Waiting | Verifying | Failed)
                 | (Waiting, Running | Failed)
-                | (Verifying, Merged | Failed)
-                | (Failed, Pending)
+                | (Verifying, Running | Merged | Failed)
+                | (Failed, Pending | Verifying)
         )
     }
 }

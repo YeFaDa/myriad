@@ -19,5 +19,6 @@ serde_json.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
 
-[dev-dependencies]
+fs2.workspace = true
+libc = "0.2"
 tempfile = "3"

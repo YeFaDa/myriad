@@ -1,0 +1,84 @@
+# Myriad 执行与恢复指南
+
+## 从一个有预算的会话开始
+
+在运行模型的进程上设置环境变量。如果使用守护进程，在启动 `myriadd` 时设置同样的变量。已有进程需要重启才能读到新值。下面的数值仅供试用。
+
+```bash
+MYRIAD_ADAPTIVE=1 MYRIAD_MAX_WORKERS=2 MYRIAD_MAX_TOOL_CALLS=40 \
+MYRIAD_MAX_TOKENS=60000 MYRIAD_MAX_SECONDS=600 myriad
+```
+
+预算按用户请求创建，在 Planner、Executor、子代理和本次请求派生的 Swarm 工作者之间共享。不同请求分别计数，独立 RPC 任务也有自己的预算。未设上限时保留各自的原有限制。请使用非负整数，无法解析的值会沿用默认值。
+
+| 变量 | 生效方式 |
+| --- | --- |
+| `MYRIAD_MAX_WORKERS` | 并发子代理和工作者共用名额，超出时拒绝新任务，退出后归还 |
+| `MYRIAD_MAX_TOOL_CALLS` | 整批预留。余额不足时整批跳过，每个调用获得对应错误结果 |
+| `MYRIAD_MAX_TOKENS` | 收到模型报告的输入和输出用量后扣减，耗尽时停止下一轮。已发出的并行请求可能超额，缺失的用量无法计入 |
+| `MYRIAD_MAX_SECONDS` | Agent 执行循环共享截止时间，各自更短的超时仍然有效 |
+
+这些设置不提供货币账单上限。原有 `[limits]` 继续控制请求速率与 Provider 预算。
+
+## 任务路由与经验
+
+`MYRIAD_ADAPTIVE=1` 在普通 Execute 会话开启基于中英文关键词和文本长度的路由。显式 Plan、Free、已启用的 Orchestrator 和斜杠命令保留原策略。复杂目标会临时启用 Planner，结束或中断后恢复原模型。并行和候选策略通过动态提示引导模型选择工具，实际工作者数量取决于模型和共享预算。
+
+| 示例目标 | 路由 |
+| --- | --- |
+| 更改一个变量名 | 直接执行 |
+| 重构跨模块接口 | 规划后执行 |
+| 并行检查两个独立模块 | 建议并行 |
+| 并行重构两个独立模块 | 规划并建议并行 |
+| 为这个修复生成两个候选实现 | 建议隔离比较 |
+
+如果需要让项目积累经验，在用户配置中启用记忆，并为运行进程设置 `MYRIAD_LEARN=1`。两个开关默认均关闭。
+
+```toml
+[memory]
+enabled = true
+extraction = false
+```
+
+有工作区的主会话在允许写入和记忆工具时，记录最近 32 次符合条件的结果。记录只包含固定标签和成败，保存在项目记忆目录的 `.outcomes.json`。支持 `cargo test`、`cargo test --workspace`、`cargo check --workspace`、`nix develop -c cargo test --workspace`、`npm test`、`pytest`、`go test ./...` 和模型发起的 `Swarm.verify` 报告。
+
+同一命令最近两次成功后，动态上下文会提示该经验。最近两次 Swarm 验证均失败时，自适应路由偏向串行规划。可用 `memory(action="outcomes")` 查看，用 `clear_outcomes` 清除。明确要求记住的操作流程可用 `kind="procedure"` 存储。学习不额外请求模型，不修改代码、系统提示词文件或权限。已有的后台模型提取由 `extraction` 单独控制。
+
+## 上下文与代码检索
+
+- Web Hub 的 Context Folding 面板支持 Pin message 和 Unpin。也可让模型调用 `context(action="pin", start=0)` 或 `unpin`。索引从 0 开始，指当前可见消息。折叠标记需先展开。固定的原始消息不会被自动或手动折叠，过多固定可能导致窗口不足。回退或切换分支会重置位置索引。
+- `ToolSearch(query="build")` 按名称和描述子串搜索当前模式允许的 MCP 工具，每次最多选择 8 个，下一轮在现有工具定义之后追加。空查询优先返回尚未加载的工具。服务器初始化仍在会话装配时进行。
+- `Symbols(action="callers", symbol="apply_mode", path="crates/myriad-core")` 按需解析 Rust 文件。另有 `map`、`definitions`、`references` 和 `callees`。结果按语法标识符匹配，同名方法可能混在一起。未展开宏，也没有跨 crate 类型推断。单文件上限 1 MiB，每次约 8 MiB，最多 150 条。遇到截断可缩小路径。
+
+## Swarm 候选与验证
+
+对已完成的 Git 工作者可使用以下工具参数。仅在可信项目中启用构建和测试，检查命令会在隔离的 Git 工作目录中通过本机 Bash 运行，Git 工作目录本身不提供操作系统沙箱。
+
+```json
+{"action":"check","task_id":"a","target":"main"}
+{"action":"compare","candidates":["a","b"],"target":"main"}
+{"action":"verify","task_id":"a","target":"main"}
+```
+
+`check` 和 `compare` 会在工作者分支保存候选提交。比较接受 2 至 4 个不同任务，返回检查报告和差异统计，成功者在前。目标分支保持不变，未选中的 worktree 保留供审查。`verify` 对选中的版本重新验证并尝试合并。Plan 模式禁用以上操作。
+
+目标分支必须已检出，默认 `main`。同仓库验证串行进行。在临时 worktree 中组合目标分支最新提交与候选，检查实际内容，包括新增文件。通过后再次核对树、目标提交和已跟踪文件状态，最后以快进方式发布。验证失败、合并冲突、目标变动时保留候选。已有同名 worktree 会阻止创建，避免覆盖旧改动。
+
+所有项目默认运行 `git diff --check HEAD`。根目录存在 `Cargo.toml` 时额外运行 `cargo test --workspace`。其他项目需明确指定构建或测试命令。非空 `MYRIAD_VERIFY_CHECKS` 用逗号分隔命令，替换自动选择的测试，保留 Git 检查。单条命令不能包含逗号。每项默认超时 300 秒，报告保留末尾 32 KiB 日志。
+
+```bash
+export MYRIAD_VERIFY_CHECKS='cargo fmt --check,cargo test --workspace'
+export MYRIAD_VERIFY_TIMEOUT_SECS=600
+```
+
+## 中断与恢复
+
+打开会话时，写入端在文件锁内处理未写完的 JSONL 末行。若最后一条助手消息有工具调用却没有对应结果，下一次输入前会补齐“结果未知”的错误记录。先检查实际文件或外部状态，避免重复操作。
+
+独立 daemon RPC 任务在重启后保留 SQLite 图和 worktree 路径。先确认原工作者已停止，再显式调用下列方法恢复等待中的候选。恢复会检查路径、Git 仓库和分支归属。之后可用 `swarm.diff` 审查，再用 `swarm.verify` 验证。恢复不会重跑原命令，也不会恢复内存中的模型请求或会话级 Swarm 工作者。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"swarm.recover","params":{"task_id":"a"}}
+```
+
+daemon 流式订阅落后时按序号从最近 4000 条事件中补发。游标过期时返回 `snapshot_required=true`，客户端应重新加载会话快照。

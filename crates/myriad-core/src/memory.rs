@@ -117,7 +117,10 @@ impl ProjectMemory {
     ) -> Result<()> {
         let name = fact_name(name)?;
         ensure!(
-            matches!(kind, "user" | "feedback" | "project" | "reference"),
+            matches!(
+                kind,
+                "user" | "feedback" | "project" | "reference" | "procedure"
+            ),
             "invalid memory type"
         );
         ensure!(
@@ -177,6 +180,35 @@ impl ProjectMemory {
             self.finish(&fs::read_to_string(pending)?)?;
         }
         Ok(lock)
+    }
+
+    // Only fixed labels and booleans cross the persistence boundary. Never
+    // persist arbitrary commands, model text, file contents, or environment.
+    pub(crate) fn observations(&self, update: Option<(&str, bool)>) -> Result<Vec<(String, bool)>> {
+        let _lock = self.lock()?;
+        let path = self.dir.join(".outcomes.json");
+        let mut rows: Vec<(String, bool)> = if regular_file(&path)? {
+            serde_json::from_str(&fs::read_to_string(&path)?)?
+        } else {
+            vec![]
+        };
+        if let Some((label, ok)) = update {
+            rows.push((label.into(), ok));
+            rows.drain(..rows.len().saturating_sub(32));
+            let tmp = self.dir.join(".outcomes.tmp");
+            stage(&tmp, &serde_json::to_string(&rows)?)?;
+            fs::rename(tmp, path)?;
+        }
+        Ok(rows)
+    }
+
+    pub(crate) fn clear_observations(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        let path = self.dir.join(".outcomes.json");
+        if regular_file(&path)? {
+            fs::remove_file(path)?;
+        }
+        Ok(())
     }
 
     fn raw_index(&self) -> Result<String> {
@@ -680,4 +712,20 @@ mod tests {
         )));
         Ok(())
     }
+}
+
+#[test]
+fn bounded_project_outcomes_and_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = ProjectMemory::new(dir.path(), Path::new("/project-a"));
+    let second = ProjectMemory::new(dir.path(), Path::new("/project-b"));
+    for n in 0..35 {
+        first.observations(Some(("cargo test", n != 0))).unwrap();
+    }
+    let rows = first.observations(None).unwrap();
+    assert_eq!(rows.len(), 32);
+    assert!(rows.iter().all(|(_, ok)| *ok));
+    assert!(second.observations(None).unwrap().is_empty());
+    first.clear_observations().unwrap();
+    assert!(first.observations(None).unwrap().is_empty());
 }

@@ -60,42 +60,62 @@ impl Verifier {
         Self { checks }
     }
 
-    /// Run every check and inspect the diff of `dir`.
+    pub fn configured(repo: &Path) -> Self {
+        let mut checks = vec![CheckSpec::new("diff-check", "git diff --check HEAD")];
+        if let Ok(raw) = std::env::var("MYRIAD_VERIFY_CHECKS")
+            && raw.split(',').any(|s| !s.trim().is_empty())
+        {
+            checks.extend(
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .map(|c| CheckSpec::new(c, c)),
+            );
+        } else if repo.join("Cargo.toml").is_file() {
+            checks.push(CheckSpec::new("workspace", "cargo test --workspace"));
+        }
+        Self::new(checks)
+    }
+
     pub fn verify(&self, dir: &Path, require_diff: bool) -> VerificationReport {
-        let diff_stat = git(dir, &["diff", "--stat", "HEAD"]).unwrap_or_default();
-        // `git diff` misses untracked files; status catches them.
-        let status = git(dir, &["status", "--porcelain"]).unwrap_or_default();
-        let diff_non_empty = !diff_stat.trim().is_empty() || !status.trim().is_empty();
-        let checks = self
-            .checks
-            .iter()
-            .map(|spec| {
-                let output = Command::new("bash")
-                    .arg("-c")
-                    .arg(&spec.command)
-                    .current_dir(dir)
-                    .output();
-                match output {
-                    Ok(output) => CheckResult {
-                        name: spec.name.clone(),
-                        passed: output.status.success(),
-                        output: format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&output.stdout),
-                            String::from_utf8_lossy(&output.stderr)
-                        ),
-                    },
-                    Err(error) => CheckResult {
-                        name: spec.name.clone(),
-                        passed: false,
-                        output: error.to_string(),
-                    },
-                }
-            })
-            .collect();
+        self.run(
+            dir,
+            require_diff,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    pub(crate) fn run(
+        &self,
+        dir: &Path,
+        require_diff: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> VerificationReport {
+        let stat = git(dir, &["diff", "--stat", "HEAD"]);
+        let status = git(dir, &["status", "--porcelain"]);
+        let valid = stat.is_some() && status.is_some();
+        let diff_non_empty =
+            valid && (!require_diff || status.is_some_and(|v| !v.trim().is_empty()));
+        let timeout = std::env::var("MYRIAD_VERIFY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300);
+        let mut checks = vec![];
+        for spec in &self.checks {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let (passed, output) = run_check(dir, &spec.command, timeout, cancel)
+                .unwrap_or_else(|e| (false, e.to_string()));
+            checks.push(CheckResult {
+                name: spec.name.clone(),
+                passed,
+                output,
+            });
+        }
         VerificationReport {
-            diff_stat,
-            diff_non_empty: diff_non_empty || !require_diff,
+            diff_stat: stat.unwrap_or_default(),
+            diff_non_empty: diff_non_empty && checks.len() == self.checks.len(),
             checks,
         }
     }
@@ -103,6 +123,62 @@ impl Verifier {
     /// Convenience for a git worktree.
     pub fn verify_worktree(&self, dir: &Path) -> VerificationReport {
         self.verify(dir, true)
+    }
+}
+
+// Runs on the blocking pool. File-backed output avoids pipe deadlocks and
+// bounds the bytes copied into the report, including for verbose builds.
+fn run_check(
+    dir: &Path,
+    command: &str,
+    seconds: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<(bool, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::time::{Duration, Instant};
+    let mut log = tempfile::tempfile()?;
+    let mut cmd = Command::new("bash");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .arg("-c")
+        .arg(command)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
+        .spawn()?;
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            log.seek(SeekFrom::Start(log.metadata()?.len().saturating_sub(32768)))?;
+            let mut buf = vec![];
+            log.take(32768).read_to_end(&mut buf)?;
+            return Ok((status.success(), String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let stopped = cancel.load(std::sync::atomic::Ordering::Acquire);
+        if stopped || started.elapsed() >= Duration::from_secs(seconds) {
+            // SAFETY: the live child was placed in its own process group above.
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok((
+                false,
+                if stopped {
+                    "cancelled"
+                } else {
+                    "verification timed out"
+                }
+                .into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -161,4 +237,15 @@ mod tests {
         let green = Verifier::new(vec![CheckSpec::new("ok", "true")]);
         assert!(green.verify_worktree(dir.path()).passed());
     }
+}
+
+#[test]
+fn timeout_and_bounded_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (ok, msg) = run_check(dir.path(), "sleep 10", 0, &cancel).unwrap();
+    assert!(!ok && msg.contains("timed out"));
+    let (ok, msg) = run_check(dir.path(), "printf '%040000d' 0", 5, &cancel).unwrap();
+    assert!(ok);
+    assert_eq!(msg.len(), 32768);
 }

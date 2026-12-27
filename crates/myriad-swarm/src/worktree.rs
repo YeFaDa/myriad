@@ -47,11 +47,11 @@ impl WorktreePool {
         let path_str = path
             .to_str()
             .with_context(|| format!("worktree path `{}` is not valid UTF-8", path.display()))?;
-        if path.exists() {
-            let _ = self.git_in(&self.repo, &["worktree", "remove", "--force", path_str]);
-            let _ = std::fs::remove_dir_all(&path);
-            let _ = self.git_in(&self.repo, &["branch", "-D", branch]);
-        }
+        anyhow::ensure!(
+            !path.exists(),
+            "worktree already exists: {}",
+            path.display()
+        );
         self.git_in(
             &self.repo,
             &["worktree", "add", "-b", branch, path_str, base],
@@ -63,17 +63,137 @@ impl WorktreePool {
         })
     }
 
-    /// Uncommitted diff of a worktree (staged + unstaged).
+    pub(crate) fn recover(&self, path: &Path) -> anyhow::Result<Worktree> {
+        let path = path.canonicalize()?;
+        anyhow::ensure!(
+            path.parent() == Some(self.root.canonicalize()?.as_path()),
+            "unexpected worktree location"
+        );
+        let common = |dir: &Path| {
+            self.git_in(
+                dir,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+        };
+        anyhow::ensure!(
+            common(&path)? == common(&self.repo)?,
+            "worktree belongs to another repository"
+        );
+        let branch = self
+            .git_in(&path, &["symbolic-ref", "--short", "HEAD"])?
+            .trim()
+            .to_owned();
+        anyhow::ensure!(
+            self.root.join(sanitize(&branch)).canonicalize()? == path,
+            "worker branch changed"
+        );
+        Ok(Worktree { branch, path })
+    }
+
+    /// Candidate diff, including commits made by prior checks.
     pub fn diff(&self, worktree: &Worktree) -> anyhow::Result<String> {
         // Record intent-to-add so brand-new files appear in the diff.
         self.git_in(&worktree.path, &["add", "-N", "-A"])?;
-        self.git_in(&worktree.path, &["diff", "HEAD"])
+        let base = self.git_in(
+            &worktree.path,
+            &[
+                "merge-base",
+                "HEAD",
+                self.git_in(&self.repo, &["rev-parse", "HEAD"])?.trim(),
+            ],
+        )?;
+        self.git_in(&worktree.path, &["diff", base.trim()])
     }
 
     /// Short diff stat, used by the verifier gate.
     pub fn diff_stat(&self, worktree: &Worktree) -> anyhow::Result<String> {
         self.git_in(&worktree.path, &["add", "-N", "-A"])?;
         self.git_in(&worktree.path, &["diff", "--stat", "HEAD"])
+    }
+
+    /// Build an isolated merge against the exact target tip. The index of
+    /// this checkout includes new files and is frozen before running checks.
+    pub(crate) fn integrate(
+        &self,
+        worker: &Worktree,
+        target: &str,
+        verifier: &crate::Verifier,
+        cancel: &std::sync::atomic::AtomicBool,
+        publish: bool,
+    ) -> anyhow::Result<crate::VerificationReport> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join("merge.lock"))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let tip = || -> anyhow::Result<String> {
+            anyhow::ensure!(
+                self.git_in(&self.repo, &["symbolic-ref", "--short", "HEAD"])?
+                    .trim()
+                    == target,
+                "check out target branch {target} before verifying"
+            );
+            Ok(self
+                .git_in(&self.repo, &["rev-parse", "HEAD"])?
+                .trim()
+                .to_owned())
+        };
+        let base = tip()?;
+        anyhow::ensure!(
+            !cancel.load(std::sync::atomic::Ordering::Acquire),
+            "verification cancelled"
+        );
+        if !self
+            .git_in(&worker.path, &["status", "--porcelain"])?
+            .trim()
+            .is_empty()
+        {
+            self.commit_all(worker, "Myriad worker candidate")?;
+        }
+        let candidate = self.git_in(&worker.path, &["rev-parse", "HEAD"])?;
+        let tmp = tempfile::tempdir_in(&self.root)?;
+        let dir = tmp.path().join("integration");
+        let path = dir.to_str().context("invalid integration path")?;
+        self.git_in(&self.repo, &["worktree", "add", "--detach", path, &base])?;
+        let result = (|| {
+            let git = |args: &[&str]| self.git_in(&dir, args);
+            git(&["merge", "--no-ff", "--no-commit", candidate.trim()])?;
+            let tree = git(&["write-tree"])?;
+            let report = verifier.run(&dir, true, cancel);
+            if report.passed() {
+                anyhow::ensure!(
+                    git(&["write-tree"])? == tree && git(&["diff", "--name-only"])?.is_empty(),
+                    "checks changed integration files"
+                );
+                if !publish {
+                    return Ok(report);
+                }
+                git(&["commit", "-m", &format!("merge {}", worker.branch)])?;
+                anyhow::ensure!(
+                    git(&["rev-parse", "HEAD^{tree}"])? == tree,
+                    "commit changed verified tree"
+                );
+                let sha = git(&["rev-parse", "HEAD"])?;
+                anyhow::ensure!(
+                    tip()? == base
+                        && self
+                            .git_in(
+                                &self.repo,
+                                &["status", "--porcelain", "--untracked-files=no"]
+                            )?
+                            .is_empty(),
+                    "target moved or dirty"
+                );
+                anyhow::ensure!(
+                    !cancel.load(std::sync::atomic::Ordering::Acquire),
+                    "verification cancelled"
+                );
+                self.git_in(&self.repo, &["merge", "--ff-only", sha.trim()])?;
+            }
+            Ok(report)
+        })();
+        let _ = self.git_in(&self.repo, &["worktree", "remove", "--force", path]);
+        result
     }
 
     /// Commit everything in the worktree.

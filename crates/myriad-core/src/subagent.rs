@@ -486,6 +486,9 @@ impl Tool for SubagentTool {
             .and_then(Value::as_str)
             .and_then(myriad_wire::normalize_reasoning_effort);
 
+        let Ok(permit) = ctx.budget.worker() else {
+            return ToolResult::error("shared worker limit reached");
+        };
         // Each child conversation is a first-class session, so it can be
         // inspected later and continued with `subagent_id`.
         let mut tree = match continue_id {
@@ -666,6 +669,7 @@ impl Tool for SubagentTool {
             child.set_allowlist(Some(vec![
                 "Read".into(),
                 "Grep".into(),
+                "Symbols".into(),
                 "Glob".into(),
                 "web_search".into(),
                 "web_fetch".into(),
@@ -733,6 +737,7 @@ impl Tool for SubagentTool {
             let notification_model = model.clone();
             let initial_task = task.to_string();
             tokio::spawn(async move {
+                let _permit = permit;
                 let forward = |turn_event: TurnEvent| {
                     if let (Some(notifier), Some(parent_session)) = (&event_notifier, &event_parent)
                     {

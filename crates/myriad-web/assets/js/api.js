@@ -80,6 +80,7 @@ export const api = {
     post(`/api/swarm/worker/${encodeURIComponent(id)}/${action}`, body),
 
   optimize: () => request('/api/optimize'),
+  pin: (index, enabled) => post('/api/compaction/pin', { index, enabled }),
   fold: (start, end, summary) => post('/api/compaction/fold', { start, end, summary }),
   unfold: (foldId) => post('/api/compaction/unfold', { fold_id: foldId }),
 };

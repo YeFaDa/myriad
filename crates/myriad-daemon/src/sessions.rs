@@ -87,7 +87,7 @@ pub struct LiveSession {
     pub swarm_monitor: Arc<StdMutex<Option<SwarmMonitor>>>,
     pub cancel_tx: watch::Sender<u64>,
     pub busy: Arc<AtomicBool>,
-    pub events: Arc<StdMutex<Vec<(u64, TurnEvent)>>>,
+    pub events: Arc<StdMutex<std::collections::VecDeque<(u64, TurnEvent)>>>,
     pub next_seq: Arc<AtomicU64>,
     pub unresolved: Arc<StdMutex<UnresolvedSpecs>>,
     pub tx: broadcast::Sender<(usize, TurnEvent)>,
@@ -114,10 +114,9 @@ impl LiveSession {
     fn emit(&self, event: TurnEvent) {
         let mut buf = self.events.lock().unwrap();
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
-        buf.push((seq, event.clone()));
+        buf.push_back((seq, event.clone()));
         if buf.len() > MAX_BUFFERED_EVENTS {
-            let excess = buf.len() - MAX_BUFFERED_EVENTS;
-            buf.drain(..excess);
+            buf.pop_front();
         }
         let _ = self.tx.send((seq as usize, event));
     }
@@ -203,12 +202,6 @@ impl SessionManager {
         self.sessions.lock().await.get(session_id).cloned()
     }
 
-    pub async fn is_busy(&self, session_id: &str) -> bool {
-        self.get(session_id)
-            .await
-            .is_some_and(|live| live.busy.load(Ordering::SeqCst))
-    }
-
     pub async fn evict(&self, session_id: &str) {
         self.sessions.lock().await.remove(session_id);
     }
@@ -289,7 +282,7 @@ impl SessionManager {
 
     pub async fn poll_events(&self, session_id: &str, since: usize) -> Option<Value> {
         let live = self.get(session_id).await?;
-        let (slice, next) = {
+        let (slice, next, gap) = {
             let buf = live.events.lock().unwrap();
             let since_u64 = since as u64;
             let slice: Vec<TurnEvent> = buf
@@ -297,7 +290,11 @@ impl SessionManager {
                 .filter(|(seq, _)| *seq >= since_u64)
                 .map(|(_, ev)| ev.clone())
                 .collect();
-            (slice, live.next_seq.load(Ordering::SeqCst) as usize)
+            (
+                slice,
+                live.next_seq.load(Ordering::SeqCst) as usize,
+                buf.front().is_some_and(|(n, _)| *n > since_u64),
+            )
         };
         let busy = live.busy.load(Ordering::SeqCst);
         let state_json = match live.orchestrator.try_lock() {
@@ -309,7 +306,7 @@ impl SessionManager {
                     .and_then(|s| s.provider_name.clone());
                 json!({
                     "session_id": session_id,
-                    "events": slice,
+                    "events": slice, "snapshot_required":gap,
                     "next": next,
                     "busy": busy,
                     "mode": orch.mode().to_string(),
@@ -329,7 +326,7 @@ impl SessionManager {
             }
             Err(_) => json!({
                 "session_id": session_id,
-                "events": slice,
+                "events": slice, "snapshot_required":gap,
                 "next": next,
                 "busy": busy,
                 "mode": "busy",
@@ -793,7 +790,7 @@ async fn build_live_session(
         swarm_monitor: Arc::new(StdMutex::new(Some(swarm_monitor))),
         cancel_tx,
         busy: Arc::new(AtomicBool::new(false)),
-        events: Arc::new(StdMutex::new(Vec::new())),
+        events: Default::default(),
         next_seq: Arc::new(AtomicU64::new(0)),
         unresolved: Arc::new(StdMutex::new(unresolved)),
         tx,
@@ -920,7 +917,7 @@ async fn run_live_turn(live: Arc<LiveSession>, message: String, initial_cancel: 
         return;
     }
 
-    orch.begin_user_turn();
+    orch.begin_goal(&message);
     orch.agent_mut().set_cancel(Some(cancel_rx.clone()));
     live.emit(TurnEvent::Mode {
         mode: orch.mode().to_string(),
@@ -959,7 +956,7 @@ async fn run_live_turn(live: Arc<LiveSession>, message: String, initial_cancel: 
     let mut result = Err(OrchestratorError::Agent(anyhow::anyhow!("not run")));
     let mut interrupted = false;
 
-    for handoff_round in 0..=2 {
+    for handoff_round in 0..=myriad_core::Orchestrator::MAX_HANDOFFS {
         apply_catalog_limits_for_active_slot(&mut orch, &live.config, &live.provider_config);
         let round_res = {
             let live_ref = Arc::clone(&live);
@@ -988,36 +985,11 @@ async fn run_live_turn(live: Arc<LiveSession>, message: String, initial_cancel: 
             interrupted = true;
             break;
         }
-        if let Err(err) = &result {
-            let guardrail_tripped = matches!(
-                err,
-                OrchestratorError::StepLimit { .. } | OrchestratorError::FailureLimit { .. }
-            );
-            if guardrail_tripped && orch.is_enabled() && handoff_round < 2 {
-                live.emit(TurnEvent::Mode {
-                    mode: orch.mode().to_string(),
-                });
-                current_prompt = "Review the guardrail pause above, inspect what was completed, and either hand off a corrected continuation plan via `exit_plan_mode` or report the block to the user.".into();
-                is_plan_prefix = false;
-                continue;
-            }
-            break;
-        }
-        if orch.is_enabled()
-            && handoff_round < 2
-            && let Some(next_mode) = orch.take_last_handoff()
-        {
+        if let Some((mode, prompt)) = orch.continuation(handoff_round, result.as_ref().err()) {
             live.emit(TurnEvent::Mode {
-                mode: next_mode.to_string(),
+                mode: mode.to_string(),
             });
-            current_prompt = match next_mode {
-                Mode::Execute => {
-                    "Plan approved. Execute the plan in order and verify each check.".into()
-                }
-                Mode::Plan => {
-                    "Review the execution report above and provide an updated continuation plan or final answer.".into()
-                }
-            };
+            current_prompt = prompt.into();
             is_plan_prefix = false;
             continue;
         }
@@ -1190,13 +1162,13 @@ mod tests {
             .insert(sid.clone(), live.clone());
         let wait_idle = || async {
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                while manager.is_busy(&sid).await {
+                while live.busy.load(Ordering::SeqCst) {
                     tokio::task::yield_now().await;
                 }
             })
             .await
             .unwrap();
-            assert!(matches!(live.events.lock().unwrap().last(),
+            assert!(matches!(live.events.lock().unwrap().back(),
                 Some((_, TurnEvent::Done { stop_reason, .. })) if stop_reason == "interrupted"));
         };
 
@@ -1246,6 +1218,29 @@ mod tests {
         let mut orch = live.orchestrator.lock().await;
         live.refresh_session(&mut orch).unwrap();
         assert_eq!(orch.agent().compaction(), local.compaction());
+        drop(orch);
+        // A slow subscriber can recover from the ring until its cursor expires.
+        let cursor = live.next_seq.load(Ordering::SeqCst) as usize;
+        let (_, mut rx, _) = manager.subscribe(&sid, cursor, None).await.unwrap();
+        for _ in 0..32 {
+            live.emit(TurnEvent::Text { text: "x".into() });
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        let (backlog, _, _) = manager.subscribe(&sid, cursor, None).await.unwrap();
+        assert_eq!(backlog.len(), 32);
+        assert_eq!(backlog[0].0, cursor);
+        for _ in 0..MAX_BUFFERED_EVENTS {
+            live.emit(TurnEvent::Text { text: "y".into() });
+        }
+        let poll = manager.poll_events(&sid, cursor).await.unwrap();
+        assert_eq!(poll["snapshot_required"], true);
+        assert_eq!(
+            poll["events"].as_array().unwrap().len(),
+            MAX_BUFFERED_EVENTS
+        );
     }
 
     #[test]

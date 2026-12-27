@@ -5,6 +5,7 @@
 //! on-demand LSP support.
 
 pub mod approval;
+pub mod budget;
 pub mod checkpoint;
 pub mod context;
 pub mod hooks;
@@ -14,7 +15,9 @@ pub mod registry;
 pub mod sandbox;
 pub mod tools;
 
-pub use approval::{ApprovalDecision, ApprovalHandler, ApprovalMode, ApprovalPolicy, ApprovalRequest};
+pub use approval::{
+    ApprovalDecision, ApprovalHandler, ApprovalMode, ApprovalPolicy, ApprovalRequest,
+};
 pub use checkpoint::{CheckpointStore, FileBackup, RestoreReport};
 pub use context::ToolContext;
 pub use hooks::{HookDecision, Hooks};

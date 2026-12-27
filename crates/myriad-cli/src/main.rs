@@ -221,13 +221,7 @@ fn build_session(
 
     let mut options = myriad_core::agent::AgentOptions::new(&model);
     options.memory = config.memory;
-    options.system = render_system_prompt(
-        None,
-        config,
-        cwd,
-        session_workspace,
-        Some(&scratch_dir),
-    );
+    options.system = render_system_prompt(None, config, cwd, session_workspace, Some(&scratch_dir));
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
     options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
@@ -785,10 +779,9 @@ impl Driver {
             self.active_agent = idx;
         }
         let active_def = self.agents.get(self.active_agent).cloned();
-        let scratch_dir = self
-            .session
-            .as_ref()
-            .and_then(|(_, _, _, orch)| orch.agent().scratch_dir().map(std::path::Path::to_path_buf));
+        let scratch_dir = self.session.as_ref().and_then(|(_, _, _, orch)| {
+            orch.agent().scratch_dir().map(std::path::Path::to_path_buf)
+        });
         let rendered_system = active_def.as_ref().map(|def| {
             render_agent_system(
                 def,
@@ -1113,10 +1106,9 @@ impl Driver {
                 }
             };
             self.active_agent = target_idx;
-            let scratch_dir = self
-                .session
-                .as_ref()
-                .and_then(|(_, _, _, orch)| orch.agent().scratch_dir().map(std::path::Path::to_path_buf));
+            let scratch_dir = self.session.as_ref().and_then(|(_, _, _, orch)| {
+                orch.agent().scratch_dir().map(std::path::Path::to_path_buf)
+            });
             let def = &self.agents[target_idx];
             let rendered = render_agent_system(
                 def,
@@ -1663,9 +1655,9 @@ impl Driver {
                     return;
                 }
                 let list = self.projects.list().unwrap_or_default();
-                let found = list.into_iter().find(|p| {
-                    p.id == key || p.name.eq_ignore_ascii_case(key) || p.path == key
-                });
+                let found = list
+                    .into_iter()
+                    .find(|p| p.id == key || p.name.eq_ignore_ascii_case(key) || p.path == key);
                 let Some(entry) = found else {
                     notice(
                         events,
@@ -2417,7 +2409,7 @@ impl Driver {
             return;
         }
 
-        orch.begin_user_turn();
+        orch.begin_goal(input);
         status(events, orch, true);
         // The agent loop consumes the interrupt signal itself so the turn can
         // finalize its checkpoint instead of being dropped mid-flight.
@@ -2425,7 +2417,7 @@ impl Driver {
         let mut is_plan_prefix = prompt_override.is_none() && input.starts_with("/plan ");
         let mut current_prompt = prompt_override.unwrap_or_else(|| input.to_string());
 
-        for handoff_round in 0..=2 {
+        for handoff_round in 0..=myriad_core::Orchestrator::MAX_HANDOFFS {
             let cat_snap = catalog.lock().unwrap().clone();
             apply_catalog_limits_for_active(orch, config, pcfg, &cat_snap);
             let sink = events.clone();
@@ -2486,11 +2478,6 @@ impl Driver {
                 }
                 Err(error) => {
                     let message = error.to_string();
-                    let guardrail_tripped = matches!(
-                        error,
-                        myriad_core::OrchestratorError::StepLimit { .. }
-                            | myriad_core::OrchestratorError::FailureLimit { .. }
-                    );
                     if message.contains("step limit") {
                         metrics.step_rollbacks += 1;
                     } else if message.contains("failure limit") {
@@ -2501,7 +2488,7 @@ impl Driver {
                         events,
                         myriad_tui::UiEvent::Turn(TurnEvent::Error { message }),
                     );
-                    if guardrail_tripped && orch.is_enabled() && handoff_round < 2 {
+                    if let Some((_, prompt)) = orch.continuation(handoff_round, Some(&error)) {
                         status(events, orch, true);
                         notice(
                             events,
@@ -2511,7 +2498,7 @@ impl Driver {
                                 orch.agent().model()
                             ),
                         );
-                        current_prompt = "Review the guardrail pause above, inspect what was completed, and either hand off a corrected continuation plan via `exit_plan_mode` or report the block to the user.".into();
+                        current_prompt = prompt.into();
                         is_plan_prefix = false;
                         continue;
                     }
@@ -2519,20 +2506,14 @@ impl Driver {
                 }
             }
 
-            if orch.is_enabled()
-                && handoff_round < 2
-                && let Some(next_mode) = orch.take_last_handoff()
-            {
+            if let Some((next_mode, prompt)) = orch.continuation(handoff_round, None) {
                 status(events, orch, true);
                 notice(
                     events,
                     myriad_tui::NoticeLevel::Info,
                     format!("handoff \u{2192} {next_mode} ({})", orch.agent().model()),
                 );
-                current_prompt = match next_mode {
-                    Mode::Execute => "Plan approved. Execute the plan in order and verify each check.".into(),
-                    Mode::Plan => "Review the execution report above and provide an updated continuation plan or final answer.".into(),
-                };
+                current_prompt = prompt.into();
                 is_plan_prefix = false;
                 continue;
             }
@@ -2917,7 +2898,8 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     };
 
     if let Some(orch) = orchestrator.as_mut() {
-        for warn in attach_configured_extensions(orch.agent_mut().tools_mut(), &config, &cwd).await {
+        for warn in attach_configured_extensions(orch.agent_mut().tools_mut(), &config, &cwd).await
+        {
             eprintln!("warn: {warn}");
         }
     }
@@ -2979,7 +2961,7 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
             .with_session_workspace(session_workspace)
             .with_swarm_monitor(swarm_monitor)
             .with_daemon_attached(daemon_attached)
-        .with_daemon_enabled(!standalone)
+            .with_daemon_enabled(!standalone)
             .with_background_notifications(background_notifier, background_rx)
             .with_background_events(background_event_notifier, background_event_rx),
     ));
@@ -3257,6 +3239,7 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             let outcome = {
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
                 orchestrator.agent_mut().set_cancel(Some(cancel_rx));
+                orchestrator.agent_mut().set_budget(Default::default());
                 let turn = orchestrator.plan(goal.trim(), render_event);
                 tokio::pin!(turn);
                 loop {
@@ -3343,7 +3326,14 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         let outcome = {
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
             orchestrator.agent_mut().set_cancel(Some(cancel_rx));
-            let turn = orchestrator.turn(input, render_event);
+            let turn = async {
+                if orchestrator.is_enabled() {
+                    orchestrator.agent_mut().set_budget(Default::default());
+                    orchestrator.turn(input, render_event).await
+                } else {
+                    orchestrator.run_goal(input, render_event).await
+                }
+            };
             tokio::pin!(turn);
             loop {
                 tokio::select! {

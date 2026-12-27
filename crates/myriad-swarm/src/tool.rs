@@ -35,7 +35,7 @@ const WORKER_MAX_CONSECUTIVE_ERRORS: usize = 5;
 use crate::mailbox::Mailbox;
 use crate::runtime::{SwarmRuntime, WorkerContext, WorkerLog};
 use crate::task::TaskStatus;
-use crate::verifier::{CheckSpec, Verifier};
+use crate::verifier::Verifier;
 use crate::worktree::Worktree;
 
 /// Swarm command mode (`/swarm` vs `/swarm audit` / `/swarm-audit`).
@@ -148,6 +148,7 @@ pub struct SwarmSnapshot {
 /// Read-only live handle for observing an in-process [`SwarmTool`].
 #[derive(Clone)]
 pub struct SwarmMonitor {
+    plan_mode: Arc<AtomicBool>,
     runtime: Arc<SwarmRuntime>,
     in_place_workers: Arc<Mutex<HashMap<String, InPlaceHandle>>>,
     worktree_models: Arc<Mutex<HashMap<String, String>>>,
@@ -181,7 +182,7 @@ impl SwarmMonitor {
             let diff = self.runtime.worker_diff(&task.id).unwrap_or_default();
             let status = match outcomes.get(&task.id) {
                 Some(WorkerState::Failed(_)) => TaskStatus::Failed,
-                Some(WorkerState::Done(_)) if task.status != TaskStatus::Merged => {
+                Some(WorkerState::Done(_)) if task.status == TaskStatus::Running => {
                     TaskStatus::Waiting
                 }
                 Some(WorkerState::Running) => TaskStatus::Running,
@@ -292,7 +293,18 @@ impl SwarmMonitor {
     }
 
     pub async fn verify(&self, task_id: &str, target: &str) -> anyhow::Result<bool> {
-        Ok(self.runtime.verify_and_merge(task_id, target)?.passed())
+        anyhow::ensure!(
+            !self.plan_mode.load(Ordering::SeqCst),
+            "verification disabled in Plan mode"
+        );
+        anyhow::ensure!(
+            matches!(
+                self.outcomes.lock().unwrap().get(task_id),
+                Some(WorkerState::Done(_))
+            ),
+            "worker did not complete successfully"
+        );
+        Ok(self.runtime.check(task_id, target, true).await?.passed())
     }
 }
 
@@ -339,7 +351,7 @@ impl SwarmTool {
         plan_mode: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
         let workspace = workspace.into();
-        let verifier = Verifier::new(vec![CheckSpec::new("diff-check", "git diff --check")]);
+        let verifier = Verifier::configured(&workspace);
         let runtime = Arc::new(SwarmRuntime::new(&workspace, verifier)?);
         Ok(Self {
             workspace,
@@ -359,6 +371,7 @@ impl SwarmTool {
     /// Return a cloneable [`SwarmMonitor`] for live UI observation.
     pub fn monitor(&self) -> SwarmMonitor {
         SwarmMonitor {
+            plan_mode: self.plan_mode.clone(),
             runtime: Arc::clone(&self.runtime),
             in_place_workers: Arc::clone(&self.in_place_workers),
             worktree_models: Arc::clone(&self.worktree_models),
@@ -498,6 +511,7 @@ impl SwarmTool {
             agent.set_allowlist(Some(vec![
                 "Read".into(),
                 "Grep".into(),
+                "Symbols".into(),
                 "Glob".into(),
                 "web_search".into(),
                 "web_fetch".into(),
@@ -509,6 +523,8 @@ impl SwarmTool {
 
     fn spawn_in_place(
         &self,
+        parent: &ToolContext,
+        permit: tokio::sync::OwnedSemaphorePermit,
         task_id: String,
         prompt: String,
         role: Option<String>,
@@ -520,7 +536,7 @@ impl SwarmTool {
         timeout_secs: u64,
     ) -> ToolResult {
         let model_label = slot.display_label();
-        let agent = self.build_worker_agent(
+        let mut agent = self.build_worker_agent(
             &self.workspace,
             role.as_deref(),
             &slot,
@@ -530,6 +546,7 @@ impl SwarmTool {
             max_rounds,
             timeout_secs,
         );
+        agent.inherit_worker_policy(parent);
         let mailbox = Mailbox::new();
         let rx = mailbox.register(&task_id);
         // Without a declared parent the mailbox `allowed()` gate rejects
@@ -581,6 +598,7 @@ impl SwarmTool {
         let runtime = Arc::clone(&self.runtime);
         let msg_task_id = task_id.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let result = std::panic::AssertUnwindSafe(AgentWorker::new(agent).run(ctx, prompt))
                 .catch_unwind()
                 .await
@@ -612,6 +630,8 @@ impl SwarmTool {
 
     fn spawn_worktree(
         &self,
+        parent: &ToolContext,
+        permit: tokio::sync::OwnedSemaphorePermit,
         task_id: String,
         prompt: String,
         role: Option<String>,
@@ -646,9 +666,11 @@ impl SwarmTool {
             .unwrap()
             .insert(task_id.clone(), WorkerState::Running);
 
+        let parent = parent.clone();
         let spawn_res =
             self.runtime
                 .spawn_worker(&task_id, &branch, Some("lead"), move |ctx| async move {
+                    let _permit = permit;
                     let mut system = SystemPrompt::new();
                     if let Some(role_name) = role.as_deref()
                         && let Ok(instructions) = load_profile_from(&profile_dirs, role_name)
@@ -677,6 +699,7 @@ impl SwarmTool {
                     }
                     let mut agent =
                         Agent::new(slot.provider, ToolRegistry::core(), worker_ctx, options);
+                    agent.inherit_worker_policy(&parent);
                     agent.set_context_limit(context_limit);
                     let result =
                         std::panic::AssertUnwindSafe(AgentWorker::new(agent).run(ctx, prompt))
@@ -721,16 +744,17 @@ impl Tool for SwarmTool {
         let effort_levels = "a level advertised for that model in the live catalog (names or numbers, e.g. low/high/max, 1/2/3)";
         ToolSpec {
             name: "Swarm".into(),
-            description: "Coordinate parallel swarm workers (`task_add`, `spawn`, `status`, `wait`, `steer`, `verify`, `kill`). In Plan mode, `spawn` is restricted to read-only scouts and `verify` is disabled.".into(),
+            description: "For competing approaches, spawn separate worktrees, check each without merging, compare reports, then verify only the chosen winner. Coordinate parallel swarm workers (`task_add`, `spawn`, `status`, `wait`, `steer`, `verify`, `kill`). In Plan mode, `spawn` is restricted to read-only scouts and `verify` is disabled.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["task_add", "spawn", "status", "wait", "steer", "verify", "kill"],
+                        "enum": ["task_add", "spawn", "status", "wait", "steer", "check", "compare", "verify", "kill"],
                         "description": "Swarm operation to perform."
                     },
                     "task_id": { "type": "string", "description": "Task / worker identifier." },
+                    "candidates":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":4,"description":"Finished worktree task IDs for compare. Checks integration without publishing."},
                     "title": { "type": "string", "description": "Short task title (for task_add)." },
                     "deps": { "type": "array", "items": { "type": "string" }, "description": "Dependency task IDs (for task_add)." },
                     "prompt": { "type": "string", "description": "Worker assignment prompt (for spawn)." },
@@ -814,8 +838,13 @@ impl Tool for SwarmTool {
                 let use_worktree = !in_plan_mode && requested_wt && self.is_git_repo();
                 let sandbox = ctx.sandbox().cloned();
                 let confine_reads = ctx.reads_confined();
+                let Ok(permit) = ctx.budget.worker() else {
+                    return ToolResult::error("shared worker limit reached");
+                };
                 if use_worktree {
                     self.spawn_worktree(
+                        ctx,
+                        permit,
                         task_id.to_string(),
                         prompt.to_string(),
                         role,
@@ -827,6 +856,8 @@ impl Tool for SwarmTool {
                     )
                 } else {
                     self.spawn_in_place(
+                        ctx,
+                        permit,
                         task_id.to_string(),
                         prompt.to_string(),
                         role,
@@ -947,7 +978,41 @@ impl Tool for SwarmTool {
                     ToolResult::error(format!("no running worker `{task_id}`"))
                 }
             }
-            "verify" => {
+            "compare" => {
+                if in_plan_mode {
+                    return ToolResult::error("comparison requires Execute mode");
+                }
+                let Some(ids) = input["candidates"].as_array() else {
+                    return ToolResult::error("expected candidates");
+                };
+                let tasks: std::collections::BTreeSet<_> =
+                    ids.iter().filter_map(Value::as_str).collect();
+                if !(2..=4).contains(&ids.len())
+                    || tasks.len() != ids.len()
+                    || !tasks.iter().all(|id| {
+                        matches!(
+                            self.outcomes.lock().unwrap().get(*id),
+                            Some(WorkerState::Done(_))
+                        )
+                    })
+                {
+                    return ToolResult::error("expected 2-4 distinct finished worktree workers");
+                }
+                let target = input["target"].as_str().unwrap_or("main");
+                let mut reports = vec![];
+                for id in tasks {
+                    let report = match self.runtime.check(id, target, false).await {
+                        Ok(r) => {
+                            json!({"id":id,"passed":r.passed(),"diff_stat":r.diff_stat,"checks":r.checks})
+                        }
+                        Err(e) => json!({"id":id,"passed":false,"error":e.to_string()}),
+                    };
+                    reports.push(report);
+                }
+                reports.sort_by_key(|r| r["passed"] != true);
+                ToolResult::ok(json!({"published":false,"candidates":reports}).to_string())
+            }
+            "check" | "verify" => {
                 if in_plan_mode {
                     return ToolResult::error(
                         "`Swarm(action=\"verify\")` is disabled in Plan mode; call `exit_plan_mode` first",
@@ -978,7 +1043,11 @@ impl Tool for SwarmTool {
                     .get("target")
                     .and_then(Value::as_str)
                     .unwrap_or("main");
-                match self.runtime.verify_and_merge(task_id, target) {
+                match self
+                    .runtime
+                    .check(task_id, target, action == "verify")
+                    .await
+                {
                     Ok(report) => ToolResult::ok(
                         serde_json::to_string_pretty(&json!({
                             "passed": report.passed(),

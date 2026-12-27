@@ -11,7 +11,7 @@ use myriad_core::session::SessionStore;
 use myriad_core::stream::session_to_transcript;
 use myriad_core::subagent::{BackgroundSubagentNotification, SubagentModelResolver, SubagentTool};
 use myriad_swarm::{
-    AgentWorker, CheckSpec, SwarmRuntime, SwarmTool, TaskStatus, Verifier, WorkerModelResolver,
+    AgentWorker, SwarmRuntime, SwarmTool, TaskStatus, Verifier, WorkerModelResolver,
 };
 use myriad_tools::{ToolContext, ToolRegistry};
 use myriad_wire::{Message, Provider, validate_reasoning_effort};
@@ -80,23 +80,23 @@ pub struct DaemonState {
 impl DaemonState {
     pub fn new(store: Store, repo: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let workspace = repo.into();
-        let checks = std::env::var("MYRIAD_VERIFY_CHECKS")
-            .map(|raw| {
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|check| !check.is_empty())
-                    .map(|check| CheckSpec::new(check, check))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|_| vec![CheckSpec::new("diff-check", "git diff --check")]);
-        let runtime = SwarmRuntime::new(&workspace, Verifier::new(checks))?;
+        let runtime = SwarmRuntime::new(&workspace, Verifier::configured(&workspace))?;
         {
             // Restore persisted tasks into the live graph.
             let persisted = store.load_graph()?;
             let mut graph = runtime.graph();
             for task in persisted.tasks() {
                 graph.add(task.id.clone(), task.title.clone(), task.deps.clone());
-                graph.restore_status(&task.id, task.status);
+                let suspended = task.worktree.is_some()
+                    && matches!(task.status, TaskStatus::Running | TaskStatus::Verifying);
+                graph.restore_status(
+                    &task.id,
+                    if suspended {
+                        TaskStatus::Waiting
+                    } else {
+                        task.status
+                    },
+                );
                 if let (Some(worker), Some(worktree)) = (&task.worker, &task.worktree) {
                     graph.assign(&task.id, worker.clone(), worktree.clone());
                 }
@@ -561,15 +561,13 @@ impl DaemonState {
             ));
         }
 
-        orch.begin_user_turn();
         let outcome = orch
-            .turn(&message, &mut |_| {})
+            .run_goal(&message, |_| {})
             .await
             .map_err(|e| RpcError {
                 code: -32000,
                 message: e.to_string(),
             })?;
-        orch.finish_user_turn();
         let _ = orch.sync_session_meta(meta.agent.as_deref(), None);
         let summary = orch.agent().session().summary();
         let _ = self
@@ -1091,6 +1089,7 @@ impl DaemonState {
                                 agent.set_allowlist(Some(vec![
                                     "Read".into(),
                                     "Grep".into(),
+                                    "Symbols".into(),
                                     "Glob".into(),
                                     "web_search".into(),
                                     "web_fetch".into(),
@@ -1157,6 +1156,15 @@ impl DaemonState {
                 let task_id = field(&params, "task_id")?;
                 self.runtime.kill(&task_id);
                 Ok(json!({ "killed": task_id }))
+            }
+            "swarm.recover" => {
+                let id = field(&params, "task_id")?;
+                self.runtime.recover_candidate(&id).map_err(|e| RpcError {
+                    code: -32000,
+                    message: e.to_string(),
+                })?;
+                self.persist()?;
+                Ok(json!({"recovered":id,"replayed":false}))
             }
             "swarm.verify" => {
                 let task_id = field(&params, "task_id")?;
