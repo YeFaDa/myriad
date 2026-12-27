@@ -36,6 +36,11 @@ pub enum TurnEvent {
         summary: String,
         arguments: Value,
     },
+    /// Incremental live output chunk streamed while a tool (e.g. `Bash`) runs.
+    ToolOutput {
+        id: String,
+        chunk: String,
+    },
     ToolFinished {
         id: String,
         name: String,
@@ -113,6 +118,7 @@ impl TurnEvent {
                 name,
                 arguments,
             },
+            AgentEvent::ToolOutput { id, chunk } => Self::ToolOutput { id, chunk },
             AgentEvent::ToolCallFinished {
                 id,
                 name,
@@ -485,6 +491,12 @@ pub fn history_to_transcript(messages: &[myriad_wire::Message]) -> Vec<Transcrip
                                 user_text.push('\n');
                             }
                             user_text.push_str(chunk);
+                        }
+                        ContentBlock::Image { media_type, .. } => {
+                            if !user_text.is_empty() {
+                                user_text.push('\n');
+                            }
+                            user_text.push_str(&format!("[image: {media_type}]"));
                         }
                         ContentBlock::ToolResult(res) => {
                             if let Some(&idx) = tool_index.get(&res.tool_call_id)

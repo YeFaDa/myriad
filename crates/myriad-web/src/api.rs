@@ -21,7 +21,7 @@ use myriad_core::orchestrator::{
     Guardrails, Mode, ModelSlot, ModelSpec, Orchestrator, OrchestratorError, SavedOrchConfig,
 };
 use myriad_core::project::{ProjectEntry, project_id_for};
-use myriad_core::prompt::{AgentDef, SystemPrompt, discover_primary_agents, discover_project_rules};
+use myriad_core::prompt::{AgentDef, discover_primary_agents};
 use myriad_core::session::{SessionSummary, SessionTree, TurnCheckpoint, ephemeral_workspace};
 use myriad_core::stream::{
     TurnEvent, attach_subagent_transcripts, session_to_transcript, stop_reason_label, text_diff,
@@ -441,24 +441,18 @@ fn apply_web_catalog_limits(
 
 fn render_agent_system_for_web(
     def: &AgentDef,
+    config: &Config,
     workspace: &std::path::Path,
     session_workspace: Option<&std::path::Path>,
     scratch_dir: Option<&std::path::Path>,
 ) -> String {
-    let mut system = SystemPrompt::new().base(&def.prompt);
-    if let Some(ws) = session_workspace
-        && let Some(rules) = discover_project_rules(ws)
-    {
-        system = system.project_rules(rules);
-    }
-    for line in myriad_core::prompt::workspace_context_lines(
+    myriad_core::session_builder::render_system_prompt(
+        Some(&def.prompt),
+        config,
         workspace,
         session_workspace,
         scratch_dir,
-    ) {
-        system = system.dynamic(line);
-    }
-    system.render()
+    )
 }
 
 fn canonical_path_string(path: &Path) -> String {
@@ -611,6 +605,7 @@ fn rebind_web_workspace(
             });
         let sys = render_agent_system_for_web(
             def,
+            &guard.config,
             &guard.workspace,
             guard.session_workspace.as_deref(),
             Some(&scratch),
@@ -842,6 +837,7 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         let def = guard.agents[idx].clone();
         let sys = render_agent_system_for_web(
             &def,
+            &guard.config,
             &guard.workspace,
             guard.session_workspace.as_deref(),
             orch.agent().scratch_dir(),
@@ -952,7 +948,12 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         Err(error) => return Response::error("400 Bad Request", error.to_string()),
     };
     let provider_arc: Arc<dyn myriad_wire::Provider> = Arc::from(built);
-    let tools = ToolRegistry::core();
+    let mut tools = ToolRegistry::core();
+    for warn in
+        myriad_core::session_builder::attach_configured_extensions(&mut tools, &guard.config, &guard.workspace).await
+    {
+        eprintln!("warn: {warn}");
+    }
     let mut options = AgentOptions::new(&config.model);
     options.memory = guard.config.memory;
     options.max_tool_rounds = guard.config.agent.max_tool_rounds.filter(|&r| r > 0);
@@ -971,25 +972,15 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
     } else {
         myriad_core::agent::scratch_root_for(session.id())
     };
-    let mut sys = SystemPrompt::new();
-    if let Some(ws) = guard.session_workspace.as_deref()
-        && let Some(rules) = discover_project_rules(ws)
-    {
-        sys = sys.project_rules(rules);
-    }
-    for line in myriad_core::prompt::workspace_context_lines(
+    options.system = myriad_core::session_builder::render_system_prompt(
+        None,
+        &guard.config,
         &guard.workspace,
         guard.session_workspace.as_deref(),
         Some(&scratch_dir),
-    ) {
-        sys = sys.dynamic(line);
-    }
-    options.system = sys.render();
-    let mut tool_ctx =
-        ToolContext::new(&guard.workspace).with_hooks(guard.config.hooks.hooks());
-    if let Ok(Some(policy)) = guard.config.sandbox.policy(&guard.workspace) {
-        tool_ctx = tool_ctx.with_sandbox(policy);
-    }
+    );
+    let tool_ctx = myriad_core::session_builder::build_tool_context(&guard.config, &guard.workspace)
+        .unwrap_or_else(|_| ToolContext::new(&guard.workspace));
     let agent = Agent::new(provider_arc, tools, tool_ctx, options).with_session(session);
     let mut orchestrator =
         Orchestrator::new(agent, Guardrails::default()).with_provider_name(provider.clone());
@@ -1173,6 +1164,51 @@ pub async fn run_turn(
     initial_cancel: u64,
     sink: &mut (dyn FnMut(TurnEvent) + Send),
 ) -> TurnReport {
+    run_turn_with_images(state, message, &[], initial_cancel, sink).await
+}
+
+fn parse_turn_images(payload: &Value) -> Result<Vec<(String, String)>, String> {
+    let Some(arr) = payload.get("images").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    if arr.len() > 4 {
+        return Err("at most 4 images allowed per message".into());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let media_type = item
+            .get("media_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let data = item
+            .get("data")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !matches!(
+            media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            return Err(format!("unsupported image media_type `{media_type}`"));
+        }
+        if data.is_empty() || data.len() > 6_800_000 {
+            return Err("invalid image payload size (max ~5 MiB per image)".into());
+        }
+        out.push((media_type, data));
+    }
+    Ok(out)
+}
+
+pub async fn run_turn_with_images(
+    state: &Arc<Mutex<WebState>>,
+    message: &str,
+    images: &[(String, String)],
+    initial_cancel: u64,
+    sink: &mut (dyn FnMut(TurnEvent) + Send),
+) -> TurnReport {
     state.lock().await.emit_status(true);
     // Snapshot everything the handoff loop needs BEFORE taking the
     // orchestrator lock. The loop must never await the WebState lock while
@@ -1275,6 +1311,15 @@ pub async fn run_turn(
             let mut forward = |event: AgentEvent| sink(TurnEvent::from_agent(event));
             if is_plan_prefix {
                 orch.plan(&current_prompt, &mut forward).await
+            } else if handoff_round == 0 && !images.is_empty() {
+                let mut blocks = Vec::with_capacity(images.len() + 1);
+                if !current_prompt.is_empty() {
+                    blocks.push(myriad_wire::ContentBlock::text(current_prompt.clone()));
+                }
+                for (media_type, data) in images {
+                    blocks.push(myriad_wire::ContentBlock::image(media_type, data));
+                }
+                orch.turn_with_blocks(blocks, &mut forward).await
             } else {
                 orch.turn(&current_prompt, &mut forward).await
             }
@@ -1427,7 +1472,11 @@ async fn chat(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         .unwrap_or_default()
         .trim()
         .to_string();
-    if message.is_empty() {
+    let images = match parse_turn_images(&payload) {
+        Ok(imgs) => imgs,
+        Err(err) => return Response::error("400 Bad Request", err),
+    };
+    if message.is_empty() && images.is_empty() {
         return Response::error("400 Bad Request", "empty message");
     }
 
@@ -1489,7 +1538,11 @@ async fn chat_stream(request: &Request, state: &Arc<Mutex<WebState>>) -> Respons
         .unwrap_or_default()
         .trim()
         .to_string();
-    if message.is_empty() {
+    let images = match parse_turn_images(&payload) {
+        Ok(imgs) => imgs,
+        Err(err) => return Response::error("400 Bad Request", err),
+    };
+    if message.is_empty() && images.is_empty() {
         return Response::error("400 Bad Request", "empty message");
     }
     let interrupt = payload
@@ -1518,7 +1571,7 @@ async fn chat_stream(request: &Request, state: &Arc<Mutex<WebState>>) -> Respons
                 guard.cached_snapshot().session_id,
             )
         };
-        if daemon_attached && !session_id.is_empty() && socket_path.exists() {
+        if daemon_attached && images.is_empty() && !session_id.is_empty() && socket_path.exists() {
             let client = DaemonClient::new(&socket_path);
             if interrupt {
                 let _ = client.turn_cancel(&session_id).await;
@@ -1597,7 +1650,7 @@ async fn chat_stream(request: &Request, state: &Arc<Mutex<WebState>>) -> Respons
             );
             let _ = sender.send(sse_frame(&event));
         };
-        let _ = run_turn(&state, &message, initial_cancel, &mut sink).await;
+        let _ = run_turn_with_images(&state, &message, &images, initial_cancel, &mut sink).await;
     });
     Response::stream("200 OK", "text/event-stream", receiver)
 }
@@ -1882,6 +1935,7 @@ async fn session_resume(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
     let rendered_system = guard.agents.get(guard.active_agent).map(|def| {
         render_agent_system_for_web(
             def,
+            &guard.config,
             &guard.workspace,
             guard.session_workspace.as_deref(),
             Some(&scratch),
@@ -2666,6 +2720,12 @@ fn message_preview(message: &Message) -> String {
                     text.push(' ');
                 }
                 text.push_str(&call.name);
+            }
+            ContentBlock::Image { media_type, .. } => {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&format!("[image: {media_type}]"));
             }
             ContentBlock::ToolResult(_)
             | ContentBlock::RedactedThinking { .. }

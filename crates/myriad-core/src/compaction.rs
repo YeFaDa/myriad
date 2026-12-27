@@ -521,6 +521,11 @@ fn summarize_range(messages: &[Message], start: usize, end: usize) -> String {
                         snippets.push(format!("{role}: {}", clip(text, 200)));
                     }
                 }
+                ContentBlock::Image { media_type, .. } => {
+                    if snippets.len() < 24 {
+                        snippets.push(format!("user: [image: {media_type}]"));
+                    }
+                }
                 ContentBlock::ToolCall(call) => {
                     if !tool_names.contains(&call.name) {
                         tool_names.push(call.name.clone());
@@ -589,6 +594,10 @@ fn flatten_message(message: &Message) -> String {
             ContentBlock::RedactedThinking { data } => parts.push(data.clone()),
             // Text and tool calls are already counted in the canonical blocks.
             ContentBlock::GeminiReplay { .. } => {}
+            // Never index raw base64 image payloads in search snippets.
+            ContentBlock::Image { media_type, .. } => {
+                parts.push(format!("[image: {media_type}]"));
+            }
         }
     }
     parts.join(" ")

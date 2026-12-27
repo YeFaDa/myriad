@@ -132,6 +132,11 @@ pub enum AgentEvent {
         name: String,
         arguments: serde_json::Value,
     },
+    /// Incremental live output chunk streamed while a tool runs.
+    ToolOutput {
+        id: String,
+        chunk: String,
+    },
     ToolCallFinished {
         id: String,
         name: String,
@@ -735,17 +740,43 @@ impl Agent {
     pub async fn run_turn(
         &mut self,
         input: impl Into<String>,
+        on_event: impl FnMut(AgentEvent),
+    ) -> anyhow::Result<TurnOutcome> {
+        self.run_turn_with_blocks(vec![ContentBlock::text(input)], on_event)
+            .await
+    }
+
+    /// Run one user turn with arbitrary content blocks (e.g. text + images).
+    pub async fn run_turn_with_blocks(
+        &mut self,
+        blocks: Vec<ContentBlock>,
         mut on_event: impl FnMut(AgentEvent),
     ) -> anyhow::Result<TurnOutcome> {
         self.last_revert = None;
-        let input = input.into();
+        let input = {
+            let text: String = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.trim().is_empty() {
+                text
+            } else if blocks.iter().any(|b| matches!(b, ContentBlock::Image { .. })) {
+                "[image]".into()
+            } else {
+                String::new()
+            }
+        };
         if let Some(memory) = &mut self.memory {
             memory.begin_turn();
         }
         let pre_git_tree =
             CheckpointStore::capture_git_tree(self.ctx.root(), self.ctx.checkpoints().root());
         self.ctx.checkpoints().begin_turn(self.ctx.root());
-        let user_node_id = self.session.append(Message::user(input.clone()))?;
+        let user_node_id = self.session.append(Message::user_blocks(blocks))?;
         let timestamp_ms = self
             .session
             .node(&user_node_id)
@@ -1248,14 +1279,14 @@ impl Agent {
             // All tool results of this round go into a single message:
             // Anthropic rejects consecutive `user` messages, so parallel
             // tool calls must not produce one message per result.
+            // Contiguous batches of eligible read-only tools execute
+            // concurrently via `join_all`; mutating / Bash / control tools run
+            // sequentially. Results always stay in original call order.
             let mut result_blocks = Vec::new();
             let mut tool_interrupted = false;
             let mut tool_timed_out = false;
-            for call in calls {
-                // Re-check cancellation between tools: a cancel that landed
-                // while the previous tool ran (and whose completion won the
-                // select race) must still stop the remaining tools instead
-                // of letting them execute after the interrupt.
+            let mut idx = 0usize;
+            while idx < calls.len() {
                 if !tool_interrupted && self.cancel_requested() {
                     tool_interrupted = true;
                 }
@@ -1264,22 +1295,100 @@ impl Agent {
                 }
                 if tool_interrupted {
                     result_blocks.push(ContentBlock::ToolResult(WireToolResult {
-                        tool_call_id: call.id,
+                        tool_call_id: calls[idx].id.clone(),
                         content: "interrupted by user".into(),
                         is_error: true,
                     }));
+                    idx += 1;
                     continue;
                 }
                 if tool_timed_out {
                     result_blocks.push(ContentBlock::ToolResult(WireToolResult {
-                        tool_call_id: call.id,
+                        tool_call_id: calls[idx].id.clone(),
                         content: "timed out".into(),
                         is_error: true,
                     }));
+                    idx += 1;
                     continue;
                 }
-                let result = match call.parse_error {
-                    Some(error) => LocalToolResult::error(error),
+
+                // Parallel batch for contiguous eligible read-only calls.
+                let batch_end = if is_parallel_eligible(&calls[idx], |n| self.tool_allowed(n)) {
+                    let mut end = idx + 1;
+                    while end < calls.len()
+                        && is_parallel_eligible(&calls[end], |n| self.tool_allowed(n))
+                    {
+                        end += 1;
+                    }
+                    end
+                } else {
+                    idx + 1
+                };
+
+                if batch_end - idx >= 2 {
+                    let batch = &calls[idx..batch_end];
+                    for call in batch {
+                        on_event(AgentEvent::ToolCallStarted {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        });
+                    }
+                    let futures: Vec<_> = batch
+                        .iter()
+                        .map(|call| {
+                            let call_ctx = self.ctx.clone().with_active_tool_id(call.id.clone());
+                            let name = call.name.clone();
+                            let args = call.arguments.clone();
+                            let tools = &self.tools;
+                            async move { tools.execute(&call_ctx, &name, args).await }
+                        })
+                        .collect();
+                    let exec = futures_util::future::join_all(futures);
+                    tokio::pin!(exec);
+                    let results = loop {
+                        tokio::select! {
+                            _ = wait_for_cancel(&mut self.cancel) => {
+                                tool_interrupted = true;
+                                break vec![LocalToolResult::error("interrupted by user"); batch.len()];
+                            }
+                            _ = sleep_until_deadline(deadline) => {
+                                tool_timed_out = true;
+                                break vec![LocalToolResult::error("timed out"); batch.len()];
+                            }
+                            results = &mut exec => break results,
+                            Some(progress) = progress_rx.recv() => {
+                                forward_progress(progress, on_event);
+                            }
+                        }
+                    };
+                    while let Ok(progress) = progress_rx.try_recv() {
+                        forward_progress(progress, on_event);
+                    }
+                    for (call, result) in batch.iter().zip(results) {
+                        on_event(AgentEvent::ToolCallFinished {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                            result: result.clone(),
+                        });
+                        let stored = self
+                            .artifacts
+                            .externalize(&result.content)
+                            .unwrap_or_else(|_| result.content.clone());
+                        result_blocks.push(ContentBlock::ToolResult(WireToolResult {
+                            tool_call_id: call.id.clone(),
+                            content: stored,
+                            is_error: result.is_error,
+                        }));
+                    }
+                    idx = batch_end;
+                    continue;
+                }
+
+                let call = &calls[idx];
+                let result = match &call.parse_error {
+                    Some(error) => LocalToolResult::error(error.clone()),
                     None => {
                         on_event(AgentEvent::ToolCallStarted {
                             id: call.id.clone(),
@@ -1299,9 +1408,10 @@ impl Agent {
                         } else if call.name == "context" {
                             self.handle_context_tool(&call.arguments)
                         } else {
+                            let call_ctx = self.ctx.clone().with_active_tool_id(call.id.clone());
                             let exec =
                                 self.tools
-                                    .execute(&self.ctx, &call.name, call.arguments.clone());
+                                    .execute(&call_ctx, &call.name, call.arguments.clone());
                             tokio::pin!(exec);
                             let result = loop {
                                 tokio::select! {
@@ -1339,10 +1449,11 @@ impl Agent {
                     .externalize(&result.content)
                     .unwrap_or_else(|_| result.content.clone());
                 result_blocks.push(ContentBlock::ToolResult(WireToolResult {
-                    tool_call_id: call.id,
+                    tool_call_id: call.id.clone(),
                     content: stored,
                     is_error: result.is_error,
                 }));
+                idx += 1;
             }
             let all_errors = !result_blocks.is_empty()
                 && result_blocks
@@ -1496,11 +1607,35 @@ async fn wait_for_cancel(cancel: &mut Option<watch::Receiver<u64>>) {
     }
 }
 
-/// Convert one nested tool progress event into a UI-facing subagent event.
+/// Whether `name` is a pure read/exploration tool safe to run concurrently
+/// alongside other read-only tools in the same model turn.
+fn is_parallel_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "Read" | "Grep" | "Glob" | "web_search" | "web_fetch" | "Subagent"
+    )
+}
+
+fn is_parallel_eligible(call: &Call, allowed: impl Fn(&str) -> bool) -> bool {
+    call.parse_error.is_none() && allowed(&call.name) && is_parallel_read_only_tool(&call.name)
+}
+
+/// Convert one nested tool progress event into a UI-facing event (`ToolOutput`
+/// for streaming stdout/stderr chunks, or `Subagent` for child turns).
 fn forward_progress(
     progress: myriad_tools::context::ToolProgress,
     on_event: &mut impl FnMut(AgentEvent),
 ) {
+    if progress.tool != "Subagent"
+        && progress.event.get("type").and_then(serde_json::Value::as_str) == Some("tool_output")
+        && let Some(chunk) = progress.event.get("chunk").and_then(serde_json::Value::as_str)
+    {
+        on_event(AgentEvent::ToolOutput {
+            id: progress.source,
+            chunk: chunk.to_string(),
+        });
+        return;
+    }
     match serde_json::from_value::<crate::stream::TurnEvent>(progress.event.clone()) {
         Ok(event) => on_event(AgentEvent::Subagent {
             id: progress.source,
@@ -2735,5 +2870,95 @@ mod tests {
         let mut agent = agent_with(scripts, dir.path());
         let outcome = agent.run_turn("go", |_| {}).await.unwrap();
         assert_eq!(outcome.stop_reason, StopReason::Other("stagnation".into()));
+    }
+
+    #[tokio::test]
+    async fn parallel_read_only_tools_run_concurrently_and_preserve_order() {
+        struct BarrierRead {
+            barrier: Arc<tokio::sync::Barrier>,
+        }
+
+        #[async_trait::async_trait]
+        impl myriad_tools::registry::Tool for BarrierRead {
+            fn spec(&self) -> myriad_tools::registry::ToolSpec {
+                myriad_tools::registry::ToolSpec {
+                    name: "Read".into(),
+                    description: "barrier read".into(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                }
+            }
+
+            async fn run(
+                &self,
+                _ctx: &ToolContext,
+                input: serde_json::Value,
+            ) -> LocalToolResult {
+                // If executed sequentially, wait() would deadlock/timeout.
+                let _ = tokio::time::timeout(Duration::from_secs(2), self.barrier.wait()).await;
+                let tag = input["tag"].as_str().unwrap_or("?");
+                LocalToolResult::ok(format!("result:{tag}"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tools = ToolRegistry::core();
+        tools.insert_or_replace(Box::new(BarrierRead { barrier }));
+        let provider = Arc::new(ScriptedProvider {
+            scripts: std::sync::Mutex::new(std::collections::VecDeque::from([
+                vec![
+                    StreamEvent::ToolCallStart {
+                        id: "c1".into(),
+                        name: "Read".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id: "c1".into(),
+                        arguments_delta: r#"{"tag":"first"}"#.into(),
+                    },
+                    StreamEvent::ToolCallStart {
+                        id: "c2".into(),
+                        name: "Read".into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id: "c2".into(),
+                        arguments_delta: r#"{"tag":"second"}"#.into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ],
+                vec![
+                    StreamEvent::TextDelta {
+                        text: "done".into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: Usage::default(),
+                    },
+                ],
+            ])),
+            requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let mut agent = Agent::new(
+            provider,
+            tools,
+            ToolContext::new(dir.path()),
+            AgentOptions::new("test-model"),
+        );
+        let mut finished_ids = Vec::new();
+        let mut finished_contents = Vec::new();
+        let outcome = agent
+            .run_turn("go", |ev| {
+                if let AgentEvent::ToolCallFinished { id, result, .. } = ev {
+                    finished_ids.push(id);
+                    finished_contents.push(result.content);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+        assert_eq!(finished_ids, vec!["c1", "c2"]);
+        assert_eq!(finished_contents, vec!["result:first", "result:second"]);
     }
 }

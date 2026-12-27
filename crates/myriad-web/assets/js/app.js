@@ -114,6 +114,7 @@ const state = {
   models: [],
   modelsError: null,
   modelsRefetchScheduled: false,
+  attachments: [],
   modelFilter: '',
   pickerTarget: 'active',
   swarm: { connected: false, source: 'daemon', socket: '', error: null, tasks: [], counts: {}, ready: [], events: [], cursor: 0 },
@@ -2616,9 +2617,22 @@ canvas.addEventListener(
 
 new ResizeObserver(() => pinToBottom()).observe($('#transcript'));
 
-function appendUserMessage(text) {
+function appendUserMessage(text, images = []) {
   $('#hero')?.remove();
-  const msgEl = h('div', { class: 'msg user' }, [h('div', { class: 'bubble', text })]);
+  const children = [];
+  if (images.length) {
+    children.push(
+      h('div', { class: 'msg-images' }, images.map((img) =>
+        h('img', {
+          class: 'msg-image',
+          src: img.previewUrl || `data:${img.media_type};base64,${img.data}`,
+          alt: img.name || 'attached image',
+        }),
+      )),
+    );
+  }
+  if (text) children.push(h('div', { class: 'bubble', text }));
+  const msgEl = h('div', { class: 'msg user' }, children);
   $('#transcript').append(msgEl);
   scrollToBottom();
   return msgEl;
@@ -2867,6 +2881,13 @@ function appendText(turn, delta) {
 }
 
 function populateToolResult(entry, event) {
+  if (entry.liveEl) {
+    entry.liveEl.remove();
+    entry.liveEl = null;
+    entry.liveSection?.remove();
+    entry.liveSection = null;
+    entry.liveText = '';
+  }
   entry.card.dataset.state = event.is_error ? 'error' : 'ok';
   entry.summary.textContent = event.summary || event.name;
   entry.meta.textContent = formatBytes(event.bytes);
@@ -2930,6 +2951,31 @@ function appendToolStart(turn, event) {
   turn.tools.set(event.id, entry);
 
   if (event.name === 'exit_plan_mode') appendPlanCard(turn, event);
+  pinToBottom();
+}
+
+function appendToolOutput(turn, event) {
+  let entry = turn.tools.get(event.id);
+  if (!entry) return;
+  if (!entry.liveEl) {
+    const pre = h('pre', { class: 'tool-live' });
+    const section = h('div', { class: 'tool-section' }, [
+      h('div', { class: 'label', text: 'live output' }),
+      pre,
+    ]);
+    entry.body.append(section);
+    entry.body.hidden = false;
+    entry.head.setAttribute('aria-expanded', 'true');
+    entry.liveEl = pre;
+    entry.liveSection = section;
+    entry.liveText = '';
+  }
+  entry.liveText += event.chunk || '';
+  if (entry.liveText.length > 8192) {
+    entry.liveText = entry.liveText.slice(-8192);
+  }
+  entry.liveEl.textContent = entry.liveText;
+  entry.liveEl.scrollTop = entry.liveEl.scrollHeight;
   pinToBottom();
 }
 
@@ -3183,6 +3229,9 @@ function handleTurnEvent(turn, event) {
       appendToolStart(turn, event);
       if (event.name === 'Swarm' || event.name === 'Subagent') refreshSwarm();
       break;
+    case 'tool_output':
+      appendToolOutput(turn, event);
+      break;
     case 'tool_finished':
       appendToolFinished(turn, event);
       if (event.name === 'Swarm' || event.name === 'Subagent') refreshSwarm();
@@ -3304,7 +3353,7 @@ function connectGlobalEvents() {
   };
 }
 
-async function sendMessage(text) {
+async function sendMessage(text, images = []) {
   const interrupt = state.busy || state.status?.busy === true;
   const epoch = ++state.turnEpoch;
   clearTimeout(state.cancelFallback);
@@ -3326,7 +3375,7 @@ async function sendMessage(text) {
   state.abortController = controller;
   renderTitlebar();
   $('#btn-send').disabled = false;
-  const msgEl = appendUserMessage(text);
+  const msgEl = appendUserMessage(text, images);
   const turn = createTurn();
   state.activeTurn = turn;
   if (interrupt) toast('Interrupting the active turn and inserting your message…', 'info');
@@ -3339,6 +3388,7 @@ async function sendMessage(text) {
       },
       controller.signal,
       interrupt,
+      images,
     );
   } catch (error) {
     if (epoch === state.turnEpoch && error?.name !== 'AbortError') {
@@ -3462,14 +3512,77 @@ function applySlash(entry) {
   entry.run();
 }
 
+function renderAttachStrip() {
+  const strip = $('#attach-strip');
+  if (!strip) return;
+  if (!state.attachments.length) {
+    strip.hidden = true;
+    strip.replaceChildren();
+    return;
+  }
+  strip.hidden = false;
+  strip.replaceChildren(
+    ...state.attachments.map((att, idx) =>
+      h('div', { class: 'attach-chip' }, [
+        h('img', { src: att.previewUrl, alt: att.name || 'image' }),
+        h('button', {
+          type: 'button',
+          class: 'attach-remove',
+          'aria-label': `Remove ${att.name || 'image'}`,
+          text: '×',
+          onclick: () => {
+            state.attachments.splice(idx, 1);
+            renderAttachStrip();
+          },
+        }),
+      ]),
+    ),
+  );
+}
+
+function addImageFiles(fileList) {
+  const allowed = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+  for (const file of Array.from(fileList || [])) {
+    if (state.attachments.length >= 4) {
+      toast('At most 4 images per message', 'info');
+      break;
+    }
+    if (!allowed.includes(file.type)) {
+      toast(`Unsupported image type: ${file.type || file.name}`, 'error');
+      continue;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      toast(`Image too large (max 5 MiB): ${file.name}`, 'error');
+      continue;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const comma = dataUrl.indexOf(',');
+      if (comma === -1) return;
+      state.attachments.push({
+        media_type: file.type,
+        data: dataUrl.slice(comma + 1),
+        name: file.name || 'image',
+        previewUrl: dataUrl,
+      });
+      renderAttachStrip();
+    };
+    reader.readAsDataURL(file);
+  }
+}
+
 async function submit() {
   const text = input.value.trim();
-  if (!text) return;
+  const images = state.attachments.slice();
+  if (!text && !images.length) return;
   const [head, ...rest] = text.split(/\s+/);
   const argument = rest.join(' ').trim();
   const entry = SLASH_COMMANDS.find((command) => command.cmd === head);
 
   input.value = '';
+  state.attachments = [];
+  renderAttachStrip();
   autosize();
   hideSlashMenu();
 
@@ -3515,7 +3628,7 @@ async function submit() {
       return spec ? api.orch({ executor: spec }).then(() => refreshStatus()) : openModelPicker(false, 'executor');
     }
   }
-  return sendMessage(text);
+  return sendMessage(text, images);
 }
 
 // ------------------------------------------------------------------ actions
@@ -3946,6 +4059,40 @@ function wire() {
   $('#btn-rail').innerHTML = ICON.rail;
   $('#btn-inspector').innerHTML = ICON.inspector;
   $('#btn-vault-open').innerHTML = ICON.vault;
+  const attachBtn = $('#btn-attach');
+  const imageFile = $('#image-file');
+  if (attachBtn && imageFile) {
+    attachBtn.addEventListener('click', () => imageFile.click());
+    imageFile.addEventListener('change', () => {
+      addImageFiles(imageFile.files);
+      imageFile.value = '';
+    });
+  }
+  input?.addEventListener('paste', (event) => {
+    const files = Array.from(event.clipboardData?.files || []).filter((f) => f.type.startsWith('image/'));
+    if (files.length) {
+      event.preventDefault();
+      addImageFiles(files);
+    }
+  });
+  const composerForm = $('#composer');
+  if (composerForm) {
+    composerForm.addEventListener('dragover', (event) => {
+      if (event.dataTransfer?.types?.includes('Files')) {
+        event.preventDefault();
+        composerForm.classList.add('drag-over');
+      }
+    });
+    composerForm.addEventListener('dragleave', () => composerForm.classList.remove('drag-over'));
+    composerForm.addEventListener('drop', (event) => {
+      composerForm.classList.remove('drag-over');
+      const files = Array.from(event.dataTransfer?.files || []).filter((f) => f.type.startsWith('image/'));
+      if (files.length) {
+        event.preventDefault();
+        addImageFiles(files);
+      }
+    });
+  }
   const snavIcons = { keys: ICON.vault, appearance: ICON.theme, workspace: ICON.folder };
   for (const button of $$('.settings-nav button')) {
     const slot = $('.snav-i', button);

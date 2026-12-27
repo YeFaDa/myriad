@@ -140,9 +140,33 @@ pub fn build_body(request: &ChatRequest) -> Value {
                 }
             }
             Role::User => {
-                let text = concat_text(&message.content);
-                if !text.is_empty() {
-                    input.push(json!({ "role": "user", "content": text }));
+                let has_image = message
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Image { .. }));
+                if has_image {
+                    let parts: Vec<Value> = message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text(text) if !text.is_empty() => {
+                                Some(json!({ "type": "input_text", "text": text }))
+                            }
+                            ContentBlock::Image { media_type, data } => Some(json!({
+                                "type": "input_image",
+                                "image_url": format!("data:{media_type};base64,{data}"),
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    if !parts.is_empty() {
+                        input.push(json!({ "role": "user", "content": parts }));
+                    }
+                } else {
+                    let text = concat_text(&message.content);
+                    if !text.is_empty() {
+                        input.push(json!({ "role": "user", "content": text }));
+                    }
                 }
                 for result in tool_results(&message.content) {
                     input.push(function_output(result));
@@ -179,6 +203,9 @@ pub fn build_body(request: &ChatRequest) -> Value {
     });
     if let Some(system) = &request.system {
         body["instructions"] = json!(system);
+    }
+    if let Some(sid) = request.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        body["prompt_cache_key"] = json!(sid);
     }
     if let Some(max_tokens) = request.max_tokens {
         body["max_output_tokens"] = json!(max_tokens);
@@ -579,5 +606,24 @@ mod tests {
             StreamEvent::Done { usage, .. } => assert_eq!(usage.reasoning_tokens, 14),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn passes_prompt_cache_key_and_input_images() {
+        let request = ChatRequest {
+            model: "gpt-5".into(),
+            session_id: Some("sess-cache-1".into()),
+            messages: vec![Message::user_blocks(vec![
+                ContentBlock::text("check"),
+                ContentBlock::image("image/jpeg", "AQID"),
+            ])],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert_eq!(body["prompt_cache_key"], "sess-cache-1");
+        let content = body["input"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "input_text");
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(content[1]["image_url"], "data:image/jpeg;base64,AQID");
     }
 }

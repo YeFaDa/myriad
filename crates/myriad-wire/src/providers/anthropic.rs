@@ -278,9 +278,23 @@ pub fn build_body(request: &ChatRequest) -> Value {
             }
             Role::User => {
                 let mut blocks = Vec::new();
-                let text = concat_text(&message.content);
-                if !text.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": text }));
+                for block in &message.content {
+                    match block {
+                        ContentBlock::Text(text) if !text.is_empty() => {
+                            blocks.push(json!({ "type": "text", "text": text }));
+                        }
+                        ContentBlock::Image { media_type, data } => {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": data,
+                                },
+                            }));
+                        }
+                        _ => {}
+                    }
                 }
                 for result in tool_results(&message.content) {
                     blocks.push(json!({
@@ -387,10 +401,34 @@ pub fn build_body(request: &ChatRequest) -> Value {
         }
         merged.push((role, blocks));
     }
-    let messages: Vec<Value> = merged
+    let mut messages: Vec<Value> = merged
         .into_iter()
         .map(|(role, blocks)| json!({ "role": role, "content": blocks }))
         .collect();
+
+    // Rolling prompt-cache breakpoints on up to the last 2 user turns (never
+    // on thinking/redacted_thinking). Combined with 1 system + 1 tools marker,
+    // total stays within Anthropic's 4-breakpoint cap.
+    let mut message_breakpoints = 0usize;
+    for msg in messages.iter_mut().rev() {
+        if message_breakpoints >= 2 {
+            break;
+        }
+        if msg.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut)
+            && let Some(target) = blocks.iter_mut().rev().find(|block| {
+                matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("text" | "tool_result")
+                )
+            })
+        {
+            target["cache_control"] = json!({ "type": "ephemeral" });
+            message_breakpoints += 1;
+        }
+    }
 
     let mut body = json!({
         "model": request.model,
@@ -398,8 +436,10 @@ pub fn build_body(request: &ChatRequest) -> Value {
         "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
         "stream": true,
     });
-    if let Some(system) = &request.system {
-        body["system"] = json!(system);
+    if let Some(system) = &request.system
+        && !system.is_empty()
+    {
+        body["system"] = split_system_for_cache(system);
     }
     let mut thinking_enabled = false;
     if let Some(raw_effort) = &request.reasoning_effort {
@@ -528,21 +568,60 @@ pub fn build_body(request: &ChatRequest) -> Value {
         body["temperature"] = json!(temperature);
     }
     if !request.tools.is_empty() {
-        body["tools"] = Value::Array(
-            request
-                .tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.input_schema,
-                    })
+        let mut tools: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
                 })
-                .collect(),
-        );
+            })
+            .collect();
+        if let Some(last) = tools.last_mut() {
+            last["cache_control"] = json!({ "type": "ephemeral" });
+        }
+        body["tools"] = Value::Array(tools);
     }
     body
+}
+
+/// Split a system prompt at the earliest dynamic suffix so Anthropic caches
+/// only the stable prefix (base prompt, role, skills, project rules).
+fn split_system_for_cache(system: &str) -> Value {
+    const BOUNDARIES: &[&str] = &[
+        "\n\n## Context\n",
+        "\n\n<orchestrator_",
+        "\n\n<free_mode>",
+        "\n\n<memory>",
+    ];
+    let split_at = BOUNDARIES
+        .iter()
+        .filter_map(|marker| system.find(marker))
+        .min();
+    if let Some(idx) = split_at {
+        let static_part = &system[..idx];
+        let dynamic_part = &system[idx..];
+        if !static_part.trim().is_empty() && !dynamic_part.trim().is_empty() {
+            return json!([
+                {
+                    "type": "text",
+                    "text": static_part,
+                    "cache_control": { "type": "ephemeral" },
+                },
+                {
+                    "type": "text",
+                    "text": dynamic_part,
+                }
+            ]);
+        }
+    }
+    json!([{
+        "type": "text",
+        "text": system,
+        "cache_control": { "type": "ephemeral" },
+    }])
 }
 
 fn concat_text(content: &[ContentBlock]) -> String {
@@ -982,7 +1061,8 @@ mod tests {
             session_id: None,
         };
         let body = build_body(&request);
-        assert_eq!(body["system"], "sys");
+        assert_eq!(body["system"][0]["text"], "sys");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
         assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
@@ -1409,5 +1489,68 @@ mod tests {
         assert!(
             matches!(&events[..], [StreamEvent::ThinkingSignature { signature }] if signature == "sig")
         );
+    }
+
+    #[test]
+    fn attaches_ephemeral_cache_control_breakpoints_and_splits_dynamic_suffix() {
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            system: Some("Static base prompt.\n\n## Context\n\n- Workspace: /tmp/demo".into()),
+            messages: vec![
+                Message::user("first"),
+                Message::assistant(vec![ContentBlock::text("ok")]),
+                Message::user("second"),
+                Message::assistant(vec![ContentBlock::text("done")]),
+                Message::user("third"),
+            ],
+            tools: vec![
+                crate::protocol::ToolSpec {
+                    name: "Read".into(),
+                    description: "read".into(),
+                    input_schema: json!({"type":"object"}),
+                },
+                crate::protocol::ToolSpec {
+                    name: "Grep".into(),
+                    description: "grep".into(),
+                    input_schema: json!({"type":"object"}),
+                },
+            ],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        let sys = body["system"].as_array().unwrap();
+        assert_eq!(sys.len(), 2);
+        assert_eq!(sys[0]["text"], "Static base prompt.");
+        assert_eq!(sys[0]["cache_control"]["type"], "ephemeral");
+        assert!(sys[1].get("cache_control").is_none());
+
+        let tools = body["tools"].as_array().unwrap();
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
+
+        let msgs = body["messages"].as_array().unwrap();
+        assert!(msgs[0]["content"][0].get("cache_control").is_none());
+        assert_eq!(msgs[2]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(msgs[4]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn serializes_user_image_blocks() {
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            messages: vec![Message::user_blocks(vec![
+                ContentBlock::text("Look at this"),
+                ContentBlock::image("image/png", "YWJj"),
+            ])],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["type"], "base64");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[1]["source"]["data"], "YWJj");
     }
 }

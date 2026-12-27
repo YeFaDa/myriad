@@ -20,14 +20,15 @@ Guidelines:
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Three-layer system prompt assembler.
+/// Multi-layer system prompt assembler.
 ///
-/// Order is fixed and cache-friendly: static base, role profile, project
-/// rules, then volatile context last (never in the cached prefix).
+/// Order is fixed and cache-friendly: static base, role profile, skills
+/// index, project rules, then volatile context last (never in the cached prefix).
 #[derive(Debug, Clone)]
 pub struct SystemPrompt {
     base: String,
     role: Option<(String, String)>,
+    skills: Option<String>,
     project: Option<String>,
     dynamic: Vec<String>,
 }
@@ -37,6 +38,7 @@ impl SystemPrompt {
         Self {
             base: CODING_AGENT.to_string(),
             role: None,
+            skills: None,
             project: None,
             dynamic: Vec::new(),
         }
@@ -50,6 +52,12 @@ impl SystemPrompt {
     /// Attach a named profile (architect / coder / cyber / verifier).
     pub fn role(mut self, name: impl Into<String>, instructions: impl Into<String>) -> Self {
         self.role = Some((name.into(), instructions.into()));
+        self
+    }
+
+    /// Attach a compact progressive-disclosure skills index (cached prefix).
+    pub fn skills(mut self, index: impl Into<String>) -> Self {
+        self.skills = Some(index.into());
         self
     }
 
@@ -70,6 +78,9 @@ impl SystemPrompt {
         let mut out = self.base.trim_end().to_string();
         if let Some((name, instructions)) = &self.role {
             out.push_str(&format!("\n\n## Role: {name}\n\n{}", instructions.trim()));
+        }
+        if let Some(skills) = &self.skills {
+            out.push_str(&format!("\n\n## Available skills\n\n{}", skills.trim()));
         }
         if let Some(rules) = &self.project {
             out.push_str(&format!("\n\n## Project rules\n\n{}", rules.trim()));

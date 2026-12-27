@@ -17,6 +17,8 @@ pub enum Role {
 pub enum ContentBlock {
     /// Plain assistant/user text.
     Text(String),
+    /// Base64-encoded image attachment (`media_type` e.g. `image/png`).
+    Image { media_type: String, data: String },
     /// Model reasoning (DeepSeek `reasoning_content`, Anthropic thinking).
     Thinking(String),
     /// Anthropic thinking block with its provider signature (required to
@@ -39,6 +41,13 @@ pub enum ContentBlock {
 impl ContentBlock {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text(text.into())
+    }
+
+    pub fn image(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self::Image {
+            media_type: media_type.into(),
+            data: data.into(),
+        }
     }
 }
 
@@ -176,6 +185,10 @@ impl Message {
         Self::new(Role::User, vec![ContentBlock::text(text)])
     }
 
+    pub fn user_blocks(content: Vec<ContentBlock>) -> Self {
+        Self::new(Role::User, content)
+    }
+
     pub fn assistant(content: Vec<ContentBlock>) -> Self {
         Self::new(Role::Assistant, content)
     }
@@ -187,6 +200,10 @@ impl Message {
 enum ContentBlockRepr {
     Text {
         text: String,
+    },
+    Image {
+        media_type: String,
+        data: String,
     },
     Thinking {
         text: String,
@@ -218,6 +235,10 @@ impl From<&ContentBlock> for ContentBlockRepr {
     fn from(block: &ContentBlock) -> Self {
         match block {
             ContentBlock::Text(text) => Self::Text { text: text.clone() },
+            ContentBlock::Image { media_type, data } => Self::Image {
+                media_type: media_type.clone(),
+                data: data.clone(),
+            },
             ContentBlock::Thinking(text) => Self::Thinking { text: text.clone() },
             ContentBlock::ThinkingSigned { text, signature } => Self::ThinkingSigned {
                 text: text.clone(),
@@ -248,6 +269,7 @@ impl From<ContentBlockRepr> for ContentBlock {
     fn from(repr: ContentBlockRepr) -> Self {
         match repr {
             ContentBlockRepr::Text { text } => Self::Text(text),
+            ContentBlockRepr::Image { media_type, data } => Self::Image { media_type, data },
             ContentBlockRepr::Thinking { text } => Self::Thinking(text),
             ContentBlockRepr::ThinkingSigned { text, signature } => {
                 ContentBlock::ThinkingSigned { text, signature }
@@ -300,6 +322,10 @@ mod tests {
                 parts: vec![serde_json::json!({"text":"hi", "thoughtSignature":"opaque"})],
             },
             ContentBlock::Thinking("plan".into()),
+            ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            },
             ContentBlock::Text("hi".into()),
             ContentBlock::ToolCall(ToolCall {
                 id: "call_1".into(),

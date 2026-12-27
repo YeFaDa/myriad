@@ -53,13 +53,29 @@ pub trait Tool: Send + Sync {
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
-    diagnostics: Option<DiagnosticsConfig>,
+    diagnostics: Vec<DiagnosticsConfig>,
 }
 
 /// Post-edit LSP diagnostics configuration.
 struct DiagnosticsConfig {
     client: Arc<Mutex<LspClient>>,
     language_id: String,
+    extensions: Vec<String>,
+}
+
+impl DiagnosticsConfig {
+    fn matches_path(&self, path: &std::path::Path) -> bool {
+        if self.extensions.is_empty() {
+            return true;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        let ext = ext.to_ascii_lowercase();
+        self.extensions
+            .iter()
+            .any(|candidate| candidate.trim_start_matches('.').eq_ignore_ascii_case(&ext))
+    }
 }
 
 impl ToolRegistry {
@@ -67,7 +83,7 @@ impl ToolRegistry {
     pub fn core() -> Self {
         Self {
             tools: crate::tools::core_tools(),
-            diagnostics: None,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -78,11 +94,22 @@ impl ToolRegistry {
         client: Arc<Mutex<LspClient>>,
         language_id: impl Into<String>,
     ) -> Self {
-        self.diagnostics = Some(DiagnosticsConfig {
+        self.add_lsp_diagnostics(client, language_id, Vec::new());
+        self
+    }
+
+    /// Attach an LSP diagnostics provider filtered to `extensions` (empty = all files).
+    pub fn add_lsp_diagnostics(
+        &mut self,
+        client: Arc<Mutex<LspClient>>,
+        language_id: impl Into<String>,
+        extensions: Vec<String>,
+    ) {
+        self.diagnostics.push(DiagnosticsConfig {
             client,
             language_id: language_id.into(),
+            extensions,
         });
-        self
     }
 
     pub fn push(&mut self, tool: Box<dyn Tool>) {
@@ -112,11 +139,16 @@ impl ToolRegistry {
         if let HookDecision::Deny(reason) = ctx.hooks().run_pre_tool_use(name, &input) {
             return ToolResult::error(format!("blocked by PreToolUse hook: {reason}"));
         }
+        if let Some(approval) = ctx.approval()
+            && let Err(reason) = approval.check(name, &input).await
+        {
+            return ToolResult::error(reason);
+        }
         let result = match self.tools.iter().find(|tool| tool.spec().name == name) {
             Some(tool) => tool.run(ctx, input.clone()).await,
             None => return ToolResult::error(format!("unknown tool `{name}`")),
         };
-        if result.is_error || self.diagnostics.is_none() {
+        if result.is_error || self.diagnostics.is_empty() {
             return result;
         }
         let target_paths: Vec<String> = match name {
@@ -136,7 +168,6 @@ impl ToolRegistry {
         if target_paths.is_empty() {
             return result;
         }
-        let config = self.diagnostics.as_ref().expect("checked above");
         let mut collected = Vec::new();
         for raw_path in target_paths {
             let Ok(path) = ctx.resolve(&raw_path) else {
@@ -145,24 +176,29 @@ impl ToolRegistry {
             let Ok(text) = tokio::fs::read_to_string(&path).await else {
                 continue;
             };
-            let mut client = config.client.lock().await;
-            if client
-                .open(&path, &text, &config.language_id)
-                .await
-                .is_err()
-            {
-                continue;
-            }
-            if let Ok(diagnostics) = client.diagnostics(&path, Duration::from_secs(10)).await {
-                for diagnostic in diagnostics {
-                    collected.push(format!(
-                        "{}:{}:{} severity {:?}: {}\n",
-                        ctx.display(&path),
-                        diagnostic.line + 1,
-                        diagnostic.character + 1,
-                        diagnostic.severity,
-                        diagnostic.message
-                    ));
+            for config in &self.diagnostics {
+                if !config.matches_path(&path) {
+                    continue;
+                }
+                let mut client = config.client.lock().await;
+                if client
+                    .open(&path, &text, &config.language_id)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                if let Ok(diagnostics) = client.diagnostics(&path, Duration::from_secs(10)).await {
+                    for diagnostic in diagnostics {
+                        collected.push(format!(
+                            "{}:{}:{} severity {:?}: {}\n",
+                            ctx.display(&path),
+                            diagnostic.line + 1,
+                            diagnostic.character + 1,
+                            diagnostic.severity,
+                            diagnostic.message
+                        ));
+                    }
                 }
             }
         }
@@ -254,6 +290,38 @@ for msg in iter(read_msg, None):
             "{}",
             result.content
         );
+
+        drop(registry);
+        let Ok(client) = Arc::try_unwrap(client) else {
+            panic!("registry still holds the LSP client");
+        };
+        client.into_inner().shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lsp_diagnostics_respect_extension_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = mock_lsp(dir.path());
+        let mut client = LspClient::spawn("python3", &[script.to_str().unwrap()])
+            .await
+            .unwrap();
+        client.initialize(dir.path()).await.unwrap();
+        let client = Arc::new(Mutex::new(client));
+        let mut registry = ToolRegistry::core();
+        registry.add_lsp_diagnostics(client.clone(), "rust", vec![".rs".into()]);
+        let ctx = ToolContext::new(dir.path());
+
+        let md = registry
+            .execute(&ctx, "Write", json!({"path": "README.md", "content": "# hi\n"}))
+            .await;
+        assert!(!md.is_error);
+        assert!(!md.content.contains("[LSP diagnostics]"), "{}", md.content);
+
+        let rs = registry
+            .execute(&ctx, "Write", json!({"path": "lib.rs", "content": "pub fn x() {}\n"}))
+            .await;
+        assert!(!rs.is_error);
+        assert!(rs.content.contains("[LSP diagnostics]"), "{}", rs.content);
 
         drop(registry);
         let Ok(client) = Arc::try_unwrap(client) else {

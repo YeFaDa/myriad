@@ -1540,6 +1540,24 @@ impl App {
                     },
                 );
             }
+            TurnEvent::ToolOutput { id, chunk } => {
+                if let Some(Item::Tool { preview, .. }) = items.iter_mut().rev().find(|item| {
+                    matches!(item, Item::Tool { id: item_id, state: ToolState::Running, .. } if *item_id == id)
+                }) {
+                    preview.push_str(&chunk);
+                    // Keep rolling tail bounded to ~8 lines / 600 chars.
+                    const MAX_LIVE_CHARS: usize = 600;
+                    const MAX_LIVE_LINES: usize = 8;
+                    if preview.chars().count() > MAX_LIVE_CHARS {
+                        let skip = preview.chars().count() - MAX_LIVE_CHARS;
+                        *preview = preview.chars().skip(skip).collect();
+                    }
+                    let lines: Vec<&str> = preview.lines().collect();
+                    if lines.len() > MAX_LIVE_LINES {
+                        *preview = lines[lines.len() - MAX_LIVE_LINES..].join("\n");
+                    }
+                }
+            }
             TurnEvent::ToolFinished {
                 id,
                 name,
@@ -4073,6 +4091,15 @@ mod tests {
             summary: "Read(a.rs)".into(),
             arguments: serde_json::json!({}),
         }));
+        app.ingest(UiEvent::Turn(TurnEvent::ToolOutput {
+            id: "c1".into(),
+            chunk: "streaming line 1\n".into(),
+        }));
+        assert!(matches!(
+            app.items.last(),
+            Some(Item::Tool { preview, state: ToolState::Running, .. })
+                if preview.contains("streaming line 1")
+        ));
         app.ingest(UiEvent::Turn(TurnEvent::ToolFinished {
             id: "c1".into(),
             name: "Read".into(),

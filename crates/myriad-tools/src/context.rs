@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use serde_json::Value;
 use tokio::sync::mpsc::Sender;
 
+use crate::approval::ApprovalPolicy;
 use crate::checkpoint::CheckpointStore;
 use crate::hooks::Hooks;
 use crate::sandbox::SandboxPolicy;
@@ -44,6 +45,8 @@ pub struct ToolContext {
     scratch_dir: Option<PathBuf>,
     confine_reads: bool,
     read_access: Arc<RwLock<ReadAccess>>,
+    active_tool_id: Option<String>,
+    approval: Option<ApprovalPolicy>,
     model: Option<String>,
     reasoning_effort: Option<String>,
 }
@@ -91,6 +94,8 @@ impl ToolContext {
             scratch_dir: None,
             confine_reads: false,
             read_access: Arc::new(RwLock::new(ReadAccess::default())),
+            active_tool_id: None,
+            approval: None,
             model: None,
             reasoning_effort: None,
         }
@@ -221,6 +226,31 @@ impl ToolContext {
     /// used when the owning agent switches session identity).
     pub fn set_artifact_root(&mut self, root: Option<PathBuf>) {
         self.artifact_root = root;
+    }
+
+    /// Id of the currently executing tool call (used to correlate live
+    /// streaming `ToolProgress` chunks such as `Bash` output).
+    pub fn with_active_tool_id(mut self, id: impl Into<String>) -> Self {
+        self.active_tool_id = Some(id.into());
+        self
+    }
+
+    pub fn set_active_tool_id(&mut self, id: Option<String>) {
+        self.active_tool_id = id;
+    }
+
+    pub fn active_tool_id(&self) -> Option<&str> {
+        self.active_tool_id.as_deref()
+    }
+
+    /// Attach an optional high-risk command approval policy.
+    pub fn with_approval(mut self, policy: ApprovalPolicy) -> Self {
+        self.approval = Some(policy);
+        self
+    }
+
+    pub fn approval(&self) -> Option<&ApprovalPolicy> {
+        self.approval.as_ref()
     }
 
     /// Attach a per-session `/tmp` scratch directory for temporary scripts and

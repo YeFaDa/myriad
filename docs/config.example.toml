@@ -39,3 +39,21 @@ mode = "off"
 [hooks]
 # Optional PreToolUse shell guard (receives MYRIAD_TOOL_NAME & MYRIAD_TOOL_INPUT).
 # pre_tool_use = "test \"$MYRIAD_TOOL_NAME\" != Bash || echo ok"
+
+[approval]
+# High-risk Bash command guard: off (default) | confirm | block
+mode = "off"
+# extra_patterns = ["terraform\\s+destroy"]
+
+# [mcp.servers.example]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# env = { MY_FLAG = "1" }
+# enabled = true
+
+# [lsp.servers.rust]
+# command = "rust-analyzer"
+# args = []
+# language_id = "rust"
+# extensions = [".rs"]
+# enabled = true

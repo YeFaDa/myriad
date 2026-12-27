@@ -1,5 +1,11 @@
 //! Unified command-line entry point for Myriad.
 
+mod auth_cmd;
+mod workspace;
+
+use auth_cmd::{cmd_auth, cmd_daemon, cmd_models, print_models_table};
+use workspace::{expand_home_path, resolve_workspace};
+
 use std::io::Write;
 use std::sync::Arc;
 
@@ -10,10 +16,11 @@ use myriad_core::optimizer::{FrictionKind, OrchestratorMetrics, PromptFrictionLo
 use myriad_core::orchestrator::{
     Guardrails, Mode, ModelSlot, ModelSpec, Orchestrator, SavedOrchConfig,
 };
-use myriad_core::prompt::{
-    AgentDef, SystemPrompt, discover_primary_agents, discover_project_rules,
-};
+use myriad_core::prompt::{AgentDef, discover_primary_agents};
 use myriad_core::session::{SessionStore, SessionTree};
+use myriad_core::session_builder::{
+    attach_configured_extensions, build_tool_context, render_system_prompt,
+};
 use myriad_core::stream::{
     TurnEvent, attach_subagent_transcripts, session_to_transcript, stop_reason_label,
 };
@@ -24,7 +31,7 @@ use myriad_core::subagent::{
 use myriad_swarm::{
     SwarmMode, SwarmMonitor, SwarmTool, WorkerModelResolver, build_swarm_directive,
 };
-use myriad_tools::{ToolContext, ToolRegistry};
+use myriad_tools::ToolRegistry;
 use myriad_wire::Provider;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -150,40 +157,6 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Resolve the tool workspace and the workspace recorded in session metadata.
-///
-/// TUI supplies the launch directory by default (including `~`, which is
-/// treated like any other workspace). Unscoped Web/REPL sessions run in a
-/// temporary `/tmp` scratch directory with `session_workspace = None`.
-fn resolve_workspace(
-    explicit: Option<std::path::PathBuf>,
-) -> (std::path::PathBuf, Option<std::path::PathBuf>) {
-    match explicit {
-        Some(path) => {
-            let path = expand_home_path(path);
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-            (canonical.clone(), Some(canonical))
-        }
-        None => (myriad_core::session::ephemeral_workspace(), None),
-    }
-}
-
-fn expand_home_path(path: std::path::PathBuf) -> std::path::PathBuf {
-    let Some(raw) = path.to_str() else {
-        return path;
-    };
-    let Some(rest) = raw
-        .strip_prefix("~/")
-        .or_else(|| (raw == "~").then_some(""))
-    else {
-        return path;
-    };
-    std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .map(|home| home.join(rest))
-        .unwrap_or(path)
-}
-
 /// Parse `--workspace <dir>` (also `-w`) from CLI arguments.
 fn parse_workspace_arg(args: &[String]) -> anyhow::Result<Option<std::path::PathBuf>> {
     let mut idx = 0;
@@ -225,10 +198,7 @@ fn build_session(
         .clone()
         .unwrap_or_else(|| provider_config.model.clone());
 
-    let mut ctx = ToolContext::new(cwd).with_hooks(config.hooks.hooks());
-    if let Some(policy) = config.sandbox.policy(cwd)? {
-        ctx = ctx.with_sandbox(policy);
-    }
+    let ctx = build_tool_context(config, cwd)?;
     let profile_dirs = vec![
         cwd.join("profiles"),
         config_path
@@ -238,16 +208,6 @@ fn build_session(
     ];
     let tools = ToolRegistry::core();
 
-    let mut system_prompt = SystemPrompt::new();
-    if let Some(profile) = &config.agent.profile {
-        match myriad_core::prompt::load_profile_from(&profile_dirs, profile) {
-            Ok(instructions) => system_prompt = system_prompt.role(profile.clone(), instructions),
-            Err(error) => eprintln!("warning: {error}"),
-        }
-    }
-    if let Some(rules) = discover_project_rules(cwd) {
-        system_prompt = system_prompt.project_rules(rules);
-    }
     let session = store.new_session_in(session_workspace)?;
     let session_path = session
         .path()
@@ -258,17 +218,16 @@ fn build_session(
     } else {
         myriad_core::agent::scratch_root_for(session.id())
     };
-    for line in myriad_core::prompt::workspace_context_lines(
-        cwd,
-        session_workspace,
-        Some(&scratch_dir),
-    ) {
-        system_prompt = system_prompt.dynamic(line);
-    }
 
     let mut options = myriad_core::agent::AgentOptions::new(&model);
     options.memory = config.memory;
-    options.system = system_prompt.render();
+    options.system = render_system_prompt(
+        None,
+        config,
+        cwd,
+        session_workspace,
+        Some(&scratch_dir),
+    );
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
     options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
@@ -445,27 +404,13 @@ fn render_agent_system(
     session_workspace: Option<&std::path::Path>,
     scratch_dir: Option<&std::path::Path>,
 ) -> String {
-    let config_path = Config::default_path();
-    let profile_dirs = vec![
-        cwd.join("profiles"),
-        config_path
-            .parent()
-            .map(|dir| dir.join("profiles"))
-            .unwrap_or_default(),
-    ];
-    let mut system_prompt = SystemPrompt::new().base(&agent_def.prompt);
-    if let Some(profile) = &config.agent.profile
-        && let Ok(instructions) = myriad_core::prompt::load_profile_from(&profile_dirs, profile)
-    {
-        system_prompt = system_prompt.role(profile.clone(), instructions);
-    }
-    if let Some(rules) = discover_project_rules(cwd) {
-        system_prompt = system_prompt.project_rules(rules);
-    }
-    for line in myriad_core::prompt::workspace_context_lines(cwd, session_workspace, scratch_dir) {
-        system_prompt = system_prompt.dynamic(line);
-    }
-    system_prompt.render()
+    render_system_prompt(
+        Some(&agent_def.prompt),
+        config,
+        cwd,
+        session_workspace,
+        scratch_dir,
+    )
 }
 
 /// Owns the live session and turns submitted lines into UI events.
@@ -1204,6 +1149,22 @@ impl Driver {
         }
         if input == "/help" {
             notice(events, myriad_tui::NoticeLevel::Info, TUI_HELP);
+            return;
+        }
+        if input == "/skills" {
+            let root = self.session_workspace.as_deref().unwrap_or(&self.cwd);
+            let skills = myriad_core::skills::discover_skills(root);
+            let msg = if skills.is_empty() {
+                "No skills found (add SKILL.md under ~/.myriad/skills/<name>/ or .myriad/skills/<name>/)."
+                    .to_string()
+            } else {
+                skills
+                    .iter()
+                    .map(|s| format!("{} — {} ({})", s.name, s.description, s.path.display()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            notice(events, myriad_tui::NoticeLevel::Info, msg);
             return;
         }
         if input == "/daemon" {
@@ -2733,98 +2694,6 @@ fn ensure_daemon_running(workspace: &std::path::Path) -> Option<std::path::PathB
     None
 }
 
-fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
-    let cwd = std::env::current_dir().context("cannot determine working directory")?;
-    let socket = Config::default_socket_path();
-    let log_path = Config::default_log_path();
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-
-    match sub {
-        "status" => match myriad_tui::DaemonClient::connect(&socket).and_then(|mut c| c.health()) {
-            Ok(h) => {
-                println!(
-                    "myriadd online\n  socket:    {}\n  pid:       {}\n  version:   {}\n  mode:      {}\n  workspace: {}\n  sessions:  {}\n  tasks:     {}\n  uptime:    {}s",
-                    socket.display(),
-                    h.get("pid").and_then(|v| v.as_u64()).unwrap_or(0),
-                    h.get("version").and_then(|v| v.as_str()).unwrap_or("-"),
-                    h.get("mode")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("agent-daemon"),
-                    h.get("workspace").and_then(|v| v.as_str()).unwrap_or("-"),
-                    h.get("sessions").and_then(|v| v.as_u64()).unwrap_or(0),
-                    h.get("swarm_tasks").and_then(|v| v.as_u64()).unwrap_or(0),
-                    h.get("uptime_ms").and_then(|v| v.as_u64()).unwrap_or(0) / 1000,
-                );
-                Ok(())
-            }
-            Err(_) => {
-                println!("myriadd is not running (socket: {})", socket.display());
-                Ok(())
-            }
-        },
-        "start" => {
-            if let Some(sock) = ensure_daemon_running(&cwd) {
-                println!(
-                    "myriadd started (socket: {}, log: {})",
-                    sock.display(),
-                    log_path.display()
-                );
-                Ok(())
-            } else {
-                anyhow::bail!("failed to start `myriadd` — check {}", log_path.display());
-            }
-        }
-        "stop" => {
-            let Ok(mut client) = myriad_tui::DaemonClient::connect(&socket) else {
-                println!("myriadd is not running");
-                return Ok(());
-            };
-            let _ = client.request("daemon.shutdown", serde_json::json!({}));
-            for _ in 0..30 {
-                if !socket.exists() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
-            println!("myriadd stopped");
-            Ok(())
-        }
-        "restart" => {
-            if let Ok(mut client) = myriad_tui::DaemonClient::connect(&socket) {
-                let _ = client.request("daemon.shutdown", serde_json::json!({}));
-                for _ in 0..30 {
-                    if !socket.exists() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                }
-            }
-            if let Some(sock) = ensure_daemon_running(&cwd) {
-                println!("myriadd restarted (socket: {})", sock.display());
-                Ok(())
-            } else {
-                anyhow::bail!("failed to restart `myriadd`");
-            }
-        }
-        "logs" => {
-            if !log_path.exists() {
-                println!("no daemon log yet at {}", log_path.display());
-                return Ok(());
-            }
-            let content = std::fs::read_to_string(&log_path)?;
-            let lines: Vec<&str> = content.lines().collect();
-            let start = lines.len().saturating_sub(50);
-            for line in &lines[start..] {
-                println!("{line}");
-            }
-            Ok(())
-        }
-        other => anyhow::bail!(
-            "unknown daemon command `{other}` (expected status|start|stop|restart|logs)"
-        ),
-    }
-}
-
 fn parse_resume_arg(args: &[String]) -> Option<Option<String>> {
     let mut idx = 0;
     while idx < args.len() {
@@ -3047,6 +2916,12 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         }
     };
 
+    if let Some(orch) = orchestrator.as_mut() {
+        for warn in attach_configured_extensions(orch.agent_mut().tools_mut(), &config, &cwd).await {
+            eprintln!("warn: {warn}");
+        }
+    }
+
     if let (Some(target), Some(orch), Some(pcfg)) =
         (resume, orchestrator.as_mut(), provider_config.as_ref())
     {
@@ -3153,127 +3028,6 @@ fn open_in_browser(url: &str) {
     eprintln!("note: could not open browser automatically; open {url} manually");
 }
 
-fn cmd_auth(args: &[String]) -> anyhow::Result<()> {
-    let vault = myriad_core::CredentialVault::open_default();
-    match args.first().map(String::as_str) {
-        Some("list") | None => {
-            let names = vault.list()?;
-            if names.is_empty() {
-                println!("No credentials stored in encrypted vault.");
-            } else {
-                println!("Encrypted vault providers:");
-                for name in names {
-                    println!("  - {name}");
-                }
-            }
-            Ok(())
-        }
-        Some("set") => {
-            let provider = args
-                .get(1)
-                .ok_or_else(|| anyhow::anyhow!("usage: myriad auth set <provider> [api_key]"))?;
-            let key = match args.get(2) {
-                Some(k) => k.clone(),
-                None => {
-                    print!("Enter API key for `{provider}`: ");
-                    std::io::stdout().flush()?;
-                    let mut line = String::new();
-                    std::io::stdin().read_line(&mut line)?;
-                    line.trim().to_string()
-                }
-            };
-            anyhow::ensure!(!key.is_empty(), "API key cannot be empty");
-            vault.set(provider, &key)?;
-            println!("Saved encrypted key for `{provider}` in local vault.");
-            Ok(())
-        }
-        Some("remove" | "rm") => {
-            let provider = args
-                .get(1)
-                .ok_or_else(|| anyhow::anyhow!("usage: myriad auth remove <provider>"))?;
-            if vault.remove(provider)? {
-                println!("Removed `{provider}` from encrypted vault.");
-            } else {
-                println!("No entry found for `{provider}`.");
-            }
-            Ok(())
-        }
-        Some(other) => {
-            anyhow::bail!("unknown `auth` subcommand `{other}` (expected: set, list, remove)")
-        }
-    }
-}
-
-async fn cmd_models(args: &[String]) -> anyhow::Result<()> {
-    let mut as_json = false;
-    let mut provider_override: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => as_json = true,
-            "--provider" | "-p" => {
-                i += 1;
-                let name = args
-                    .get(i)
-                    .ok_or_else(|| anyhow::anyhow!("`--provider` requires a provider name"))?;
-                provider_override = Some(name.clone());
-            }
-            other => anyhow::bail!("unknown option for `models`: `{other}`"),
-        }
-        i += 1;
-    }
-
-    let config = Config::load_default()?;
-    let (name, provider_config) = match provider_override.as_deref() {
-        Some(name) => {
-            let entry = config
-                .providers
-                .get(name)
-                .ok_or_else(|| anyhow::anyhow!("provider `{name}` is not configured"))?;
-            (name, entry)
-        }
-        None => config.selected_provider()?,
-    };
-    let resilience = config.limits.resilience();
-    let models = provider_config.fetch_models(&resilience).await?;
-
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&models)?);
-    } else {
-        print_models_table(name, &models);
-    }
-    Ok(())
-}
-
-fn print_models_table(provider_name: &str, models: &[myriad_wire::ModelInfo]) {
-    println!(
-        "Models for provider `{provider_name}` ({} total):",
-        models.len()
-    );
-    for model in models {
-        let api = model.recommended_api.as_deref().unwrap_or("-");
-        let ctx = model
-            .context_limit
-            .map(|n| format!("{}k", n / 1000))
-            .unwrap_or_else(|| "-".to_string());
-        let effort = if model.reasoning_efforts.is_empty() {
-            String::new()
-        } else {
-            format!("  reasoning=[{}]", model.reasoning_efforts.join(","))
-        };
-        let endpoint = model
-            .recommended_api
-            .as_deref()
-            .and_then(|proto| model.api_endpoints.get(proto))
-            .map(|url| format!("  {url}"))
-            .unwrap_or_default();
-        println!(
-            "  {:<28} api={:<17} ctx={:<7}{effort}{endpoint}",
-            model.id, api, ctx
-        );
-    }
-}
-
 fn render_event(event: AgentEvent) {
     match event {
         AgentEvent::TextDelta(text) => {
@@ -3290,6 +3044,10 @@ fn render_event(event: AgentEvent) {
         AgentEvent::RoundUsage { .. } => {}
         AgentEvent::ToolCallStarted { id, name, .. } => {
             eprintln!("\n[tool] {name} ({id}) \u{2026}");
+        }
+        AgentEvent::ToolOutput { chunk, .. } => {
+            eprint!("{chunk}");
+            let _ = std::io::stderr().flush();
         }
         AgentEvent::ToolCallFinished {
             id, name, result, ..
@@ -3353,30 +3111,12 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         let _ = myriad_core::project::ProjectStore::global().add(ws, None);
     }
     let store = SessionStore::global();
-    let mut ctx = ToolContext::new(&cwd).with_hooks(config.hooks.hooks());
-    if let Some(policy) = config.sandbox.policy(&cwd)? {
-        ctx = ctx.with_sandbox(policy);
+    let ctx = build_tool_context(&config, &cwd)?;
+    let mut tools = ToolRegistry::core();
+    for warn in attach_configured_extensions(&mut tools, &config, &cwd).await {
+        eprintln!("warn: {warn}");
     }
-    let tools = ToolRegistry::core();
 
-    // Three-layer system prompt: base, profile, project rules, dynamic context.
-    let mut system_prompt = SystemPrompt::new();
-    if let Some(profile) = &config.agent.profile {
-        let profile_dirs = vec![
-            cwd.join("profiles"),
-            config_path
-                .parent()
-                .map(|dir| dir.join("profiles"))
-                .unwrap_or_default(),
-        ];
-        match myriad_core::prompt::load_profile_from(&profile_dirs, profile) {
-            Ok(instructions) => system_prompt = system_prompt.role(profile.clone(), instructions),
-            Err(error) => eprintln!("warning: {error}"),
-        }
-    }
-    if let Some(rules) = discover_project_rules(&cwd) {
-        system_prompt = system_prompt.project_rules(rules);
-    }
     let session = store.new_session_in(session_workspace.as_deref())?;
     let session_path = session
         .path()
@@ -3387,18 +3127,17 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     } else {
         myriad_core::agent::scratch_root_for(session.id())
     };
-    for line in myriad_core::prompt::workspace_context_lines(
-        &cwd,
-        session_workspace.as_deref(),
-        Some(&scratch_dir),
-    ) {
-        system_prompt = system_prompt.dynamic(line);
-    }
 
     let mut options = myriad_core::agent::AgentOptions::new(&model);
     options.memory = config.memory;
     options.memory.extraction = false;
-    options.system = system_prompt.render();
+    options.system = render_system_prompt(
+        None,
+        &config,
+        &cwd,
+        session_workspace.as_deref(),
+        Some(&scratch_dir),
+    );
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
     options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
@@ -3582,6 +3321,18 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
                 println!("history cleared (new root, old branches kept on disk)");
                 continue;
             }
+            "/skills" => {
+                let root = session_workspace.as_deref().unwrap_or(&cwd);
+                let skills = myriad_core::skills::discover_skills(root);
+                if skills.is_empty() {
+                    println!("No skills found.");
+                } else {
+                    for s in skills {
+                        println!("  {}: {} ({})", s.name, s.description, s.path.display());
+                    }
+                }
+                continue;
+            }
             "/help" => {
                 print!("{USAGE}");
                 continue;
@@ -3628,32 +3379,4 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_workspace;
-
-    #[test]
-    fn resolve_workspace_treats_home_like_any_workspace() {
-        let (ephemeral_cwd, ephemeral_ws) = resolve_workspace(None);
-        assert!(myriad_core::agent::is_ephemeral_workspace(&ephemeral_cwd));
-        assert!(ephemeral_ws.is_none());
-
-        let project = std::env::temp_dir().join(format!("myriad-cli-test-{}", std::process::id()));
-        std::fs::create_dir_all(&project).unwrap();
-        let (proj_cwd, proj_ws) = resolve_workspace(Some(project.clone()));
-        let expected = project.canonicalize().unwrap();
-        assert_eq!(proj_cwd, expected);
-        assert_eq!(proj_ws.as_deref(), Some(expected.as_path()));
-        let _ = std::fs::remove_dir_all(&project);
-
-        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            let home_path = std::path::PathBuf::from(home);
-            let canonical_home = home_path.canonicalize().unwrap_or(home_path);
-            let (home_cwd, home_ws) = resolve_workspace(Some(canonical_home.clone()));
-            assert_eq!(home_cwd, canonical_home);
-            assert_eq!(home_ws.as_deref(), Some(canonical_home.as_path()));
-        }
-    }
 }

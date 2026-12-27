@@ -67,6 +67,8 @@
     <div class="composer-wrap">
       <form class="composer" id="composer" autocomplete="off">
         <div class="slash-menu" id="slash-menu" hidden role="listbox"></div>
+        <div class="attach-strip" id="attach-strip" hidden aria-label="Attached images"></div>
+        <input type="file" id="image-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
         <textarea id="input" rows="1" placeholder="Ask Myriad — type / for commands" spellcheck="false"
                   role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="slash-menu"></textarea>
         <div class="composer-foot">
@@ -155,6 +157,13 @@
                 </dl>
               </div>
             </div>
+            <button type="button" class="icon-btn attach-btn" id="btn-attach" title="Attach image (or paste / drop)" aria-label="Attach image">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="14" rx="2.5"></rect>
+                <circle cx="9" cy="10" r="1.5"></circle>
+                <path d="M21 16l-5-5-4 4-2-2-7 6"></path>
+              </svg>
+            </button>
             <button type="button" class="btn danger stop-btn" id="btn-stop" hidden title="Stop (Esc)" aria-label="Stop"></button>
             <button type="submit" class="btn primary send-btn" id="btn-send" title="Send (Enter)" aria-label="Send"></button>
           </div>

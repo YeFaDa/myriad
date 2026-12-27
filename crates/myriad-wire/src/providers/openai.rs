@@ -159,9 +159,35 @@ pub fn build_body(request: &ChatRequest) -> Value {
                 }
             }
             Role::User => {
-                let text = concat_text(&message.content);
-                if !text.is_empty() {
-                    messages.push(json!({ "role": "user", "content": text }));
+                let has_image = message
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Image { .. }));
+                if has_image {
+                    let parts: Vec<Value> = message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text(text) if !text.is_empty() => {
+                                Some(json!({ "type": "text", "text": text }))
+                            }
+                            ContentBlock::Image { media_type, data } => Some(json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{media_type};base64,{data}")
+                                }
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    if !parts.is_empty() {
+                        messages.push(json!({ "role": "user", "content": parts }));
+                    }
+                } else {
+                    let text = concat_text(&message.content);
+                    if !text.is_empty() {
+                        messages.push(json!({ "role": "user", "content": text }));
+                    }
                 }
                 for result in tool_results(&message.content) {
                     messages.push(json!({
@@ -846,5 +872,26 @@ mod tests {
         })));
         assert!(out.iter().all(|ev| !matches!(ev, StreamEvent::ThinkingDelta { .. })));
         assert!(matches!(&out[0], StreamEvent::TextDelta { text } if text == "Use <think> tags carefully."));
+    }
+
+    #[test]
+    fn serializes_multimodal_user_images() {
+        let request = ChatRequest {
+            model: "gpt-4o".into(),
+            messages: vec![
+                Message::user("plain"),
+                Message::user_blocks(vec![
+                    ContentBlock::text("describe"),
+                    ContentBlock::image("image/png", "YWJj"),
+                ]),
+            ],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert_eq!(body["messages"][0]["content"], "plain");
+        let parts = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,YWJj");
     }
 }

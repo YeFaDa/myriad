@@ -825,17 +825,27 @@ impl Orchestrator {
         }
     }
 
-    /// Run one turn in the current mode, enforcing every guardrail when enabled.
+    /// Run one user turn, following tool calls until the model stops.
     pub async fn turn(
         &mut self,
         input: impl Into<String>,
+        on_event: impl FnMut(AgentEvent),
+    ) -> Result<TurnOutcome, OrchestratorError> {
+        self.turn_with_blocks(vec![myriad_wire::ContentBlock::text(input)], on_event)
+            .await
+    }
+
+    /// Run one user turn with arbitrary content blocks (e.g. text + images).
+    pub async fn turn_with_blocks(
+        &mut self,
+        blocks: Vec<myriad_wire::ContentBlock>,
         mut on_event: impl FnMut(AgentEvent),
     ) -> Result<TurnOutcome, OrchestratorError> {
         self.last_handoff = None;
         if !self.enabled {
             return self
                 .agent
-                .run_turn(input, on_event)
+                .run_turn_with_blocks(blocks, on_event)
                 .await
                 .map_err(OrchestratorError::Agent);
         }
@@ -868,7 +878,7 @@ impl Orchestrator {
         let result = {
             let agent = &mut self.agent;
             agent
-                .run_turn(input, |event| {
+                .run_turn_with_blocks(blocks, |event| {
                     if let AgentEvent::ToolCallFinished { name, result, .. } = &event {
                         tool_steps += 1;
                         if is_interrupted_tool_result(result) {

@@ -3471,3 +3471,69 @@ input::placeholder { color: var(--faint); }
   white-space: nowrap;
   border: 0;
 }
+
+/* Multimodal image attachments & live streaming tool output */
+.attach-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 4px 8px;
+}
+.attach-strip[hidden] { display: none; }
+.attach-chip {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+  background: var(--container8);
+}
+.attach-chip img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.attach-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 0;
+  background: rgba(0, 0, 0, 0.65);
+  color: #fff;
+  font-size: 12px;
+  line-height: 18px;
+  padding: 0;
+  cursor: pointer;
+}
+.attach-btn {
+  width: 34px;
+  height: 34px;
+  color: var(--muted);
+}
+.composer.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+.msg-image {
+  max-width: 240px;
+  max-height: 180px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  object-fit: cover;
+}
+.tool-live {
+  max-height: 220px;
+  overflow: auto;
+}

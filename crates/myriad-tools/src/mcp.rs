@@ -38,12 +38,25 @@ pub struct McpClient {
 impl McpClient {
     /// Spawn an MCP server, e.g. `("npx", &["-y", "@modelcontextprotocol/server-filesystem"])`.
     pub async fn spawn(command: &str, args: &[&str]) -> anyhow::Result<Self> {
-        let mut child = tokio::process::Command::new(command)
-            .args(args)
+        Self::spawn_with_env(command, args, &std::collections::BTreeMap::new()).await
+    }
+
+    /// Spawn an MCP server with extra environment variables.
+    pub async fn spawn_with_env(
+        command: &str,
+        args: &[&str],
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<Self> {
+        let mut cmd = tokio::process::Command::new(command);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning MCP server `{command}`"))?;
         let stdin = child.stdin.take().context("MCP server stdin")?;
@@ -161,13 +174,31 @@ impl McpClient {
 
 /// Adapts one MCP tool into the native [`Tool`] interface.
 pub struct McpToolAdapter {
+    exposed_name: String,
     tool: McpTool,
     client: Arc<Mutex<McpClient>>,
 }
 
 impl McpToolAdapter {
     pub fn new(tool: McpTool, client: Arc<Mutex<McpClient>>) -> Self {
-        Self { tool, client }
+        Self {
+            exposed_name: tool.name.clone(),
+            tool,
+            client,
+        }
+    }
+
+    pub fn with_prefix(prefix: &str, tool: McpTool, client: Arc<Mutex<McpClient>>) -> Self {
+        let exposed_name = if prefix.trim().is_empty() {
+            tool.name.clone()
+        } else {
+            format!("{}__{}", prefix.trim(), tool.name)
+        };
+        Self {
+            exposed_name,
+            tool,
+            client,
+        }
     }
 }
 
@@ -175,7 +206,7 @@ impl McpToolAdapter {
 impl Tool for McpToolAdapter {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: self.tool.name.clone(),
+            name: self.exposed_name.clone(),
             description: self.tool.description.clone(),
             input_schema: self.tool.input_schema.clone(),
         }
@@ -215,10 +246,22 @@ pub async fn register_mcp_tools(
     registry: &mut crate::registry::ToolRegistry,
     client: Arc<Mutex<McpClient>>,
 ) -> anyhow::Result<Vec<String>> {
+    register_mcp_tools_prefixed(registry, "", client).await
+}
+
+/// Register every tool advertised by an MCP server into `registry` under
+/// `<prefix>__<tool>` (or `<tool>` when `prefix` is empty).
+pub async fn register_mcp_tools_prefixed(
+    registry: &mut crate::registry::ToolRegistry,
+    prefix: &str,
+    client: Arc<Mutex<McpClient>>,
+) -> anyhow::Result<Vec<String>> {
     let tools = client.lock().await.list_tools().await?;
-    let names = tools.iter().map(|tool| tool.name.clone()).collect();
+    let mut names = Vec::with_capacity(tools.len());
     for tool in tools {
-        registry.push(Box::new(McpToolAdapter::new(tool, client.clone())));
+        let adapter = McpToolAdapter::with_prefix(prefix, tool, client.clone());
+        names.push(adapter.spec().name);
+        registry.insert_or_replace(Box::new(adapter));
     }
     Ok(names)
 }

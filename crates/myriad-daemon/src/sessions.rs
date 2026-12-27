@@ -12,6 +12,9 @@ use myriad_core::orchestrator::{
 };
 use myriad_core::prompt::{SystemPrompt, discover_primary_agents, discover_project_rules};
 use myriad_core::session::SessionStore;
+use myriad_core::session_builder::{
+    attach_configured_extensions, build_tool_context, render_system_prompt,
+};
 use myriad_core::stream::{TurnEvent, stop_reason_label};
 use myriad_core::subagent::{
     BackgroundEventNotifier, BackgroundNotifier, BackgroundSubagentEvent,
@@ -20,7 +23,9 @@ use myriad_core::subagent::{
 use myriad_swarm::{
     SwarmMode, SwarmMonitor, SwarmSnapshot, SwarmTool, WorkerModelResolver, build_swarm_directive,
 };
-use myriad_tools::{ToolContext, ToolRegistry};
+#[cfg(test)]
+use myriad_tools::ToolContext;
+use myriad_tools::ToolRegistry;
 #[cfg(test)]
 use myriad_wire::validate_reasoning_effort;
 use myriad_wire::{Provider, StopReason, normalize_reasoning_effort};
@@ -223,7 +228,7 @@ impl SessionManager {
         }
 
         let guard = self.turn_guard_arc(session_id).await;
-        let live = build_live_session(&self.store, workspace, session_id, guard)?;
+        let live = build_live_session(&self.store, workspace, session_id, guard).await?;
         let mut map = self.sessions.lock().await;
         if let Some(existing) = map.get(session_id).cloned() {
             if !paths_same(&existing.workspace, workspace) {
@@ -626,7 +631,7 @@ impl SessionManager {
     }
 }
 
-fn build_live_session(
+async fn build_live_session(
     store: &SessionStore,
     workspace: &Path,
     session_id: &str,
@@ -651,40 +656,33 @@ fn build_live_session(
     let provider: Arc<dyn Provider> = Arc::from(provider);
 
     let profile_dirs = vec![workspace.join("profiles")];
-    let tools = ToolRegistry::core();
+    let mut tools = ToolRegistry::core();
+    for warn in attach_configured_extensions(&mut tools, &config, workspace).await {
+        eprintln!("warn: {warn}");
+    }
 
-    let mut system = SystemPrompt::new();
-    if let Some(agent_name) = meta.agent.as_deref()
-        && let Some(def) = discover_primary_agents(workspace)
+    let base_prompt = meta.agent.as_deref().and_then(|agent_name| {
+        discover_primary_agents(workspace)
             .into_iter()
             .find(|a| a.name.eq_ignore_ascii_case(agent_name))
-    {
-        system = system.base(def.prompt);
-    }
-    if let Some(rules) = discover_project_rules(workspace) {
-        system = system.project_rules(rules);
-    }
+            .map(|a| a.prompt)
+    });
     let scratch_dir = if myriad_core::agent::is_ephemeral_workspace(workspace) {
         workspace.to_path_buf()
     } else {
         myriad_core::agent::scratch_root_for(tree.id())
     };
-    for line in myriad_core::prompt::workspace_context_lines(
-        workspace,
-        meta.workspace.as_deref().map(Path::new),
-        Some(&scratch_dir),
-    ) {
-        system = system.dynamic(line);
-    }
-
     let mut options = AgentOptions::new(&model);
     options.memory = config.memory;
     options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
-    options.system = system.render();
-    let mut ctx = ToolContext::new(workspace).with_hooks(config.hooks.hooks());
-    if let Some(policy) = config.sandbox.policy(workspace)? {
-        ctx = ctx.with_sandbox(policy);
-    }
+    options.system = render_system_prompt(
+        base_prompt.as_deref(),
+        &config,
+        workspace,
+        meta.workspace.as_deref().map(Path::new),
+        Some(&scratch_dir),
+    );
+    let ctx = build_tool_context(&config, workspace)?;
     let agent = Agent::new(Arc::clone(&provider), tools, ctx, options).with_session(tree);
 
     let mut orch = Orchestrator::new(agent, Guardrails::default())

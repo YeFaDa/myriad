@@ -175,6 +175,14 @@ pub fn build_body(request: &ChatRequest) -> Value {
                         ContentBlock::Text(text) if !text.is_empty() => {
                             parts.push(json!({"text": text}))
                         }
+                        ContentBlock::Image { media_type, data } => {
+                            parts.push(json!({
+                                "inlineData": {
+                                    "mimeType": media_type,
+                                    "data": data,
+                                }
+                            }));
+                        }
                         ContentBlock::ToolResult(result) => {
                             let Some(&(name, send_id)) = calls.get(result.tool_call_id.as_str())
                             else {
@@ -685,5 +693,22 @@ mod tests {
                 Err(WireError::Provider(_) | WireError::UnexpectedEof)
             ));
         }
+    }
+
+    #[test]
+    fn serializes_user_image_as_inline_data() {
+        let request = ChatRequest {
+            model: "gemini-2.5-pro".into(),
+            messages: vec![Message::user_blocks(vec![
+                ContentBlock::text("inspect"),
+                ContentBlock::image("image/webp", "AAAA"),
+            ])],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        let parts = body["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], "inspect");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/webp");
+        assert_eq!(parts[1]["inlineData"]["data"], "AAAA");
     }
 }

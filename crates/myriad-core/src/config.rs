@@ -446,6 +446,81 @@ pub struct MemoryConfig {
     pub extraction: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// One stdio MCP server entry under `[mcp.servers.<name>]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// MCP server configuration (`[mcp]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    #[serde(default)]
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// One LSP diagnostics server entry under `[lsp.servers.<name>]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LspServerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub language_id: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// LSP diagnostics configuration (`[lsp]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LspConfig {
+    #[serde(default)]
+    pub servers: BTreeMap<String, LspServerConfig>,
+}
+
+/// High-risk command approval configuration (`[approval]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ApprovalConfig {
+    /// `off` (default), `confirm`, or `block`.
+    pub mode: Option<String>,
+    /// Additional regex patterns flagged as high-risk for `Bash`.
+    #[serde(default)]
+    pub extra_patterns: Vec<String>,
+}
+
+impl ApprovalConfig {
+    pub fn policy(&self) -> anyhow::Result<Option<myriad_tools::ApprovalPolicy>> {
+        let mode = match self.mode.as_deref().unwrap_or("off") {
+            "off" | "none" | "" => return Ok(None),
+            "confirm" => myriad_tools::ApprovalMode::Confirm,
+            "block" => myriad_tools::ApprovalMode::Block,
+            other => anyhow::bail!(
+                "unknown approval.mode `{other}` (expected: off, confirm, block)"
+            ),
+        };
+        Ok(Some(myriad_tools::ApprovalPolicy::new(
+            mode,
+            &self.extra_patterns,
+        )?))
+    }
+}
+
 /// Root configuration document.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -455,6 +530,9 @@ pub struct Config {
     pub limits: LimitsConfig,
     pub sandbox: SandboxConfig,
     pub hooks: HooksConfig,
+    pub approval: ApprovalConfig,
+    pub mcp: McpConfig,
+    pub lsp: LspConfig,
     pub providers: BTreeMap<String, ProviderConfig>,
 }
 
@@ -923,5 +1001,34 @@ token_budget = 100000
                 .resolve_route("text-embedding-3-small", &catalog)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parses_mcp_lsp_and_approval_sections() {
+        let raw = r#"
+[approval]
+mode = "block"
+extra_patterns = ["terraform\\s+destroy"]
+
+[mcp.servers.fs]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem"]
+env = { FOO = "bar" }
+
+[lsp.servers.rust]
+command = "rust-analyzer"
+language_id = "rust"
+extensions = [".rs"]
+"#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        assert_eq!(
+            cfg.approval.policy().unwrap().unwrap().mode(),
+            myriad_tools::ApprovalMode::Block
+        );
+        assert_eq!(cfg.mcp.servers["fs"].command, "npx");
+        assert_eq!(cfg.mcp.servers["fs"].env["FOO"], "bar");
+        assert!(cfg.mcp.servers["fs"].enabled);
+        assert_eq!(cfg.lsp.servers["rust"].language_id, "rust");
+        assert_eq!(cfg.lsp.servers["rust"].extensions, vec![".rs"]);
     }
 }

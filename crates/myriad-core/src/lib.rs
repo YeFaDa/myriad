@@ -15,6 +15,8 @@ pub mod orchestrator;
 pub mod project;
 pub mod prompt;
 pub mod session;
+pub mod session_builder;
+pub mod skills;
 pub mod stream;
 pub mod subagent;
 pub mod vault;
@@ -31,6 +33,8 @@ pub use project::{ProjectEntry, ProjectStore, project_id_for};
 pub use session::{
     SessionMeta, SessionStore, SessionSummary, SessionTree, TurnCheckpoint, TurnView,
 };
+pub use session_builder::{attach_configured_extensions, build_tool_context, render_system_prompt};
+pub use skills::{SkillSummary, discover_skills, format_skills_index};
 pub use stream::{
     TranscriptItem, TurnEvent, history_to_transcript, result_preview, tool_diff, tool_summary,
 };

@@ -105,11 +105,15 @@ function dispatchFrame(frame, onEvent) {
  * single `data: {json TurnEvent}` line. Frames are decoded incrementally so
  * partial TCP reads never split an event, and CRLF boundaries are normalized.
  */
-export async function streamTurn(message, onEvent, signal, interrupt = false) {
+export async function streamTurn(message, onEvent, signal, interrupt = false, images = []) {
+  const payload = { message, interrupt };
+  if (Array.isArray(images) && images.length) {
+    payload.images = images.map((img) => ({ media_type: img.media_type, data: img.data }));
+  }
   const response = await fetch('/api/chat/stream', {
     method: 'POST',
     headers: JSON_HEADERS,
-    body: JSON.stringify({ message, interrupt }),
+    body: JSON.stringify(payload),
     signal,
   });
 
