@@ -80,7 +80,10 @@ pub struct DaemonState {
 impl DaemonState {
     pub fn new(store: Store, repo: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let workspace = repo.into();
-        let runtime = SwarmRuntime::new(&workspace, Verifier::configured(&workspace))?;
+        let cfg = Config::load_default().unwrap_or_default();
+        let verifier =
+            Verifier::from_config(&workspace, &cfg.verify.checks, cfg.verify.timeout_secs);
+        let runtime = SwarmRuntime::new(&workspace, verifier)?;
         {
             // Restore persisted tasks into the live graph.
             let persisted = store.load_graph()?;
@@ -492,6 +495,8 @@ impl DaemonState {
         let meta = agent.session().meta().clone();
         let mut orch = Orchestrator::new(agent, Guardrails::default())
             .with_enabled(meta.orch_enabled)
+            .with_adaptive(config.routing.adaptive_enabled())
+            .with_budget_spec(config.budget.to_spec())
             .with_provider_name(pname);
         if !meta.orch_enabled && meta.mode.as_deref() == Some("plan") {
             orch.set_mode(Mode::Plan);
@@ -540,12 +545,15 @@ impl DaemonState {
                 .with_background_notifier(background_notifier),
         ));
 
-        if let Ok(swarm_tool) = SwarmTool::new(
+        let swarm_verifier =
+            Verifier::from_config(&workspace, &config.verify.checks, config.verify.timeout_secs);
+        if let Ok(swarm_tool) = SwarmTool::new_with_verifier(
             &workspace,
             provider,
             &model,
             profile_dirs,
             orch.plan_mode_flag(),
+            swarm_verifier,
         ) {
             // Identical to the live-session path in sessions.rs.
             let r_cfg = config.clone();

@@ -337,9 +337,17 @@ fn is_interrupted_tool_result(result: &myriad_tools::registry::ToolResult) -> bo
     result.is_error && result.content.trim() == "interrupted by user"
 }
 
+struct RouteRestore {
+    active: ModelSlot,
+    planner: ModelSlot,
+    executor: ModelSlot,
+}
+
 /// Drives an [`Agent`] through normal single-model mode or Plan <-> Execute dual-model phases.
 pub struct Orchestrator {
-    restore_slot: Option<ModelSlot>,
+    restore_route: Option<RouteRestore>,
+    adaptive: bool,
+    budget_spec: myriad_tools::budget::BudgetSpec,
     agent: Agent,
     enabled: bool,
     mode: Mode,
@@ -367,7 +375,9 @@ impl Orchestrator {
             .with_effort(agent.reasoning_effort().map(str::to_string));
         let active_slot = Arc::new(RwLock::new(slot.clone()));
         let mut orchestrator = Self {
-            restore_slot: None,
+            restore_route: None,
+            adaptive: true,
+            budget_spec: myriad_tools::budget::BudgetSpec::default(),
             agent,
             enabled: true,
             mode: Mode::Execute,
@@ -388,6 +398,30 @@ impl Orchestrator {
         };
         orchestrator.apply_mode();
         orchestrator
+    }
+
+    /// Enable or disable adaptive routing in single-model Execute mode.
+    pub fn with_adaptive(mut self, adaptive: bool) -> Self {
+        self.adaptive = adaptive;
+        self
+    }
+
+    pub fn set_adaptive(&mut self, adaptive: bool) {
+        self.adaptive = adaptive;
+    }
+
+    pub fn is_adaptive(&self) -> bool {
+        self.adaptive
+    }
+
+    /// Configure the per-turn shared budget applied on [`Self::begin_user_turn`].
+    pub fn with_budget_spec(mut self, spec: myriad_tools::budget::BudgetSpec) -> Self {
+        self.budget_spec = spec;
+        self
+    }
+
+    pub fn set_budget_spec(&mut self, spec: myriad_tools::budget::BudgetSpec) {
+        self.budget_spec = spec;
     }
 
     /// Enable or disable dual-model orchestration (`false` = normal single-model Agent).
@@ -1070,7 +1104,8 @@ impl Orchestrator {
     }
 
     pub fn begin_goal(&mut self, goal: &str) {
-        self.begin_routed(goal, std::env::var("MYRIAD_ADAPTIVE").as_deref() == Ok("1"));
+        let adaptive = crate::config::parse_env_bool("MYRIAD_ADAPTIVE").unwrap_or(self.adaptive);
+        self.begin_routed(goal, adaptive);
     }
 
     fn begin_routed(&mut self, goal: &str, adaptive: bool) {
@@ -1083,7 +1118,14 @@ impl Orchestrator {
             let route = crate::routing::Strategy::choose(goal, self.agent.prefer_serial());
             self.agent.route = Some(route);
             if route.plans() {
-                self.restore_slot = Some(self.active_slot.read().unwrap().clone());
+                let current = self.active_slot.read().unwrap().clone();
+                self.restore_route = Some(RouteRestore {
+                    active: current.clone(),
+                    planner: self.planner.clone(),
+                    executor: self.executor.clone(),
+                });
+                self.planner = current.clone();
+                self.executor = current;
                 self.set_enabled(true);
             }
         }
@@ -1092,15 +1134,20 @@ impl Orchestrator {
 
     fn end_route(&mut self) {
         self.agent.route = None;
-        if let Some(slot) = self.restore_slot.take() {
+        if let Some(restore) = self.restore_route.take() {
+            self.planner = restore.planner;
+            self.executor = restore.executor;
             self.mode = Mode::Execute;
             self.set_enabled(false);
-            self.set_active_slot(slot);
+            self.set_active_slot(restore.active);
         }
     }
 
     pub fn begin_user_turn(&mut self) {
-        self.agent.set_budget(Default::default());
+        self.agent
+            .set_budget(Arc::new(myriad_tools::budget::Budget::from_spec(
+                &self.budget_spec,
+            )));
         if !self.enabled {
             return;
         }
@@ -1983,5 +2030,75 @@ mod tests {
             orch.active_slot().read().unwrap().provider_name.as_deref(),
             Some("custom-p")
         );
+    }
+
+    #[test]
+    fn adaptive_routing_keeps_user_selected_model_and_restores_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new("p", vec![]));
+        let mut orch = orchestrator_with(provider.clone(), dir.path(), Guardrails::default())
+            .with_roles(
+                ModelSlot::new(provider.clone(), "stale-planner"),
+                ModelSlot::new(provider.clone(), "stale-executor"),
+            )
+            .with_enabled(false);
+        orch.set_active_slot(
+            ModelSlot::new(provider, "user-chosen-model").with_effort(Some("high".into())),
+        );
+
+        orch.begin_goal("重构跨模块接口");
+        assert!(orch.is_enabled());
+        assert_eq!(orch.mode(), Mode::Plan);
+        assert_eq!(orch.agent().model(), "user-chosen-model");
+        assert_eq!(orch.agent().reasoning_effort(), Some("high"));
+
+        orch.set_mode(Mode::Execute);
+        assert_eq!(orch.agent().model(), "user-chosen-model");
+
+        orch.finish_user_turn();
+        assert!(!orch.is_enabled());
+        assert_eq!(orch.mode(), Mode::Execute);
+        assert_eq!(orch.agent().model(), "user-chosen-model");
+        assert_eq!(orch.planner_slot().model, "stale-planner");
+        assert_eq!(orch.executor_slot().model, "stale-executor");
+
+        orch.begin_goal("重构跨模块接口");
+        assert!(orch.is_enabled());
+        orch.on_user_interrupt();
+        assert!(!orch.is_enabled());
+        assert_eq!(orch.mode(), Mode::Execute);
+        assert_eq!(orch.agent().model(), "user-chosen-model");
+        assert_eq!(orch.planner_slot().model, "stale-planner");
+        assert_eq!(orch.executor_slot().model, "stale-executor");
+    }
+
+    #[test]
+    fn adaptive_false_skips_auto_plan_and_budget_spec_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new("p", vec![]));
+        let spec = myriad_tools::budget::BudgetSpec {
+            max_workers: Some(1),
+            max_subagents: Some(1),
+            max_tool_calls: Some(2),
+            max_tokens: Some(100),
+            max_seconds: Some(30),
+        };
+        let mut orch = orchestrator_with(provider, dir.path(), Guardrails::default())
+            .with_enabled(false)
+            .with_adaptive(false)
+            .with_budget_spec(spec);
+
+        orch.begin_goal("重构跨模块接口");
+        assert!(!orch.is_enabled());
+        assert_eq!(orch.mode(), Mode::Execute);
+        assert!(orch.agent.route.is_none());
+
+        let budget = orch.agent().budget();
+        assert!(budget.deadline.is_some());
+        let p = budget.worker().unwrap();
+        assert!(budget.worker().is_err());
+        drop(p);
+        assert!(budget.reserve_calls(2));
+        assert!(!budget.reserve_calls(1));
     }
 }

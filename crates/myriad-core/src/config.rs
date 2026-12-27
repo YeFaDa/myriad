@@ -438,12 +438,122 @@ impl HooksConfig {
     }
 }
 
+pub(crate) fn parse_env_bool(key: &str) -> Option<bool> {
+    match std::env::var(key).ok()?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Adaptive task routing configuration (`[routing]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RoutingConfig {
+    /// Enable deterministic task routing in single-model Execute mode.
+    /// Overridden by `MYRIAD_ADAPTIVE` if set.
+    #[serde(default = "default_true")]
+    pub adaptive: bool,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self { adaptive: true }
+    }
+}
+
+impl RoutingConfig {
+    pub fn adaptive_enabled(&self) -> bool {
+        parse_env_bool("MYRIAD_ADAPTIVE").unwrap_or(self.adaptive)
+    }
+}
+
 /// User-level workspace memory. Extraction may make additional provider calls.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MemoryConfig {
+    #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Record bounded command/verify outcomes locally (no extra model calls).
+    /// Overridden by `MYRIAD_LEARN` if set.
+    #[serde(default = "default_true")]
+    pub learn: bool,
+    /// Optional background model extraction; may incur extra provider charges.
+    #[serde(default)]
     pub extraction: bool,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            learn: true,
+            extraction: false,
+        }
+    }
+}
+
+impl MemoryConfig {
+    pub fn learning_enabled(&self) -> bool {
+        self.enabled && parse_env_bool("MYRIAD_LEARN").unwrap_or(self.learn)
+    }
+}
+
+fn default_max_workers() -> Option<u64> {
+    Some(myriad_tools::budget::DEFAULT_MAX_WORKERS)
+}
+
+fn default_max_subagents() -> Option<u64> {
+    Some(myriad_tools::budget::DEFAULT_MAX_SUBAGENTS)
+}
+
+/// Per-turn shared budget configuration (`[budget]`).
+/// Overridden by `MYRIAD_MAX_*` environment variables if set.
+/// Omitted or `0` means unlimited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct BudgetConfig {
+    #[serde(default = "default_max_workers")]
+    pub max_workers: Option<u64>,
+    #[serde(default = "default_max_subagents")]
+    pub max_subagents: Option<u64>,
+    pub max_tool_calls: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub max_seconds: Option<u64>,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_workers: default_max_workers(),
+            max_subagents: default_max_subagents(),
+            max_tool_calls: None,
+            max_tokens: None,
+            max_seconds: None,
+        }
+    }
+}
+
+impl BudgetConfig {
+    pub fn to_spec(&self) -> myriad_tools::budget::BudgetSpec {
+        myriad_tools::budget::BudgetSpec {
+            max_workers: self.max_workers,
+            max_subagents: self.max_subagents,
+            max_tool_calls: self.max_tool_calls,
+            max_tokens: self.max_tokens,
+            max_seconds: self.max_seconds,
+        }
+    }
+}
+
+/// Swarm verification gate configuration (`[verify]`).
+/// Overridden by `MYRIAD_VERIFY_CHECKS` / `MYRIAD_VERIFY_TIMEOUT_SECS` if set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct VerifyConfig {
+    #[serde(default)]
+    pub checks: Vec<String>,
+    pub timeout_secs: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -526,7 +636,10 @@ impl ApprovalConfig {
 #[serde(default)]
 pub struct Config {
     pub agent: AgentConfig,
+    pub routing: RoutingConfig,
     pub memory: MemoryConfig,
+    pub budget: BudgetConfig,
+    pub verify: VerifyConfig,
     pub limits: LimitsConfig,
     pub sandbox: SandboxConfig,
     pub hooks: HooksConfig,
@@ -880,8 +993,11 @@ token_budget = 100000
         );
         let cfg: Config = toml::from_str("[memory]\nenabled = true\n").unwrap();
         assert!(cfg.memory.enabled);
+        assert!(cfg.memory.learn);
         assert!(!cfg.memory.extraction);
-        assert!(!Config::default().memory.enabled);
+        assert!(Config::default().memory.enabled);
+        assert!(Config::default().memory.learn);
+        assert!(!Config::default().memory.extraction);
     }
 
     #[test]
@@ -1001,6 +1117,58 @@ token_budget = 100000
                 .resolve_route("text-embedding-3-small", &catalog)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn runtime_governance_defaults_and_overrides() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.routing.adaptive);
+        assert!(cfg.memory.enabled);
+        assert!(cfg.memory.learn);
+        assert!(!cfg.memory.extraction);
+        assert_eq!(cfg.budget.max_workers, Some(9));
+        assert_eq!(cfg.budget.max_subagents, Some(4));
+        assert_eq!(cfg.budget.max_tool_calls, None);
+        assert_eq!(cfg.budget.max_tokens, None);
+        assert_eq!(cfg.budget.max_seconds, None);
+        assert!(cfg.verify.checks.is_empty());
+        assert_eq!(cfg.verify.timeout_secs, None);
+
+        let raw = r#"
+[routing]
+adaptive = false
+
+[memory]
+enabled = true
+learn = false
+extraction = true
+
+[budget]
+max_workers = 0
+max_subagents = 6
+max_tool_calls = 120
+max_tokens = 1500000
+max_seconds = 900
+
+[verify]
+checks = ["cargo fmt --check", "cargo test --workspace"]
+timeout_secs = 600
+"#;
+        let overridden: Config = toml::from_str(raw).unwrap();
+        assert!(!overridden.routing.adaptive);
+        assert!(overridden.memory.enabled);
+        assert!(!overridden.memory.learn);
+        assert!(overridden.memory.extraction);
+        assert_eq!(overridden.budget.max_workers, Some(0));
+        assert_eq!(overridden.budget.max_subagents, Some(6));
+        assert_eq!(overridden.budget.max_tool_calls, Some(120));
+        assert_eq!(overridden.budget.max_tokens, Some(1_500_000));
+        assert_eq!(overridden.budget.max_seconds, Some(900));
+        assert_eq!(
+            overridden.verify.checks,
+            vec!["cargo fmt --check", "cargo test --workspace"]
+        );
+        assert_eq!(overridden.verify.timeout_secs, Some(600));
     }
 
     #[test]

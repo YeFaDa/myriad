@@ -13,13 +13,13 @@ use crate::config::MemoryConfig;
 use crate::memory::ProjectMemory;
 use crate::session::SessionMeta;
 
-pub(crate) fn spec(writable: bool) -> ToolSpec {
+pub(crate) fn spec(writable: bool, learn: bool) -> ToolSpec {
     let mut actions = if writable {
         vec!["index", "read", "write", "forget"]
     } else {
         vec!["index", "read"]
     };
-    if learning() {
+    if learn {
         actions.push("outcomes");
         if writable {
             actions.push("clear_outcomes");
@@ -41,9 +41,6 @@ pub(crate) fn spec(writable: bool) -> ToolSpec {
     }
 }
 
-fn learning() -> bool {
-    std::env::var("MYRIAD_LEARN").as_deref() == Ok("1")
-}
 const PROCEDURES: &[&str] = &[
     "cargo test",
     "cargo test --workspace",
@@ -80,11 +77,15 @@ impl MemoryRuntime {
             outcomes: vec![],
             changed: false,
             extraction: config.extraction,
-            learn: learning(),
+            learn: config.learning_enabled(),
             worker: None,
         };
         runtime.refresh();
         Some(runtime)
+    }
+
+    pub fn learning(&self) -> bool {
+        self.learn
     }
 
     pub fn refresh(&mut self) {
@@ -104,14 +105,16 @@ impl MemoryRuntime {
     }
 
     pub fn prefer_serial(&self) -> bool {
-        self.outcomes
-            .iter()
-            .rev()
-            .filter(|(name, _)| name == "Swarm.verify")
-            .take(2)
-            .filter(|(_, ok)| !*ok)
-            .count()
-            == 2
+        self.learn
+            && self
+                .outcomes
+                .iter()
+                .rev()
+                .filter(|(name, _)| name == "Swarm.verify")
+                .take(2)
+                .filter(|(_, ok)| !*ok)
+                .count()
+                == 2
     }
 
     pub fn observe(&mut self, tool: &str, args: &Value, result: &ToolResult) {
@@ -345,11 +348,11 @@ fn evidence_is_bounded_to_known_commands_and_can_be_cleared() {
         &meta,
         MemoryConfig {
             enabled: true,
+            learn: true,
             extraction: false,
         },
     )
     .unwrap();
-    memory.learn = true;
     let ok = ToolResult::ok("exit code 0\nprivate output");
     memory.observe(
         "Bash",

@@ -267,11 +267,9 @@ impl Agent {
     }
 
     pub(crate) fn prefer_serial(&self) -> bool {
-        std::env::var("MYRIAD_LEARN").as_deref() == Ok("1")
-            && self
-                .memory
-                .as_ref()
-                .is_some_and(|memory| memory.prefer_serial())
+        self.memory
+            .as_ref()
+            .is_some_and(|memory| memory.prefer_serial())
     }
 
     pub fn inherit_worker_policy(&mut self, parent: &ToolContext) {
@@ -284,6 +282,10 @@ impl Agent {
 
     pub fn set_budget(&mut self, budget: Arc<myriad_tools::budget::Budget>) {
         self.ctx.budget = budget;
+    }
+
+    pub fn budget(&self) -> Arc<myriad_tools::budget::Budget> {
+        self.ctx.budget.clone()
     }
 
     pub fn session_id(&self) -> &str {
@@ -841,10 +843,15 @@ impl Agent {
                 });
             }
             if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                let reason = if self.ctx.budget.exhausted() {
+                    "shared_budget_exhausted".into()
+                } else {
+                    timeout_label.clone()
+                };
                 return Ok(TurnOutcome {
                     text: last_text,
                     usage: last_usage,
-                    stop_reason: StopReason::Other(timeout_label.clone()),
+                    stop_reason: StopReason::Other(reason),
                     model: self.options.model.clone(),
                     reasoning_effort: self.options.reasoning_effort.clone(),
                     elapsed_ms: generation_ms,
@@ -923,10 +930,15 @@ impl Agent {
             };
             let Some(mut stream) = stream else {
                 let _ = timed_out_stream;
+                let reason = if self.ctx.budget.exhausted() {
+                    "shared_budget_exhausted".into()
+                } else {
+                    timeout_label.clone()
+                };
                 return Ok(TurnOutcome {
                     text: last_text,
                     usage: last_usage,
-                    stop_reason: StopReason::Other(timeout_label.clone()),
+                    stop_reason: StopReason::Other(reason),
                     model: self.options.model.clone(),
                     reasoning_effort: self.options.reasoning_effort.clone(),
                     elapsed_ms: generation_ms
@@ -1105,10 +1117,15 @@ impl Agent {
                         Some(turn_spec),
                     );
                 }
+                let reason = if self.ctx.budget.exhausted() {
+                    "shared_budget_exhausted".into()
+                } else {
+                    timeout_label.clone()
+                };
                 return Ok(TurnOutcome {
                     text: if text.is_empty() { last_text } else { text },
                     usage: last_usage,
-                    stop_reason: StopReason::Other(timeout_label.clone()),
+                    stop_reason: StopReason::Other(reason),
                     model: self.options.model.clone(),
                     reasoning_effort: self.options.reasoning_effort.clone(),
                     elapsed_ms: generation_ms,
@@ -1457,10 +1474,15 @@ impl Agent {
                 });
             }
             if tool_timed_out {
+                let reason = if self.ctx.budget.exhausted() {
+                    "shared_budget_exhausted".into()
+                } else {
+                    timeout_label
+                };
                 return Ok(TurnOutcome {
                     text: last_text,
                     usage: last_usage,
-                    stop_reason: StopReason::Other(timeout_label),
+                    stop_reason: StopReason::Other(reason),
                     model: self.options.model.clone(),
                     reasoning_effort: self.options.reasoning_effort.clone(),
                     elapsed_ms: generation_ms,
@@ -1712,11 +1734,24 @@ mod tests {
         let mut meta = crate::session::SessionMeta::default();
         let config = MemoryConfig {
             enabled: true,
+            learn: false,
             extraction: false,
         };
         assert!(MemoryRuntime::bind(home.path(), &meta, config).is_none());
         meta.workspace = Some(dir.path().display().to_string());
-        assert!(MemoryRuntime::bind(home.path(), &meta, Default::default()).is_none());
+        assert!(
+            MemoryRuntime::bind(
+                home.path(),
+                &meta,
+                MemoryConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+            )
+            .is_none()
+        );
+        let default_mem = MemoryRuntime::bind(home.path(), &meta, Default::default()).unwrap();
+        assert!(default_mem.learning());
         let bind = || MemoryRuntime::bind(home.path(), &meta, config);
         let write = serde_json::json!({"action":"write", "name":"language", "kind":"user", "description":"preferred locale", "body":"private fact body"});
         let mut memory = bind().unwrap();
@@ -1765,6 +1800,7 @@ mod tests {
         };
         let config = crate::config::MemoryConfig {
             enabled: true,
+            learn: true,
             extraction: true,
         };
         let fact = serde_json::json!({"name":"language","kind":"user","description":"language","body":"中文"});

@@ -1,28 +1,52 @@
 # Myriad 执行与恢复指南
 
-## 从一个有预算的会话开始
+## 预算与配置文件
 
-在运行模型的进程上设置环境变量。如果使用守护进程，在启动 `myriadd` 时设置同样的变量。已有进程需要重启才能读到新值。下面的数值仅供试用。
+自适应路由、经验学习、共享预算和验证命令默认在 `~/.config/myriad/config.toml`（或 `MYRIAD_CONFIG`）中配置，无需每次启动设置环境变量。环境变量仅作为单进程临时覆盖，优先级高于配置文件。
 
-```bash
-MYRIAD_ADAPTIVE=1 MYRIAD_MAX_WORKERS=2 MYRIAD_MAX_TOOL_CALLS=40 \
-MYRIAD_MAX_TOKENS=60000 MYRIAD_MAX_SECONDS=600 myriad
+```toml
+[routing]
+adaptive = true          # 默认开启，可用 MYRIAD_ADAPTIVE=0/1 覆盖
+
+[memory]
+enabled = true           # 默认开启项目记忆索引与 memory 工具
+learn = true             # 默认开启本地经验记录（不额外调用模型），可用 MYRIAD_LEARN=0/1 覆盖
+extraction = false       # 后台模型提取默认关闭（避免额外计费）
+
+[budget]
+max_workers = 9          # Swarm 与总并发上限（默认 9），0 或省略表示不限制
+max_subagents = 4        # Subagent 并发上限（默认 4，同时占用 max_workers 名额）
+# max_tool_calls = 120   # 建议仅在无人值守/CI 场景设置
+# max_tokens = 1500000   # 累计输入+输出（含缓存读取），交互开发建议不限制或设 ≥ 500000
+# max_seconds = 900      # 建议仅在无人值守/CI 场景设置
+
+[verify]
+# checks = ["cargo fmt --check", "cargo test --workspace"]
+# timeout_secs = 300
 ```
 
-预算按用户请求创建，在 Planner、Executor、子代理和本次请求派生的 Swarm 工作者之间共享。不同请求分别计数，独立 RPC 任务也有自己的预算。未设上限时保留各自的原有限制。请使用非负整数，无法解析的值会沿用默认值。
+如需单次运行临时覆盖，也可设置环境变量（如果使用守护进程，在启动 `myriadd` 时设置）：
 
-| 变量 | 生效方式 |
+```bash
+MYRIAD_ADAPTIVE=1 MYRIAD_MAX_WORKERS=2 MYRIAD_MAX_TOOL_CALLS=100 \
+MYRIAD_MAX_TOKENS=1000000 MYRIAD_MAX_SECONDS=900 myriad
+```
+
+预算按用户请求创建，在 Planner、Executor、子代理和本次请求派生的 Swarm 工作者之间共享。不同请求分别计数，独立 RPC 任务也有自己的预算。未设置或设为 `0` 时表示不限制。请使用非负整数，无法解析的值会沿用默认值。
+
+| 配置 / 环境变量 | 生效方式 |
 | --- | --- |
-| `MYRIAD_MAX_WORKERS` | 并发子代理和工作者共用名额，超出时拒绝新任务，退出后归还 |
-| `MYRIAD_MAX_TOOL_CALLS` | 整批预留。余额不足时整批跳过，每个调用获得对应错误结果 |
-| `MYRIAD_MAX_TOKENS` | 收到模型报告的输入和输出用量后扣减，耗尽时停止下一轮。已发出的并行请求可能超额，缺失的用量无法计入 |
-| `MYRIAD_MAX_SECONDS` | Agent 执行循环共享截止时间，各自更短的超时仍然有效 |
+| `budget.max_workers` / `MYRIAD_MAX_WORKERS` | Swarm 工作者与子代理共用的总并发名额（默认 `9`），超出时拒绝新任务，退出后归还 |
+| `budget.max_subagents` / `MYRIAD_MAX_SUBAGENTS` | 单独限制并发 Subagent 数量（默认 `4`），同时计入 `max_workers` 名额 |
+| `budget.max_tool_calls` / `MYRIAD_MAX_TOOL_CALLS` | 整批预留。余额不足时整批跳过，每个调用获得对应错误结果 |
+| `budget.max_tokens` / `MYRIAD_MAX_TOKENS` | 收到模型报告的输入（含缓存读取）和输出用量后扣减，耗尽时停止下一轮。已发出的并行请求可能超额，缺失的用量无法计入 |
+| `budget.max_seconds` / `MYRIAD_MAX_SECONDS` | Agent 执行循环共享截止时间，各自更短的超时仍然有效 |
 
-这些设置不提供货币账单上限。原有 `[limits]` 继续控制请求速率与 Provider 预算。
+因为 `max_tokens` 会按每轮累计输入（包含 prompt cache 读取）扣减，一次多轮代码修改很容易超过 `60000`。交互式日常开发建议保持默认（`max_workers = 9`、`max_subagents = 4`），靠防卡死和错误保护机制兜底；无人值守/CI 或严格控成本时再加 `max_tool_calls`、`max_seconds` 或较大的 `max_tokens`（如 `500000`–`2000000`）。这些设置不提供货币账单上限，原有 `[limits]` 继续控制请求速率与 Provider 预算。
 
 ## 任务路由与经验
 
-`MYRIAD_ADAPTIVE=1` 在普通 Execute 会话开启基于中英文关键词和文本长度的路由。显式 Plan、Free、已启用的 Orchestrator 和斜杠命令保留原策略。复杂目标会临时启用 Planner，结束或中断后恢复原模型。并行和候选策略通过动态提示引导模型选择工具，实际工作者数量取决于模型和共享预算。
+自适应路由（`[routing].adaptive = true`）默认在普通 Execute 会话开启，基于中英文关键词和文本长度决定策略。显式 Plan、Free、已启用的 Orchestrator 和斜杠命令保留原策略。复杂目标会临时启用 Planner 并沿用你当前选中的模型，结束或中断后恢复原状态。并行和候选策略通过动态提示引导模型选择工具，实际工作者数量取决于模型和共享预算。可用 `adaptive = false` 或 `MYRIAD_ADAPTIVE=0` 关闭。
 
 | 示例目标 | 路由 |
 | --- | --- |
@@ -32,11 +56,12 @@ MYRIAD_MAX_TOKENS=60000 MYRIAD_MAX_SECONDS=600 myriad
 | 并行重构两个独立模块 | 规划并建议并行 |
 | 为这个修复生成两个候选实现 | 建议隔离比较 |
 
-如果需要让项目积累经验，在用户配置中启用记忆，并为运行进程设置 `MYRIAD_LEARN=1`。两个开关默认均关闭。
+项目记忆（`memory.enabled`）与经验记录（`memory.learn`）默认开启；会触发额外付费请求的后台提取（`memory.extraction`）默认关闭。如需关闭经验记录，可设置 `learn = false` 或 `MYRIAD_LEARN=0`：
 
 ```toml
 [memory]
 enabled = true
+learn = true
 extraction = false
 ```
 
@@ -64,7 +89,13 @@ extraction = false
 
 目标分支必须已检出，默认 `main`。同仓库验证串行进行。在临时 worktree 中组合目标分支最新提交与候选，检查实际内容，包括新增文件。通过后再次核对树、目标提交和已跟踪文件状态，最后以快进方式发布。验证失败、合并冲突、目标变动时保留候选。已有同名 worktree 会阻止创建，避免覆盖旧改动。
 
-所有项目默认运行 `git diff --check HEAD`。根目录存在 `Cargo.toml` 时额外运行 `cargo test --workspace`。其他项目需明确指定构建或测试命令。非空 `MYRIAD_VERIFY_CHECKS` 用逗号分隔命令，替换自动选择的测试，保留 Git 检查。单条命令不能包含逗号。每项默认超时 300 秒，报告保留末尾 32 KiB 日志。
+所有项目默认运行 `git diff --check HEAD`。根目录存在 `Cargo.toml` 时额外运行 `cargo test --workspace`。其他项目需明确指定构建或测试命令。可在 `config.toml` 的 `[verify]` 中配置 `checks` 数组与 `timeout_secs`，或用非空 `MYRIAD_VERIFY_CHECKS`（逗号分隔命令）与 `MYRIAD_VERIFY_TIMEOUT_SECS` 临时覆盖。自定义命令替换自动选择的测试，始终保留 Git 检查。单条命令在环境变量模式下不能包含逗号。每项默认超时 300 秒，报告保留末尾 32 KiB 日志。
+
+```toml
+[verify]
+checks = ["cargo fmt --check", "cargo test --workspace"]
+timeout_secs = 600
+```
 
 ```bash
 export MYRIAD_VERIFY_CHECKS='cargo fmt --check,cargo test --workspace'

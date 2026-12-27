@@ -55,7 +55,8 @@ impl Agent {
             });
         }
         if self.memory.is_some() && self.tool_allowed("memory") {
-            specs.push(crate::memory_runtime::spec(memory_writable));
+            let learn = self.memory.as_ref().is_some_and(|m| m.learning());
+            specs.push(crate::memory_runtime::spec(memory_writable, learn));
         }
         // Model-driven context management (billion-context style)
         // is one stable meta-tool so it cannot consume several

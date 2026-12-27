@@ -8,9 +8,29 @@ temperature = 0.2
 # max_tool_rounds = 0    # 0 or omitted = unlimited (protected by doom-loop & error guards)
 # profile = "coder"      # loads profiles/coder.md into the system prompt
 
+[routing]
+adaptive = true          # auto-route complex/parallel tasks in single-model Execute mode (env: MYRIAD_ADAPTIVE)
+
 [memory]
-enabled = false         # project-scoped Markdown index and memory tool
-extraction = false      # optional background model requests, may incur charges
+enabled = true           # project-scoped Markdown index and memory tool
+learn = true             # local command/verify outcome tracking, no extra model calls (env: MYRIAD_LEARN)
+extraction = false       # optional background model requests, may incur charges
+
+[budget]
+# Shared per-turn limits across Planner, Executor, subagents, and swarm workers.
+# Omitted or 0 = unlimited. Overridden by MYRIAD_MAX_* env vars.
+max_workers = 9          # Swarm & total shared concurrent workers (recommended: 9)
+max_subagents = 4        # Subagent concurrent cap (counts toward max_workers)
+# max_tool_calls = 120   # optional cap for unattended/CI runs
+# max_tokens = 1500000   # cumulative input+output (includes cached reads!) per user turn
+# max_seconds = 900      # optional wall-clock cap per user turn
+
+[verify]
+# Swarm verification gate commands (always runs `git diff --check HEAD` first).
+# Empty = auto-detect (`cargo test --workspace` when Cargo.toml exists).
+# Overridden by MYRIAD_VERIFY_CHECKS / MYRIAD_VERIFY_TIMEOUT_SECS.
+# checks = ["cargo fmt --check", "cargo test --workspace"]
+# timeout_secs = 300
 
 [providers.deepseek]
 kind = "openai"         # openai | responses | anthropic | gemini

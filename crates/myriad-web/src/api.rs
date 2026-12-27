@@ -655,12 +655,18 @@ fn rebind_session_swarm(guard: &WebState, orch: &mut Orchestrator) {
     let res = guard.resilience.clone();
     let resolver: WorkerModelResolver =
         Arc::new(move |spec: &ModelSpec| resolve_web_slot(&cfg, pcfg.as_ref(), &cat, &res, spec));
-    if let Ok(swarm_tool) = SwarmTool::new(
+    let swarm_verifier = myriad_swarm::Verifier::from_config(
+        &guard.workspace,
+        &guard.config.verify.checks,
+        guard.config.verify.timeout_secs,
+    );
+    if let Ok(swarm_tool) = SwarmTool::new_with_verifier(
         &guard.workspace,
         provider,
         &model,
         profile_dirs,
         orch.plan_mode_flag(),
+        swarm_verifier,
     ) {
         let swarm_tool = swarm_tool
             .with_model_resolver(resolver)
@@ -1000,8 +1006,10 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
         myriad_core::session_builder::build_tool_context(&guard.config, &guard.workspace)
             .unwrap_or_else(|_| ToolContext::new(&guard.workspace));
     let agent = Agent::new(provider_arc, tools, tool_ctx, options).with_session(session);
-    let mut orchestrator =
-        Orchestrator::new(agent, Guardrails::default()).with_provider_name(provider.clone());
+    let mut orchestrator = Orchestrator::new(agent, Guardrails::default())
+        .with_adaptive(guard.config.routing.adaptive_enabled())
+        .with_budget_spec(guard.config.budget.to_spec())
+        .with_provider_name(provider.clone());
     guard.provider_config = Some(config.clone());
     guard.catalog.clear();
     let saved = if guard.vault_dir.is_none() {

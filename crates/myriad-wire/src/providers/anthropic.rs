@@ -596,6 +596,8 @@ fn split_system_for_cache(system: &str) -> Value {
         "\n\n<free_mode>",
         "\n\n<memory>",
         "\n\n<routing>",
+        "\n\n<project_memory>",
+        "\nProject evidence:",
     ];
     let split_at = BOUNDARIES
         .iter()
@@ -1533,6 +1535,22 @@ mod tests {
         assert!(msgs[0]["content"][0].get("cache_control").is_none());
         assert_eq!(msgs[2]["content"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(msgs[4]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn splits_project_memory_and_evidence_from_cached_prefix() {
+        for suffix in [
+            "\nProject evidence: `cargo test` passed its two most recent runs.",
+            "\n\n<project_memory>\n- test-policy\n</project_memory>",
+        ] {
+            let sys = format!("Static base prompt.{suffix}");
+            let parts = split_system_for_cache(&sys);
+            let arr = parts.as_array().unwrap();
+            assert_eq!(arr.len(), 2, "{sys}");
+            assert_eq!(arr[0]["text"], "Static base prompt.");
+            assert_eq!(arr[0]["cache_control"]["type"], "ephemeral");
+            assert!(arr[1].get("cache_control").is_none());
+        }
     }
 
     #[test]

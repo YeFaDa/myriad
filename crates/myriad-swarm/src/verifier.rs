@@ -50,17 +50,34 @@ impl VerificationReport {
 }
 
 /// Runs the gate in a directory.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Verifier {
     pub checks: Vec<CheckSpec>,
+    pub timeout_secs: u64,
+}
+
+impl Default for Verifier {
+    fn default() -> Self {
+        Self {
+            checks: Vec::new(),
+            timeout_secs: 300,
+        }
+    }
 }
 
 impl Verifier {
     pub fn new(checks: Vec<CheckSpec>) -> Self {
-        Self { checks }
+        Self {
+            checks,
+            timeout_secs: 300,
+        }
     }
 
-    pub fn configured(repo: &Path) -> Self {
+    pub fn from_config(
+        repo: &Path,
+        configured_checks: &[String],
+        configured_timeout_secs: Option<u64>,
+    ) -> Self {
         let mut checks = vec![CheckSpec::new("diff-check", "git diff --check HEAD")];
         if let Ok(raw) = std::env::var("MYRIAD_VERIFY_CHECKS")
             && raw.split(',').any(|s| !s.trim().is_empty())
@@ -71,10 +88,31 @@ impl Verifier {
                     .filter(|c| !c.is_empty())
                     .map(|c| CheckSpec::new(c, c)),
             );
+        } else if configured_checks.iter().any(|s| !s.trim().is_empty()) {
+            checks.extend(
+                configured_checks
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|c| !c.is_empty())
+                    .map(|c| CheckSpec::new(c, c)),
+            );
         } else if repo.join("Cargo.toml").is_file() {
             checks.push(CheckSpec::new("workspace", "cargo test --workspace"));
         }
-        Self::new(checks)
+        let timeout_secs = std::env::var("MYRIAD_VERIFY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&t| t > 0)
+            .or_else(|| configured_timeout_secs.filter(|&t| t > 0))
+            .unwrap_or(300);
+        Self {
+            checks,
+            timeout_secs,
+        }
+    }
+
+    pub fn configured(repo: &Path) -> Self {
+        Self::from_config(repo, &[], None)
     }
 
     pub fn verify(&self, dir: &Path, require_diff: bool) -> VerificationReport {
@@ -98,8 +136,13 @@ impl Verifier {
             valid && (!require_diff || status.is_some_and(|v| !v.trim().is_empty()));
         let timeout = std::env::var("MYRIAD_VERIFY_TIMEOUT_SECS")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(300);
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&t| t > 0)
+            .unwrap_or(if self.timeout_secs > 0 {
+                self.timeout_secs
+            } else {
+                300
+            });
         let mut checks = vec![];
         for spec in &self.checks {
             if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -236,6 +279,18 @@ mod tests {
 
         let green = Verifier::new(vec![CheckSpec::new("ok", "true")]);
         assert!(green.verify_worktree(dir.path()).passed());
+    }
+    #[test]
+    fn from_config_uses_configured_checks_and_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let verifier = Verifier::from_config(
+            dir.path(),
+            &["cargo fmt --check".into(), "cargo test".into()],
+            Some(600),
+        );
+        assert_eq!(verifier.timeout_secs, 600);
+        let names: Vec<_> = verifier.checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["diff-check", "cargo fmt --check", "cargo test"]);
     }
 }
 

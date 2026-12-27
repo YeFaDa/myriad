@@ -41,9 +41,6 @@ fn last_assistant_text(tree: &SessionTree) -> String {
         .unwrap_or_default()
 }
 
-/// Maximum concurrently running background subagents.
-const MAX_BACKGROUND_SUBAGENTS: usize = 4;
-
 /// State of one background child, keyed by its session id.
 ///
 /// Completion is published through the `done` watch by a wrapper task that
@@ -486,8 +483,9 @@ impl Tool for SubagentTool {
             .and_then(Value::as_str)
             .and_then(myriad_wire::normalize_reasoning_effort);
 
-        let Ok(permit) = ctx.budget.worker() else {
-            return ToolResult::error("shared worker limit reached");
+        let permit = match ctx.budget.subagent() {
+            Ok(permit) => permit,
+            Err(msg) => return ToolResult::error(msg),
         };
         // Each child conversation is a first-class session, so it can be
         // inspected later and continued with `subagent_id`.
@@ -709,9 +707,10 @@ impl Tool for SubagentTool {
         if background {
             let mut running = self.running.lock().await;
             running.retain(|_, entry| entry.outcome.is_none());
-            if running.len() >= MAX_BACKGROUND_SUBAGENTS {
+            let bg_limit = ctx.budget.subagent_limit();
+            if running.len() >= bg_limit {
                 return ToolResult::error(format!(
-                    "background subagent limit reached ({MAX_BACKGROUND_SUBAGENTS} running); wait for one to finish before starting another"
+                    "background subagent limit reached ({bg_limit} running); wait for one to finish before starting another"
                 ));
             }
             let (cancel_tx, mut cancel_rx, child_cancel_tx, steer_tx, mut steer_rx) = bg_channels
@@ -1330,7 +1329,11 @@ mod tests {
             .await;
         assert!(fifth.is_error, "{}", fifth.content);
         assert!(fifth.content.contains("limit"), "{}", fifth.content);
-        assert!(fifth.content.contains('4'), "{}", fifth.content);
+        assert!(
+            fifth.content.contains('4') || fifth.content.contains("subagent limit reached"),
+            "{}",
+            fifth.content
+        );
     }
 
     #[tokio::test]

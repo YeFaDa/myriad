@@ -352,6 +352,25 @@ impl SwarmTool {
     ) -> anyhow::Result<Self> {
         let workspace = workspace.into();
         let verifier = Verifier::configured(&workspace);
+        Self::new_with_verifier(
+            workspace,
+            provider,
+            default_model,
+            profile_dirs,
+            plan_mode,
+            verifier,
+        )
+    }
+
+    pub fn new_with_verifier(
+        workspace: impl Into<PathBuf>,
+        provider: Arc<dyn Provider>,
+        default_model: impl Into<String>,
+        profile_dirs: Vec<PathBuf>,
+        plan_mode: Arc<AtomicBool>,
+        verifier: Verifier,
+    ) -> anyhow::Result<Self> {
+        let workspace = workspace.into();
         let runtime = Arc::new(SwarmRuntime::new(&workspace, verifier)?);
         Ok(Self {
             workspace,

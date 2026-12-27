@@ -249,6 +249,8 @@ fn build_session(
     let saved_orch = SavedOrchConfig::load_default();
     let mut orchestrator = Orchestrator::new(agent, Guardrails::default())
         .with_enabled(saved_orch.enabled)
+        .with_adaptive(config.routing.adaptive_enabled())
+        .with_budget_spec(config.budget.to_spec())
         .with_provider_name(provider_name.clone());
 
     let planner_slot = saved_orch
@@ -333,12 +335,18 @@ fn build_session(
         resolve_model_slot(&resolver_cfg, &resolver_pcfg, &cat, &resolver_res, spec)
     });
 
-    let swarm_tool = SwarmTool::new(
+    let swarm_verifier = myriad_swarm::Verifier::from_config(
+        cwd,
+        &config.verify.checks,
+        config.verify.timeout_secs,
+    );
+    let swarm_tool = SwarmTool::new_with_verifier(
         cwd,
         provider,
         &model,
         profile_dirs,
         orchestrator.plan_mode_flag(),
+        swarm_verifier,
     )?
     .with_model_resolver(worker_resolver)
     .with_active_slot(orchestrator.active_slot());
@@ -714,12 +722,18 @@ impl Driver {
         });
         let provider = Arc::clone(orch.agent().provider());
         let model = orch.agent().model().to_string();
-        let swarm_tool = SwarmTool::new(
+        let swarm_verifier = myriad_swarm::Verifier::from_config(
+            &self.cwd,
+            &self.config.verify.checks,
+            self.config.verify.timeout_secs,
+        );
+        let swarm_tool = SwarmTool::new_with_verifier(
             &self.cwd,
             provider,
             &model,
             profile_dirs,
             orch.plan_mode_flag(),
+            swarm_verifier,
         )?
         .with_model_resolver(worker_resolver)
         .with_active_slot(orch.active_slot());
@@ -3134,7 +3148,9 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             .find(|info| info.id == model)
             .and_then(|info| info.context_limit),
     );
-    let mut orchestrator = Orchestrator::new(agent, Guardrails::default());
+    let mut orchestrator = Orchestrator::new(agent, Guardrails::default())
+        .with_adaptive(config.routing.adaptive_enabled())
+        .with_budget_spec(config.budget.to_spec());
 
     println!(
         "myriad {} \u{2014} provider: {provider_name}, model: {model}, workspace: {}",

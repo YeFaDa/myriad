@@ -684,6 +684,8 @@ async fn build_live_session(
 
     let mut orch = Orchestrator::new(agent, Guardrails::default())
         .with_enabled(meta.orch_enabled)
+        .with_adaptive(config.routing.adaptive_enabled())
+        .with_budget_spec(config.budget.to_spec())
         .with_provider_name(pname);
     if !meta.orch_enabled && meta.mode.as_deref() == Some("plan") {
         orch.set_mode(Mode::Plan);
@@ -764,12 +766,18 @@ async fn build_live_session(
     let r_res = resilience.clone();
     let resolver: WorkerModelResolver =
         Arc::new(move |spec: &ModelSpec| resolve_slot(&r_cfg, &r_pcfg, &r_res, spec));
-    let swarm_tool = SwarmTool::new(
+    let swarm_verifier = myriad_swarm::Verifier::from_config(
+        workspace,
+        &config.verify.checks,
+        config.verify.timeout_secs,
+    );
+    let swarm_tool = SwarmTool::new_with_verifier(
         workspace,
         provider,
         &model,
         profile_dirs,
         orch.plan_mode_flag(),
+        swarm_verifier,
     )?
     .with_model_resolver(resolver)
     .with_active_slot(orch.active_slot());
