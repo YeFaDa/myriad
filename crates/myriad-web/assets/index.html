@@ -67,9 +67,12 @@
               <button type="button" data-mode="execute">Edit</button>
             </div>
           </div>
-          <button type="button" id="btn-orch" aria-pressed="false">
-            <span>Separate planner and executor<small>Plan first using dedicated model slots</small></span>
+          <button type="button" id="btn-orch" role="switch" aria-checked="false" disabled
+                  aria-labelledby="orch-label" aria-describedby="orch-desc">
+            <span><span id="orch-label">Orch</span><small id="orch-desc">Use separate planner and executor models</small></span>
+            <span class="coui-switch" aria-hidden="true"><span class="switch-thumb"></span></span>
           </button>
+          <span id="orch-feedback" role="status"></span>
         </div>
         <div class="attach-strip" id="attach-strip" hidden aria-label="Attached images"></div>
         <input type="file" id="image-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
@@ -118,7 +121,7 @@
                   <i class="menu-search-icon" id="model-search-icon"></i>
                   <input type="text" id="model-filter" placeholder="Search models" spellcheck="false" autocomplete="off" aria-label="Search models">
                 </div>
-                <div class="seg menu-target" id="picker-target-seg" hidden>
+                <div class="seg menu-target" id="picker-target-seg" role="group" aria-label="Model slot" hidden>
                   <button type="button" data-target="planner">Planner</button>
                   <button type="button" data-target="executor">Executor</button>
                 </div>

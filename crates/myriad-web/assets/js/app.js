@@ -111,6 +111,7 @@ function saveCollapsedProjects() {
 
 const state = {
   status: null,
+  orchPending: false,
   lastUsage: null,
   models: [],
   modelsError: null,
@@ -914,15 +915,15 @@ function renderTitlebar() {
   const orchOn = Boolean(status?.orch_enabled);
   const orchBtn = $('#btn-orch');
   if (orchBtn) {
-    orchBtn.classList.toggle('active', orchOn);
-    orchBtn.setAttribute('aria-pressed', String(orchOn));
+    orchBtn.setAttribute('aria-checked', String(orchOn));
+    orchBtn.setAttribute('aria-busy', String(state.orchPending));
     $('#composer')?.classList.toggle('orch', orchOn);
   }
   const modeSeg = $('#mode-seg');
   if (modeSeg) modeSeg.hidden = orchOn;
 
   const mode = status?.mode || 'offline';
-  if (routeChoices.length) selectRoute(routeOverride);
+  selectRoute(routeOverride);
   for (const button of $$('#mode-seg button')) {
     button.classList.toggle('active', button.dataset.mode === mode);
     button.setAttribute('aria-pressed',String(button.dataset.mode === mode));
@@ -980,15 +981,81 @@ function renderTitlebar() {
   if (offline) offline.hidden = Boolean(status?.configured);
 }
 
-async function toggleOrch() {
-  const next = !Boolean(state.status?.orch_enabled);
+async function setOrch(enabled) {
+  const button = $('#btn-orch');
+  if (state.orchPending || enabled === Boolean(state.status?.orch_enabled)) return;
+  if (button.disabled) return toast('Orch is unavailable in the current session mode', 'info');
+  state.orchPending = true;
+  const feedback = $('#orch-feedback');
+  feedback.textContent = enabled ? 'Enabling Orch…' : 'Disabling Orch…';
+  renderTitlebar();
   try {
-    const res = await api.orch({ enabled: next });
-    toast(res?.message || (next ? 'Orchestrator enabled' : 'Orchestrator disabled'), 'ok');
-    await Promise.all([refreshStatus(), refreshSessions()]);
+    const result = await api.orch({ enabled });
+    // Keep the acknowledged state even when the follow-up status request fails.
+    if (typeof result?.orch_enabled === 'boolean') Object.assign(state.status, result);
+    await refreshStatus(true);
+    void refreshSessions();
   } catch (error) {
-    reportError(error);
+    if (error.status === 409) toast('Wait for the current task to finish', 'info');
+    else reportError(error);
+  } finally {
+    state.orchPending = false;
+    feedback.textContent = state.status?.orch_enabled ? 'Orch enabled' : 'Orch disabled';
+    renderTitlebar();
   }
+}
+
+// The row handles native button activation. Only the track owns horizontal drags.
+function wireOrchSwitch(button) {
+  const track = $('.coui-switch', button);
+  let drag = null;
+  let suppressClick = false;
+  const checked = () => button.getAttribute('aria-checked') === 'true';
+  function cancel() {
+    drag = null;
+    track.classList.remove('dragging');
+    track.style.removeProperty('--progress');
+  }
+  button.addEventListener('click', event => {
+    if (event.detail && suppressClick) return;
+    void setOrch(!checked());
+  });
+  button.addEventListener('pointerdown', () => { suppressClick = false; }, true);
+  track.addEventListener('pointerdown', event => {
+    if (button.disabled || state.orchPending || !event.isPrimary || event.button !== 0) return;
+    track.setPointerCapture(event.pointerId);
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, start: checked(),
+      direction: track.matches(':dir(rtl)') ? -1 : 1, time: event.timeStamp, last: 0, velocity: 0 };
+  });
+  track.addEventListener('pointermove', event => {
+    if (drag?.id !== event.pointerId) return;
+    const delta = (event.clientX - drag.x) * drag.direction;
+    if (!suppressClick) {
+      if (Math.abs(event.clientY - drag.y) > Math.max(4, Math.abs(delta))) {
+        suppressClick = true;
+        return cancel();
+      }
+      if (Math.abs(delta) < 4) return;
+      suppressClick = true;
+      track.classList.add('dragging');
+    }
+    drag.velocity = (delta - drag.last) / Math.max(1, event.timeStamp - drag.time);
+    drag.time = event.timeStamp;
+    drag.last = delta;
+    drag.progress = Math.max(0, Math.min(1, Number(drag.start) + delta / 20));
+    track.style.setProperty('--progress', drag.progress);
+  });
+  track.addEventListener('pointerup', event => {
+    if (drag?.id !== event.pointerId) return;
+    const { start, progress, velocity, time } = drag;
+    cancel();
+    if (progress == null || checked() !== start || button.disabled || state.orchPending) return;
+    const flick = event.timeStamp - time < 80 && Math.abs(velocity) >= 1;
+    void setOrch(flick ? velocity > 0 : progress > 0.5);
+  });
+  track.addEventListener('lostpointercapture', cancel);
+  track.addEventListener('pointercancel', cancel);
+  return cancel;
 }
 
 async function setAgent(name) {
@@ -1167,7 +1234,9 @@ function syncPickerMeta() {
   if (seg) {
     seg.hidden = !Boolean(state.status?.orch_enabled);
     for (const btn of $$('button', seg)) {
-      btn.classList.toggle('active', btn.dataset.target === state.pickerTarget);
+      const active = btn.dataset.target === state.pickerTarget;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
     }
   }
   renderEffortRow();
@@ -3674,6 +3743,7 @@ function hideSlashMenu() {
   input.removeAttribute('aria-activedescendant');
 }
 
+const cancelOrchDrag = wireOrchSwitch($('#btn-orch'));
 let routeChoices = [];
 let routeOverride = '';
 let defaultRoute = '';
@@ -3694,11 +3764,16 @@ function selectRoute(key) {
       : chosen?.desc || 'How to work';
   for (const row of $$('#workflow-list button')) {
     row.disabled = locked;
-    row.setAttribute('aria-pressed', String(!locked && row.dataset.key === chosen?.key));
+    const current = !locked && row.dataset.key === chosen?.key;
+    row.setAttribute('aria-pressed', String(current));
+    row.classList.toggle('current', current);
   }
   const busy = state.busy || Boolean(state.status?.busy);
-  $('#btn-orch').disabled = locked || busy;
-  for (const row of $$('#mode-seg button')) row.disabled = freeMode || busy;
+  const orch = $('#btn-orch');
+  orch.disabled = !state.status || locked || busy;
+  orch.setAttribute('aria-disabled', String(orch.disabled || state.orchPending));
+  if (orch.disabled || state.orchPending) cancelOrchDrag();
+  for (const row of $$('#mode-seg button')) row.disabled = freeMode || busy || state.orchPending;
   const note = $('#workflow-note');
   note.hidden = !locked;
   note.textContent = freeMode ? 'Free mode controls the workflow. Use /free off in the terminal to change it.'
@@ -3706,6 +3781,7 @@ function selectRoute(key) {
 }
 
 function closeWorkflow() {
+  cancelOrchDrag();
   $('#workflow-pop').hidden = true;
   $('#btn-workflow').setAttribute('aria-expanded', 'false');
 }
@@ -3729,13 +3805,16 @@ async function mountRoutes() {
   defaultRoute = adaptive ? 'auto' : '';
   $('#workflow-list').replaceChildren(...routeChoices.map(({key,label,desc}) =>
     h('button', {
-      type: 'button', 'data-key': key,
+      type: 'button', class: 'menu-row', 'data-key': key,
       onclick: () => {
         selectRoute(key === defaultRoute ? '' : key);
         closeWorkflow();
         input.focus();
       },
-    }, [h('span', {}, [label, h('small', {text: desc})])])
+    }, [
+      h('span', {}, [label, h('small', { text: desc })]),
+      h('i', { class: 'menu-check', html: ICON.check, 'aria-hidden': 'true' }),
+    ])
   ));
   selectRoute('');
 }
@@ -3942,8 +4021,7 @@ async function submit() {
         'info',
       );
     }
-    if (argument === 'on') return api.orch({ enabled: true }).then(() => refreshStatus());
-    if (argument === 'off') return api.orch({ enabled: false }).then(() => refreshStatus());
+    if (argument === 'on' || argument === 'off') return setOrch(argument === 'on');
     if (argument.startsWith('planner ')) {
       const spec = argument.slice(8).trim();
       return spec ? api.orch({ planner: spec }).then(() => refreshStatus()) : openModelPicker(false, 'planner');
@@ -4281,14 +4359,18 @@ function showOptimize() {
 // ------------------------------------------------------------------ refresh
 
 let statusInFlight = false;
+let statusRequest = 0;
 let swarmInFlight = false;
 
-async function refreshStatus() {
-  if (statusInFlight) return;
+async function refreshStatus(force = false) {
+  if (statusInFlight && !force) return;
+  const request = ++statusRequest;
   statusInFlight = true;
   try {
     const wasBusy = state.status?.busy === true;
-    state.status = await api.status();
+    const status = await api.status();
+    if (request !== statusRequest) return;
+    state.status = status;
     if (wasBusy && state.status?.busy !== true && state.tab === 'review' && state.sessionDiffError) {
       refreshSessionDiff();
     }
@@ -4297,7 +4379,7 @@ async function refreshStatus() {
   } catch (error) {
     reportError(error);
   } finally {
-    statusInFlight = false;
+    if (request === statusRequest) statusInFlight = false;
   }
 }
 
@@ -4595,7 +4677,6 @@ function wire() {
     const index = rows.indexOf(document.activeElement);
     rows[(index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length].focus();
   });
-  $('#btn-orch').addEventListener('click', toggleOrch);
   $('#btn-agent').addEventListener('click', openAgentPicker);
   $('#btn-vault-provider')?.addEventListener('click', openVaultProviderPicker);
   $('#btn-vault-provider')?.addEventListener('keydown', (event) => {

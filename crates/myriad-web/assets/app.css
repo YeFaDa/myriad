@@ -3,6 +3,12 @@
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
+  --switch-off: #ffffff40;
+  --switch-disabled: #ffffff26;
+  --switch-disabled-thumb: #ffffff29;
+  --segment-track: #ffffff1f;
+  --segment-thumb: #ffffff33;
+  --chip-fill: #ffffff1a;
 
   /* Ambient field. COUI material science samples what is behind a surface:
      a flat body yields flat glass, so the page carries a soft light field. */
@@ -67,9 +73,6 @@
   --rim-chip-a: 0.11;
   --rim-chip-b: 0.15;
   --rim-chip-core: calc(1.05px * var(--u));
-  --rim-thumb-a: 0.10;
-  --rim-thumb-b: 0.14;
-  --rim-thumb-core: calc(1.05px * var(--u));
   --rim-primary-a: 0.175;
   --rim-primary-b: 0.21;
   --inset-glow-primary: inset 0 calc(2px * var(--u)) calc(9px * var(--u)) rgba(255, 255, 255, 0.10);
@@ -98,10 +101,6 @@
      blend 0xB3262626 LUMINOSITY, blur 25px. */
   --input-bg: rgba(30, 30, 35, 0.46);
   --chip-text: rgba(255, 255, 255, 0.9);   /* 0xE6FFFFFF */
-  /* ChipTab / segmented thumb are RAISED: their material is brighter than the
-     panel they sit on, the shadow does the lifting. */
-  --chip-bg: rgba(58, 58, 64, 0.72);
-  --thumb-bg: rgba(64, 64, 70, 0.78);
   /* ChipTab material at checkedFraction 0 / hover / 1 (CouiChipTabDefaults:
      unchecked is a faint frosted capsule, checked lifts hard). */
   --tab-idle-bg: rgba(255, 255, 255, 0.075);
@@ -177,6 +176,12 @@
 
 [data-theme="light"] {
   color-scheme: light;
+  --switch-off: #00000029;
+  --switch-disabled: #00000014;
+  --switch-disabled-thumb: #ffffff8a;
+  --segment-track: #0000000f;
+  --segment-thumb: #ffffffb2;
+  --chip-fill: #0000000a;
 
   /* Sunlit sand canvas + frosted sea-glass pebble luminance ladder */
   --bg: #eef0f3;
@@ -239,9 +244,6 @@
   --rim-chip-a: 0.85;
   --rim-chip-b: 0.95;
   --rim-chip-core: calc(1.2px * var(--u));
-  --rim-thumb-a: 0.90;
-  --rim-thumb-b: 1;
-  --rim-thumb-core: calc(1.2px * var(--u));
   --rim-primary-a: 0.21;
   --rim-primary-b: 0.30;
   --inset-glow-primary: inset 0 calc(2px * var(--u)) calc(9px * var(--u)) rgba(255, 255, 255, 0.18);
@@ -264,8 +266,6 @@
      blend 0x99F5F5F5 LUMINOSITY, blur 25px. */
   --input-bg: rgba(238, 242, 249, 0.46);
   --chip-text: rgba(0, 0, 0, 0.9);         /* 0xE6000000 */
-  --chip-bg: rgba(248, 250, 254, 0.76);
-  --thumb-bg: rgba(255, 255, 255, 0.90);
   --tab-idle-bg: rgba(15, 20, 30, 0.045);
   --tab-hover-bg: rgba(15, 20, 30, 0.07);
   --tab-active-bg: rgba(255, 255, 255, 0.90);
@@ -742,39 +742,45 @@ a:hover { text-decoration: underline; }
 
 .btn:disabled::after { opacity: 0; }
 
+/* CouiSegmentedControlDefaults, compact two-option variant. */
 .seg {
-  display: inline-flex;
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(52px, 1fr));
   padding: 2px;
   border-radius: var(--r-full);
-  background: var(--container8);
-  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.10);
-  gap: 2px;
+  background: var(--segment-track);
 }
+.seg[hidden] { display: none; }
+.seg::before {
+  content: "";
+  position: absolute;
+  inset-block: 2px;
+  inset-inline-start: 2px;
+  width: calc(50% - 2px);
+  border-radius: inherit;
+  background: var(--segment-thumb);
+  box-shadow: var(--shadow-contact);
+  opacity: 0;
+  transition: transform var(--d-spring-snappy) var(--spring-snappy), opacity var(--d-1) var(--ease);
+}
+.seg:has(.active)::before { opacity: 1; }
+.seg:has(.active:last-child)::before { transform: translateX(100%); }
+.seg:dir(rtl):has(.active:last-child)::before { transform: translateX(-100%); }
 .seg button {
-  height: 32px;
-  min-width: 52px;
+  min-height: 28px;
   padding: 0 12px;
   border: 0;
   border-radius: var(--r-full);
   background: transparent;
   color: var(--muted);
-  font-size: var(--fs-control);
+  font-size: 14px;
   font-weight: 500;
-  transition: background-color var(--d-1) var(--ease), color var(--d-1) var(--ease), box-shadow var(--d-1) var(--ease);
+  white-space: nowrap;
+  transition: color var(--d-1) var(--ease);
 }
-.seg button:hover { color: var(--text); background: var(--state-hover); }
-/* SegmentedControl selected thumb — raised glass with a top contour lip. */
-.seg button.active {
-  position: relative;
-  isolation: isolate;
-  color: var(--text);
-  background: var(--thumb-bg);
-  box-shadow: var(--inset-glow-btn), var(--shadow-contact);
-}
-/* COUI segmented indicator: light is a lit white capsule (.8), dark is nearly
-   invisible (.15) — CAPSULE_PARAMS_10. */
-.seg button[data-mode="plan"].active { color: var(--warn); }
-.seg button[data-mode="execute"].active { color: var(--ok); }
+.seg button:not(:disabled):hover { color: var(--text); background: var(--state-hover); }
+.seg button.active { color: var(--text); }
 
 /* -------------------------------------------------------------------- rail */
 
@@ -1063,7 +1069,7 @@ input::placeholder { color: var(--faint); }
    the pipeline; each component declares --surface-fill. (Previously this rule
    hard-coded --surface-glass, which silently overrode --rail-bg and flattened
    the whole hierarchy.) */
-.rail, .inspector, .tool, .chip,
+.rail, .inspector, .tool,
 .menu, .slash-menu, .card, .new-session-btn {
   position: relative;
   isolation: isolate;
@@ -1074,12 +1080,6 @@ input::placeholder { color: var(--faint); }
 .rail, .inspector {
   backdrop-filter: blur(var(--blur-surface)) saturate(var(--sat-surface)) brightness(var(--glass-bright));
   -webkit-backdrop-filter: blur(var(--blur-surface)) saturate(var(--sat-surface)) brightness(var(--glass-bright));
-}
-.chip {
-  /* Small, repeated elements sample the same smooth backdrop as their parent;
-     a per-chip blur only stacks layers and greys the text. Fill + sheen + rim
-     carry the material instead. */
-  box-shadow: var(--inset-glow-btn), var(--shadow-contact);
 }
 .menu, .slash-menu {
   --surface-fill: var(--surface-glass-strong);
@@ -1124,22 +1124,15 @@ input::placeholder { color: var(--faint); }
   --rim-b: var(--rim-btn-b);
   --rim-core: var(--rim-btn-core);
 }
-.chip,
 .tabs button.active {
   --rim-a: var(--rim-chip-a);
   --rim-b: var(--rim-chip-b);
   --rim-core: var(--rim-chip-core);
 }
-.seg button.active {
-  --rim-a: var(--rim-thumb-a);
-  --rim-b: var(--rim-thumb-b);
-  --rim-core: var(--rim-thumb-core);
-}
 /* Rim off: a white contour over a tinted fill reads as a halo, so these opt out
    entirely rather than dimming it. */
 .hero-offline .btn,
-.stop-btn,
-.seg.menu-target button.active {
+.stop-btn {
   --rim-a: 0;
   --rim-b: 0;
   --rim-core: 0;
@@ -1161,9 +1154,7 @@ input::placeholder { color: var(--faint); }
 .model-btn::before,
 .provider-btn::before,
 .ctx-ring::before,
-.chip::before,
-.tabs button.active::before,
-.seg button.active::before {
+.tabs button.active::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -1194,9 +1185,7 @@ input::placeholder { color: var(--faint); }
   .model-btn::before,
   .provider-btn::before,
   .ctx-ring::before,
-  .chip::before,
-  .tabs button.active::before,
-  .seg button.active::before {
+  .tabs button.active::before {
     box-shadow: none;
     border: var(--rim-core, var(--rim-panel-core)) solid rgb(var(--rim-rgb));
     -webkit-mask-image:
@@ -1296,16 +1285,21 @@ input::placeholder { color: var(--faint); }
   margin-top: 24px;
 }
 .chip {
-  padding: 7px 14px;
-  background: var(--surface-glass);
+  min-width: 52px;
+  min-height: 32px;
+  max-width: min(300px, 100%);
+  padding: 0 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--chip-fill);
   border: 0;
   border-radius: var(--r-full);
-  font-size: var(--fs-label);
-  color: var(--muted);
-  box-shadow: var(--inset-glow-btn), var(--shadow-contact);
-  transition: color var(--d-1) var(--ease), background-color var(--d-1) var(--ease);
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
 }
-.chip:hover { color: var(--text); background: var(--state-hover); }
+.chip:hover::after { opacity: .5; }
 
 /* A tinted capsule here read as a promo pill under the hero copy. The state is
    better said once, quietly: a warn dot, one muted line, one warn-coloured
@@ -2078,34 +2072,8 @@ input::placeholder { color: var(--faint); }
 }
 .menu-rule[hidden] { display: none; }
 
-/* Target segment (dual-model) and reasoning chips reuse the kit's own
-   SegmentedControl / ChipTab geometry at the menu's compact scale. */
-/* The target row is a chip pair, not a second input: a trough stacked right
-   under the search capsule read as another field. Only the selected side gets
-   the lit capsule, matching the reasoning chips at the foot of the menu. */
-.seg.menu-target {
-  display: flex;
-  gap: 2px;
-  margin: 2px 0 6px;
-  padding: 0;
-  background: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  box-shadow: none;
-}
-.seg.menu-target button {
-  flex: 1;
-  height: 30px;
-  min-width: 0;
-  padding: 0 10px;
-  font-size: var(--fs-control);
-}
-.seg.menu-target button.active {
-  background: var(--chip-bg);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  box-shadow: inset 0 0 0 1px var(--hairline-strong), var(--shadow-contact);
-}
+.seg.menu-target { margin: 2px 0 6px; }
+
 .effort-slider-box {
   flex: none;
   display: flex;
@@ -3557,29 +3525,87 @@ input::placeholder { color: var(--faint); }
 /* One workflow picker for the composer, separate from session permissions. */
 #btn-workflow { flex-shrink: 0; }
 #btn-workflow.overridden { color: var(--accent-text); }
-#workflow-pop { width: min(335px,100%); max-height: min(510px,60dvh); overflow-y: auto; }
+#workflow-pop {
+  width: min(335px, 100%);
+  max-height: min(510px, 100dvh - var(--composer-h, 136px) - var(--titlebar-total) - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 #workflow-pop > * { flex-shrink: 0; }
-.workflow-heading { padding: 7px 10px; color: var(--muted); font-size: 12px; font-weight: 500; }
+.workflow-heading { padding: 7px 12px; color: var(--muted); font-size: 12px; font-weight: 500; }
 #workflow-list button, #btn-orch, .workflow-setting {
+  width: 100%;
+  min-height: 48px;
+  padding: 7px 12px;
+  font-size: 14px;
+  line-height: 1.4;
+  border-radius: 20px;
+}
+#workflow-list button { grid-template-columns: minmax(0, 1fr) 24px; }
+#workflow-list button:not(.current) .menu-check { visibility: hidden; }
+#btn-orch, .workflow-setting {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  text-align: left;
-  width: 100%;
   gap: 8px;
+  text-align: start;
   background: none;
   border: 0;
-  padding: 8px 10px;
-  border-radius: 12px;
-  font-size: 14px;
 }
 #workflow-pop small { display: block; font-size: 12px; color: var(--muted); line-height: 1.45; }
-#workflow-list button:not(:disabled):hover, #btn-orch:not(:disabled):hover { background: var(--state-hover); }
-#workflow-list button[aria-pressed=true]::after { content: "✓"; color: var(--accent-text); }
+#btn-orch:enabled:hover { background: var(--state-hover); }
 #workflow-pop button:disabled { opacity: .5; cursor: default; }
-#btn-orch::after { content: "Off"; color: var(--muted); }
-#btn-orch.active::after { content: "On"; color: var(--accent-text); }
-#workflow-pop #mode-seg[hidden] { display:none; }
+#workflow-pop #btn-orch:disabled { opacity: 1; }
+#btn-orch:disabled > :first-child { opacity: .5; }
+#workflow-pop #mode-seg[hidden] { display: none; }
+#orch-feedback { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+/* CouiSwitchDefaults. The entire settings row is the accessible switch. */
+.coui-switch {
+  --progress: 0;
+  --direction: 1;
+  flex: 0 0 44px;
+  height: 24px;
+  border-radius: var(--r-full);
+  background: var(--switch-off);
+  touch-action: pan-y;
+  user-select: none;
+  transition: background-color var(--d-1) var(--ease);
+}
+.coui-switch:dir(rtl) { --direction: -1; }
+[role=switch][aria-checked=true] .coui-switch { --progress: 1; background: var(--accent); }
+.switch-thumb {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin: 3px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 2px 4px #00000019;
+  transform: translateX(calc(var(--direction) * var(--progress) * 20px));
+  transition: transform .4s var(--spring-menu);
+}
+.coui-switch.dragging .switch-thumb { transition: none; }
+[role=switch]:disabled .coui-switch { background: var(--switch-disabled); }
+[role=switch]:disabled[aria-checked=true] .coui-switch { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+[role=switch]:disabled .switch-thumb { background: var(--switch-disabled-thumb); box-shadow: none; }
+[role=switch]:focus-visible .coui-switch { outline: 3px solid color-mix(in srgb, var(--accent) 40%, transparent); outline-offset: 2px; }
+[role=switch][aria-busy=true] { cursor: progress; }
+[role=switch][aria-busy=true] .switch-thumb::after {
+  content: "";
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  border-right-color: transparent;
+  animation: switch-wait .75s linear infinite;
+}
+@keyframes switch-wait { to { transform: rotate(1turn); } }
+@media (forced-colors: active) {
+  .coui-switch { outline: 1px solid ButtonText; }
+  .switch-thumb { forced-color-adjust: none; background: ButtonText; }
+}
 .route-step { color: var(--muted); font-size: var(--fs-label); margin: 6px 0 12px; }
 .route-step summary {
   display: flex;
