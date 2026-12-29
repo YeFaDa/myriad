@@ -106,6 +106,7 @@ fn history_items(items: Vec<TranscriptItem>) -> Vec<Item> {
                 diff,
                 ..
             } => out.push(Item::Tool {
+                expanded: false,
                 id,
                 name,
                 summary,
@@ -209,6 +210,7 @@ pub enum NoticeLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolState {
     Running,
+    Stopped,
     Ok,
     Err,
 }
@@ -216,6 +218,10 @@ pub enum ToolState {
 /// One entry of the transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
+    Route {
+        route: myriad_core::routing::RouteEvent,
+        expanded: bool,
+    },
     User {
         text: String,
     },
@@ -239,6 +245,7 @@ pub enum Item {
         name: String,
         summary: String,
         state: ToolState,
+        expanded: bool,
         preview: String,
         diff: Option<String>,
     },
@@ -363,6 +370,7 @@ pub enum UiKey {
     CtrlB,
     CtrlC,
     CtrlD,
+    CtrlEnd,
     CtrlF,
     CtrlM,
     CtrlN,
@@ -373,6 +381,7 @@ pub enum UiKey {
     F1,
     F2,
     F3,
+    F4,
 }
 
 /// Side effects requested by the UI.
@@ -417,6 +426,7 @@ pub enum Effect {
     RequestTurns(TurnPickerMode),
     /// Clone conversation up to `node_id` (or current cursor when `None`) into a new session.
     ForkClone(Option<String>),
+    RetryInFork(String),
     /// Rewind conversation & restore workspace files to before `node_id`.
     RevertTo(String),
     /// Undo the most recent `/revert`.
@@ -697,6 +707,12 @@ pub enum ScrollZone {
 /// Interactive click targets recorded during TUI rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitAction {
+    JumpLatest,
+    OpenLogin,
+    IncludeFile,
+    StartPlan,
+    ToggleTool(usize),
+    ToggleRoute(usize),
     PickRoute,
     ChooseRoute(usize),
     ToggleMode,
@@ -1118,6 +1134,7 @@ pub struct App {
     pub history: Vec<String>,
     pub history_index: Option<usize>,
     pub draft: String,
+    session_drafts: HashMap<String, (Input, Option<usize>)>,
     pub palette: Option<Palette>,
     pub palette_dismissed: bool,
     pub file_picker: Option<FilePicker>,
@@ -1153,6 +1170,35 @@ impl App {
             context_limit,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn has_draft(&self, id: &str) -> bool {
+        self.session_drafts.contains_key(id)
+    }
+
+    fn switch_draft(&mut self, id: &str) {
+        let current = self
+            .viewing_subagent
+            .as_ref()
+            .map_or(self.session_id.as_str(), |(child, _)| child.as_str());
+        if current.is_empty() || current == id {
+            return;
+        }
+        if !self.input.text.is_empty() || self.next_route.is_some() {
+            self.session_drafts.insert(
+                current.to_owned(),
+                (std::mem::take(&mut self.input), self.next_route.take()),
+            );
+        }
+        (self.input, self.next_route) = self.session_drafts.remove(id).unwrap_or_default();
+        if self.mode == "free" || (self.mode == "plan" && self.orch_summary.is_none()) {
+            self.next_route = None;
+        }
+        self.history_index = None;
+        self.draft.clear();
+        self.palette = None;
+        self.palette_dismissed = false;
+        self.file_picker = None;
     }
 
     fn resolve_context_limit(&self, model: &str) -> Option<u64> {
@@ -1357,7 +1403,8 @@ impl App {
                 items,
                 parent_id,
             } => {
-                self.next_route = None;
+                self.switch_draft(&id);
+                self.turns.clear();
                 self.route = None;
                 self.cancel_deadline = None;
                 self.turn = TurnProgress::default();
@@ -1421,6 +1468,9 @@ impl App {
                 }
             }
             UiEvent::PrefillInput(text) => {
+                if !self.input.text.is_empty() {
+                    return;
+                }
                 self.input.text = text;
                 self.input.cursor = self.input.text.chars().count();
                 self.focus = Focus::Composer;
@@ -1496,6 +1546,25 @@ impl App {
         ) {
             Self::finalize_thinking(items);
         }
+        // A broken stream may never deliver ToolFinished. Preserve partial output
+        // and stop animating only the current turn in this conversation.
+        if matches!(&turn, TurnEvent::Error { .. })
+            || matches!(&turn,TurnEvent::Done{stop_reason,..} if stop_reason=="interrupted")
+        {
+            for item in items
+                .iter_mut()
+                .rev()
+                .take_while(|i| !matches!(i, Item::User { .. }))
+            {
+                if let Item::Tool {
+                    state: state @ ToolState::Running,
+                    ..
+                } = item
+                {
+                    *state = ToolState::Stopped;
+                }
+            }
+        }
         match turn {
             TurnEvent::Thinking { text } => {
                 // Strip per chunk here; finalize re-strips the joined text so
@@ -1555,6 +1624,7 @@ impl App {
                 Self::push_scoped(
                     items,
                     Item::Tool {
+                        expanded: false,
                         id,
                         name,
                         summary,
@@ -1617,6 +1687,7 @@ impl App {
                     _ => Self::push_scoped(
                         items,
                         Item::Tool {
+                            expanded: false,
                             id,
                             name,
                             summary,
@@ -1670,9 +1741,9 @@ impl App {
                 if scope.is_none() {
                     Self::push_scoped(
                         items,
-                        Item::Notice {
-                            level: NoticeLevel::Info,
-                            text: route.summary(),
+                        Item::Route {
+                            route: route.clone(),
+                            expanded: false,
                         },
                     );
                     self.route = Some(route);
@@ -1681,7 +1752,9 @@ impl App {
             TurnEvent::Mode { .. } if scope.is_some() => {}
             TurnEvent::Mode { mode } => {
                 if mode != self.mode {
-                    let label = if mode == "plan" {
+                    let label = if mode == "free" {
+                        "Free mode"
+                    } else if mode == "plan" {
                         "Permission \u{2192} PLAN (read-only)"
                     } else {
                         "Permission \u{2192} EXECUTE (full write)"
@@ -2786,7 +2859,10 @@ impl App {
         self.cancel_deadline = None;
         match action {
             HitAction::ToggleMode => {
-                if self.orch_summary.is_some() {
+                if self.mode == "free" {
+                    self.set_toast(NoticeLevel::Info, "Use /free off before changing access");
+                    None
+                } else if self.orch_summary.is_some() {
                     self.set_toast(
                         NoticeLevel::Info,
                         "Orch manages Plan \u{2194} Execute automatically (/orch off for manual mode)",
@@ -2795,6 +2871,46 @@ impl App {
                 } else {
                     Some(Effect::ToggleMode)
                 }
+            }
+            HitAction::OpenLogin => {
+                self.open_login_modal();
+                None
+            }
+            HitAction::IncludeFile => {
+                self.focus = Focus::Composer;
+                if self.input.text[..self.input.byte_index()]
+                    .ends_with(|c: char| !c.is_whitespace())
+                {
+                    self.input.insert(" ");
+                }
+                self.input.insert("@");
+                self.refresh_palette();
+                None
+            }
+            HitAction::StartPlan => {
+                self.focus = Focus::Composer;
+                if !self.input.text.trim_start().starts_with('/') {
+                    self.input.text.insert_str(0, "/plan ");
+                    self.input.cursor += "/plan ".len();
+                    self.refresh_palette();
+                }
+                None
+            }
+            HitAction::JumpLatest => {
+                self.scroll = 0;
+                None
+            }
+            HitAction::ToggleRoute(index) => {
+                if let Some(Item::Route { expanded, .. }) = self.items.get_mut(index) {
+                    *expanded = !*expanded;
+                }
+                None
+            }
+            HitAction::ToggleTool(index) => {
+                if let Some(Item::Tool { expanded, .. }) = self.items.get_mut(index) {
+                    *expanded = !*expanded;
+                }
+                None
             }
             HitAction::PickRoute => {
                 if self.viewing_subagent.is_some()
@@ -2868,7 +2984,7 @@ impl App {
             }
             HitAction::SelectMessageAction(idx) => {
                 if let Some(Modal::MessageActions { selected, .. }) = &mut self.modal {
-                    *selected = idx.min(1);
+                    *selected = idx.min(4);
                 }
                 self.handle_modal_key(UiKey::Enter)
             }
@@ -3009,6 +3125,31 @@ impl App {
         }
     }
 
+    pub(crate) fn user_prompts(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.items.iter().filter_map(|item| match item {
+            Item::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    // The transcript is capped at MAX_ITEMS. Match its visible suffix to the branch.
+    pub(crate) fn visible_turn(&self, index: usize) -> Option<&TurnView> {
+        let offset = self.turns.len().checked_sub(self.user_prompts().count())?;
+        self.turns.get(offset + index)
+    }
+
+    fn stage_prompt(&mut self, text: &str) {
+        if !self.input.text.is_empty() {
+            self.input.text.push_str("\n\n");
+        }
+        self.input.text.push_str(text);
+        self.input.cursor = self.input.text.chars().count();
+        self.history_index = None;
+        self.focus = Focus::Composer;
+        self.palette = None;
+        self.file_picker = None;
+    }
+
     /// Handle a key; returns the side effect the runner must dispatch.
     pub fn handle_key(&mut self, key: UiKey) -> Option<Effect> {
         let confirm_cancel = self.cancel_pending();
@@ -3076,18 +3217,18 @@ impl App {
             }
             return None;
         }
+        if key == UiKey::CtrlEnd {
+            return self.handle_hit(HitAction::JumpLatest);
+        }
+        if key == UiKey::F4 {
+            let index = self.user_prompts().count().checked_sub(1)?;
+            return self.handle_hit(HitAction::OpenMessageActions(index));
+        }
         if key == UiKey::F3 {
             return self.handle_hit(HitAction::PickRoute);
         }
         if key == UiKey::BackTab {
-            if self.orch_summary.is_some() {
-                self.set_toast(
-                    NoticeLevel::Info,
-                    "Orch manages Plan \u{2194} Execute automatically (/orch off for manual mode)",
-                );
-                return None;
-            }
-            return Some(Effect::ToggleMode);
+            return self.handle_hit(HitAction::ToggleMode);
         }
         if key == UiKey::CtrlM {
             return self.open_model_picker();
@@ -3149,8 +3290,10 @@ impl App {
                 let len = myriad_core::routing::CHOICES.len();
                 match key {
                     UiKey::Esc | UiKey::F3 => return None,
-                    UiKey::Up | UiKey::BackTab => selected = (selected + len - 1) % len,
-                    UiKey::Down | UiKey::Tab => selected = (selected + 1) % len,
+                    UiKey::Up | UiKey::ScrollUp | UiKey::BackTab => {
+                        selected = (selected + len - 1) % len
+                    }
+                    UiKey::Down | UiKey::ScrollDown | UiKey::Tab => selected = (selected + 1) % len,
                     UiKey::Enter => return self.handle_hit(HitAction::ChooseRoute(selected)),
                     _ => {}
                 }
@@ -3592,7 +3735,16 @@ impl App {
                 | UiKey::ScrollDown
                 | UiKey::Tab
                 | UiKey::BackTab => {
-                    selected = 1 - (selected % 2);
+                    let count = if self
+                        .visible_turn(turn_index)
+                        .is_some_and(|t| t.context.suggestion.is_some())
+                    {
+                        5
+                    } else {
+                        4
+                    };
+                    let back = matches!(key, UiKey::Up | UiKey::ScrollUp | UiKey::BackTab);
+                    selected = (selected + if back { count - 1 } else { 1 }) % count;
                     self.modal = Some(Modal::MessageActions {
                         turn_index,
                         selected,
@@ -3600,21 +3752,28 @@ impl App {
                     None
                 }
                 UiKey::Enter => {
-                    let turn = self.turns.get(turn_index).cloned();
-                    if selected == 0 {
-                        match turn {
-                            Some(t) => Some(Effect::ForkClone(Some(
-                                t.reply_node_id.unwrap_or(t.node_id),
-                            ))),
-                            None => Some(Effect::Submit(format!("/fork {}", turn_index + 1))),
-                        }
-                    } else {
-                        match turn {
-                            Some(t) => Some(Effect::RevertTo(t.node_id)),
-                            None => Some(Effect::Submit(format!(
-                                "/revert --index {}",
-                                turn_index + 1
-                            ))),
+                    if selected == 2 {
+                        let prompt = self.user_prompts().nth(turn_index)?.to_owned();
+                        self.stage_prompt(&prompt);
+                        return None;
+                    }
+                    let Some(turn) = self.visible_turn(turn_index).cloned() else {
+                        self.set_toast(
+                            NoticeLevel::Info,
+                            "Turn unavailable. Reopen actions to refresh.",
+                        );
+                        return None;
+                    };
+                    match selected {
+                        0 => Some(Effect::ForkClone(Some(
+                            turn.reply_node_id.unwrap_or(turn.node_id),
+                        ))),
+                        1 => Some(Effect::RevertTo(turn.node_id)),
+                        3 => Some(Effect::RetryInFork(turn.node_id)),
+                        _ => {
+                            let (_, prompt) = turn.context.suggestion?;
+                            self.stage_prompt(&prompt);
+                            None
                         }
                     }
                 }
@@ -4185,6 +4344,28 @@ mod tests {
     }
 
     #[test]
+    fn stream_error_stops_tools_but_retains_partial_output() {
+        let mut app = app();
+        app.ingest(UiEvent::Turn(TurnEvent::ToolStarted {
+            id: "a".into(),
+            name: "Read".into(),
+            summary: "Read(a)".into(),
+            arguments: serde_json::json!({}),
+        }));
+        app.ingest(UiEvent::Turn(TurnEvent::ToolOutput {
+            id: "a".into(),
+            chunk: "partial".into(),
+        }));
+        app.ingest(UiEvent::Turn(TurnEvent::Error {
+            message: "disconnected".into(),
+        }));
+        assert!(
+            matches!(&app.items[0],Item::Tool{state:ToolState::Stopped,preview,..} if preview=="partial")
+        );
+        assert!(!app.busy);
+    }
+
+    #[test]
     fn streams_text_thinking_and_tool_lifecycle() {
         let mut app = app();
         app.ingest(UiEvent::Status {
@@ -4641,6 +4822,35 @@ mod tests {
             parent_id: None,
         });
         assert_eq!(app.turn.usage.total(), 0);
+    }
+
+    #[test]
+    fn drafts_follow_the_visible_conversation() {
+        let mut app = app();
+        let load = |id: &str, parent: Option<&str>| UiEvent::SessionLoaded {
+            id: id.into(),
+            title: String::new(),
+            items: vec![],
+            parent_id: parent.map(String::from),
+        };
+        app.ingest(load("a", None));
+        app.input.insert("改这里");
+        app.input.cursor = 1;
+        app.next_route = Some(2);
+        app.ingest(load("a", None));
+        assert_eq!(app.next_route, Some(2));
+        app.ingest(load("child", Some("a")));
+        assert_eq!(app.input, Input::default());
+        assert_eq!(app.next_route, None);
+        app.input.insert("child draft");
+        app.ingest(load("b", None));
+        assert!(app.input.text.is_empty());
+        app.ingest(load("a", None));
+        assert_eq!(app.input.text, "改这里");
+        assert_eq!(app.input.cursor, 1);
+        assert_eq!(app.next_route, Some(2));
+        app.ingest(load("child", Some("a")));
+        assert_eq!(app.input.text, "child draft");
     }
 
     #[test]
@@ -5173,6 +5383,7 @@ mod tests {
                     index: 1,
                     prompt: "first prompt".into(),
                     timestamp_ms: 1000,
+                    context: Default::default(),
                     files_changed: 1,
                     has_git_tree: true,
                 },
@@ -5183,6 +5394,7 @@ mod tests {
                     index: 2,
                     prompt: "second prompt".into(),
                     timestamp_ms: 2000,
+                    context: Default::default(),
                     files_changed: 2,
                     has_git_tree: true,
                 },
@@ -5222,6 +5434,9 @@ mod tests {
     #[test]
     fn clicking_user_message_opens_action_menu_for_fork_and_revert() {
         let mut app = app();
+        app.push_item(Item::User {
+            text: "fix bug\n保留换行".into(),
+        });
         app.ingest(UiEvent::Turns {
             mode: None,
             turns: vec![TurnView {
@@ -5231,6 +5446,10 @@ mod tests {
                 index: 1,
                 prompt: "fix bug".into(),
                 timestamp_ms: 1000,
+                context: myriad_core::session::TurnContext {
+                    files: vec!["Edit  src/main.rs".into()],
+                    suggestion: Some(("Verify changes".into(), "Run tests".into())),
+                },
                 files_changed: 1,
                 has_git_tree: true,
             }],
@@ -5258,6 +5477,21 @@ mod tests {
             app.handle_key(UiKey::Enter),
             Some(Effect::RevertTo("u1".into()))
         );
+
+        app.handle_key(UiKey::F4);
+        assert_eq!(
+            app.handle_hit(HitAction::SelectMessageAction(3)),
+            Some(Effect::RetryInFork("u1".into()))
+        );
+        app.input.insert("draft");
+        app.handle_key(UiKey::F4);
+        assert_eq!(app.handle_hit(HitAction::SelectMessageAction(2)), None);
+        assert_eq!(app.input.text, "draft\n\nfix bug\n保留换行");
+        app.handle_key(UiKey::F4);
+        app.handle_key(UiKey::Up);
+        assert_eq!(app.handle_key(UiKey::Enter), None);
+        assert!(app.input.text.ends_with("\n\nRun tests"));
+        assert_eq!(app.input.cursor, app.input.text.chars().count());
     }
 
     #[test]

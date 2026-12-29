@@ -119,8 +119,86 @@ pub struct TurnView {
     pub index: usize,
     pub prompt: String,
     pub timestamp_ms: u64,
+    #[serde(default)]
+    pub context: TurnContext,
     pub files_changed: usize,
     pub has_git_tree: bool,
+}
+
+/// Successful file operations on this branch, not an inventory of model memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnContext {
+    pub files: Vec<String>,
+    pub suggestion: Option<(String, String)>,
+}
+
+impl TurnContext {
+    fn push_file(&mut self, verb: &str, raw_path: &str) {
+        let path: String = raw_path
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(240)
+            .collect();
+        if path.is_empty() {
+            return;
+        }
+        let entry = format!("{verb}  {path}");
+        self.files.retain(|s| s != &entry);
+        self.files.insert(0, entry);
+        self.files.truncate(8);
+    }
+
+    fn record(&mut self, call: &myriad_wire::ToolCall) {
+        match call.name.as_str() {
+            "Read" | "Edit" | "Write" => {
+                if let Some(path) = call.arguments["path"].as_str() {
+                    self.push_file(&call.name, path);
+                }
+            }
+            "apply_patch" => {
+                if let Some(patch) = call.arguments["patch"]
+                    .as_str()
+                    .or_else(|| call.arguments["input"].as_str())
+                {
+                    for line in patch.lines() {
+                        if let Some(p) = line.strip_prefix("*** Update File:") {
+                            self.push_file("Edit", p);
+                        } else if let Some(p) = line.strip_prefix("*** Add File:") {
+                            self.push_file("Write", p);
+                        } else if let Some(p) = line.strip_prefix("*** Delete File:") {
+                            self.push_file("Delete", p);
+                        } else if let Some(p) = line.strip_prefix("*** Move to:") {
+                            self.push_file("Edit", p);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn suggest(&mut self, edited: bool, failed: bool) {
+        let (label, prompt) = if failed {
+            (
+                "Check failure",
+                "Explain the last failed tool call and suggest a safe next step without retrying it.",
+            )
+        } else if edited {
+            (
+                "Verify changes",
+                "Run the relevant tests for these changes and report any failures or gaps. Do not edit files.",
+            )
+        } else if !self.files.is_empty() {
+            (
+                "Trace usage",
+                "Trace how the files we just inspected are used. Include the relevant call sites and do not edit files.",
+            )
+        } else {
+            return;
+        };
+        self.suggestion = Some((label.into(), prompt.into()));
+    }
 }
 
 /// A line of the session log.
@@ -587,6 +665,9 @@ impl SessionTree {
     pub fn user_turns(&self) -> Vec<TurnView> {
         let ids = self.active_node_ids();
         let mut turns: Vec<TurnView> = Vec::new();
+        let mut pending = BTreeMap::new();
+        let mut edited = false;
+        let mut failed = false;
         let mut prev_id: Option<String> = None;
         for id in &ids {
             let Some(node) = self.nodes.get(id) else {
@@ -598,7 +679,11 @@ impl SessionTree {
             {
                 if let Some(last_turn) = turns.last_mut() {
                     last_turn.reply_node_id = prev_id.clone();
+                    last_turn.context.suggest(edited, failed);
                 }
+                pending.clear();
+                edited = false;
+                failed = false;
                 let ckpt = self.checkpoints.get(id);
                 turns.push(TurnView {
                     node_id: id.clone(),
@@ -607,13 +692,36 @@ impl SessionTree {
                     index: turns.len() + 1,
                     prompt,
                     timestamp_ms: node.timestamp_ms,
+                    context: TurnContext::default(),
                     files_changed: ckpt.map(|c| c.files.len()).unwrap_or(0),
                     has_git_tree: ckpt.and_then(|c| c.git_tree.as_ref()).is_some(),
                 });
+            } else if let Some(turn) = turns.last_mut() {
+                for block in &node.message.content {
+                    match block {
+                        ContentBlock::ToolCall(call) => {
+                            pending.insert(call.id.as_str(), call);
+                        }
+                        ContentBlock::ToolResult(result) => {
+                            if let Some(call) = pending.remove(result.tool_call_id.as_str()) {
+                                failed = result.is_error;
+                                if !failed {
+                                    edited |= matches!(
+                                        call.name.as_str(),
+                                        "Edit" | "Write" | "apply_patch"
+                                    );
+                                    turn.context.record(call);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             prev_id = Some(id.clone());
         }
         if let Some(last_turn) = turns.last_mut() {
+            last_turn.context.suggest(edited, failed);
             last_turn.reply_node_id = ids.last().cloned();
         }
         turns
@@ -977,6 +1085,44 @@ impl SessionStore {
             None => source.cursor().map(str::to_string),
         };
 
+        self.clone_branch(source, leaf, title_override)
+    }
+
+    /// Copy the history preceding a question. Never rewind the workspace or replay tools.
+    pub fn fork_before_turn(
+        &self,
+        source: &SessionTree,
+        node_id: &str,
+    ) -> anyhow::Result<(SessionTree, String)> {
+        let turn = source
+            .user_turns()
+            .into_iter()
+            .find(|turn| turn.node_id == node_id)
+            .context("select a question on the active branch")?;
+        let node = source
+            .node(node_id)
+            .context("question no longer available")?;
+        let prompt = node
+            .message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::ensure!(!prompt.trim().is_empty(), "retry requires a text prompt");
+        let forked = self.clone_branch(source, turn.parent_id, None)?;
+        Ok((forked, prompt))
+    }
+
+    fn clone_branch(
+        &self,
+        source: &SessionTree,
+        leaf: Option<String>,
+        title_override: Option<&str>,
+    ) -> anyhow::Result<SessionTree> {
         let mut chain = Vec::new();
         let mut current = leaf;
         while let Some(id) = current {
@@ -1049,6 +1195,17 @@ fn extract_user_title(message: &Message) -> Option<String> {
         }
     }
     let mut trimmed = text.trim();
+    if trimmed.starts_with("<background_subagent_result") {
+        return None;
+    }
+    if trimmed.is_empty()
+        && message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Image { .. }))
+    {
+        return Some("[image]".into());
+    }
     if let Some(rest) = trimmed.strip_prefix("/plan ") {
         trimmed = rest.trim();
     }
@@ -1284,7 +1441,7 @@ mod tests {
         let u1 = src.append(Message::user("first turn")).unwrap();
         src.append(Message::assistant(vec![ContentBlock::text("reply 1")]))
             .unwrap();
-        let _u2 = src.append(Message::user("second turn")).unwrap();
+        let u2 = src.append(Message::user("second turn\n保留原文")).unwrap();
 
         let forked = store.fork_clone(&src, Some(&u1), None).unwrap();
         assert_ne!(forked.id(), src.id());
@@ -1292,6 +1449,15 @@ mod tests {
         assert!(forked.meta().orch_enabled);
         assert_eq!(forked.meta().title, "first turn (fork)");
         assert_eq!(store.list().unwrap().len(), 2);
+
+        let (empty, first) = store.fork_before_turn(&src, &u1).unwrap();
+        assert!(empty.active_history().is_empty());
+        assert_eq!(first, "first turn");
+        let (before, prompt) = store.fork_before_turn(&src, &u2).unwrap();
+        assert_eq!(before.active_history().len(), 2);
+        assert_eq!(prompt, "second turn\n保留原文");
+        assert_eq!(src.active_history().len(), 3);
+        assert!(store.fork_before_turn(&src, "missing").is_err());
     }
 
     #[test]
@@ -1393,6 +1559,77 @@ mod tests {
         assert_eq!(turns[0].files_changed, 1);
         assert!(turns[0].has_git_tree);
     }
+}
+
+#[test]
+fn turn_context_tracks_successful_files_and_resets_at_turn_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tree = SessionTree::open(&dir.path().join("session.jsonl")).unwrap();
+    for (name, failed) in [("Read", false), ("Write", true), ("Edit", false)] {
+        tree.append(Message::user("question")).unwrap();
+        tree.append(Message::assistant(vec![ContentBlock::ToolCall(
+            myriad_wire::ToolCall {
+                id: "same".into(),
+                name: name.into(),
+                arguments: serde_json::json!({"path": "src/main.rs"}),
+            },
+        )]))
+        .unwrap();
+        tree.append(Message::new(
+            Role::Tool,
+            vec![ContentBlock::ToolResult(myriad_wire::ToolResult {
+                tool_call_id: "same".into(),
+                is_error: failed,
+                content: String::new(),
+            })],
+        ))
+        .unwrap();
+    }
+    tree.append(Message::user("patch it")).unwrap();
+    tree.append(Message::assistant(vec![ContentBlock::ToolCall(
+        myriad_wire::ToolCall {
+            id: "p1".into(),
+            name: "apply_patch".into(),
+            arguments: serde_json::json!({
+                "patch": "*** Begin Patch\n*** Update File: src/lib.rs\n*** Add File: src/new.rs\n*** End Patch"
+            }),
+        },
+    )]))
+    .unwrap();
+    tree.append(Message::new(
+        Role::Tool,
+        vec![ContentBlock::ToolResult(myriad_wire::ToolResult {
+            tool_call_id: "p1".into(),
+            is_error: false,
+            content: String::new(),
+        })],
+    ))
+    .unwrap();
+    tree.append(Message::user(
+        "<background_subagent_result>internal</background_subagent_result>",
+    ))
+    .unwrap();
+    let turns = tree.user_turns();
+    assert_eq!(turns.len(), 4);
+    assert_eq!(turns[0].context.files, ["Read  src/main.rs"]);
+    assert!(turns[1].context.files.is_empty());
+    assert_eq!(
+        turns[1].context.suggestion.as_ref().unwrap().0,
+        "Check failure"
+    );
+    assert_eq!(turns[2].context.files, ["Edit  src/main.rs"]);
+    assert_eq!(
+        turns[2].context.suggestion.as_ref().unwrap().0,
+        "Verify changes"
+    );
+    assert_eq!(
+        turns[3].context.files,
+        ["Write  src/new.rs", "Edit  src/lib.rs"]
+    );
+    assert_eq!(
+        turns[3].context.suggestion.as_ref().unwrap().0,
+        "Verify changes"
+    );
 }
 
 #[test]

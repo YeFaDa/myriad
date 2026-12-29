@@ -343,6 +343,26 @@ async fn plan_prefix_switches_mode_and_streams_diff_events() {
 }
 
 #[tokio::test]
+async fn free_mode_matches_status_and_stream_even_with_role_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut orch = orchestrator(vec![text_round("done")], dir.path()).with_enabled(true);
+    orch.set_free_mode(true);
+    let state = state(dir.path(), Some(orch));
+    let (_, _, status) = call("GET", "/api/status", json!({}), &state).await;
+    assert_eq!(status["mode"], "free");
+    assert_eq!(status["orch_enabled"], false);
+    let payload = serde_json::to_vec(&json!({"message":"read the project"})).unwrap();
+    let (_, _, body) = dispatch("POST", "/api/chat/stream", &payload, &state).await;
+    let events = parse_sse(&String::from_utf8(body).unwrap());
+    let modes: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "mode")
+        .map(|e| e["mode"].as_str().unwrap())
+        .collect();
+    assert_eq!(modes, ["free", "free"]);
+}
+
+#[tokio::test]
 async fn orch_enabled_always_routes_user_messages_to_planner() {
     let dir = tempfile::tempdir().unwrap();
     let planner = Arc::new(ScriptedProvider {
@@ -1226,6 +1246,9 @@ async fn fork_clone_and_revert_unrevert_roundtrip() {
     let (_, _, sess) = call("GET", "/api/sessions", json!({}), &state).await;
     let orig_id = sess["session_id"].as_str().unwrap().to_string();
     assert_eq!(sess["turns"].as_array().unwrap().len(), 1);
+    let context = &sess["turns"][0]["context"];
+    assert_eq!(context["files"], json!(["Write  demo.txt"]));
+    assert_eq!(context["suggestion"][0], "Verify changes");
     let reply_id = sess["turns"][0]["reply_node_id"]
         .as_str()
         .expect("reply_node_id")
@@ -1243,6 +1266,18 @@ async fn fork_clone_and_revert_unrevert_roundtrip() {
     assert_ne!(orig_id, fork_id);
     assert_eq!(forked["transcript"].as_array().unwrap().len(), 4);
     assert_eq!(forked["transcript"][3]["type"], "turn_footer");
+
+    let (status, _, retry) = call(
+        "POST",
+        "/api/session/fork-clone",
+        json!({ "before_node": forked["turns"][0]["node_id"] }),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(retry["prefill_prompt"], "write v2");
+    assert_eq!(retry["turns"], json!([]));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
 
     // Resume original session and test /revert + /unrevert
     call(

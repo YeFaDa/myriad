@@ -1255,9 +1255,11 @@ input::placeholder { color: var(--faint); }
   gap: 18px;
 }
 
+.canvas:has(#hero) { display: flex; flex-direction: column; }
+.canvas-inner:has(#hero) { margin-block: auto; }
 .hero {
   text-align: center;
-  padding: 64px 20px 36px;
+  padding: 24px 0;
 }
 .hero-mark {
   display: inline-flex;
@@ -1284,6 +1286,8 @@ input::placeholder { color: var(--faint); }
   font-size: var(--fs-body-lg);
   line-height: 1.55;
 }
+.hero:has(.chips[hidden]) p,
+.chips[hidden] { display: none; }
 .chips {
   display: flex;
   flex-wrap: wrap;
@@ -1721,6 +1725,22 @@ input::placeholder { color: var(--faint); }
 
 /* --------------------------------------------------------------- composer */
 
+#jump-latest {
+  position: absolute;
+  bottom: calc(var(--composer-h, 136px) + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9;
+  width: 34px;
+  height: 34px;
+  background: var(--surface-glass-strong);
+  color: var(--text);
+  border: 1px solid var(--hairline);
+  border-radius: 50%;
+  font-size: 18px;
+  box-shadow: var(--shadow-contact), var(--shadow-menu);
+}
+#jump-latest:hover { color: var(--accent-text); }
 .composer-wrap {
   position: absolute;
   left: 0;
@@ -1761,6 +1781,11 @@ input::placeholder { color: var(--faint); }
   box-shadow: var(--inset-glow), var(--shadow-float);
 }
 
+#interrupt-hint {
+  color: var(--warn);
+  font-size: var(--fs-label);
+  padding: 0 4px 6px;
+}
 .composer textarea {
   border: 0;
   background: transparent;
@@ -2663,7 +2688,8 @@ input::placeholder { color: var(--faint); }
 .toasts {
   position: fixed;
   right: 18px;
-  bottom: 18px;
+  top: calc(var(--titlebar-total) + 8px);
+  pointer-events: none;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2677,6 +2703,7 @@ input::placeholder { color: var(--faint); }
   #app:not(.hide-inspector) ~ .toasts { right: calc(var(--inspector-w) + 30px); }
 }
 .toast {
+  pointer-events: auto;
   position: relative;
   isolation: isolate;
   display: flex;
@@ -2795,7 +2822,6 @@ input::placeholder { color: var(--faint); }
   .toasts {
     right: 12px;
     left: 12px;
-    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
     max-width: none;
   }
   .modal-backdrop {
@@ -3263,14 +3289,39 @@ input::placeholder { color: var(--faint); }
 
 .turn-actions {
   display: flex;
-  justify-content: flex-start;
-  gap: 2px;
-  margin-top: 6px;
-  opacity: 0;
-  transition: opacity var(--d-1) var(--ease);
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
-.turn:hover .turn-actions,
-.turn:focus-within .turn-actions { opacity: 1; }
+.turn-actions .msg-act-btn, .code-head .copy-code {
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 3px 6px;
+  height: auto;
+}
+.turn-actions .msg-act-btn:hover, .code-head .copy-code:hover {
+  color: var(--text);
+  background: var(--state-hover);
+}
+.turn-actions .reply-details { margin-left: 5px; }
+.turn-files {
+  display: grid;
+  gap: 4px;
+  padding: 8px 0;
+  font-size: var(--fs-label);
+  overflow-wrap: anywhere;
+}
+.turn-files strong { font-weight: 500; color: var(--text); }
+.route-why, .turn-actions .msg-act-btn.suggest { color: var(--accent-text); }
+#transcript .turn:not(:last-child) .suggest { display: none; }
+.turn-actions .reply-details[open] { flex-basis: 100%; }
+.md .code-block .code-head > span:nth-child(2) { margin-left: auto; margin-right: 8px; }
+.md .code-block .code-head { font-family: var(--sans); color: var(--muted); }
+.tool[data-state="stopped"] .status { background: var(--faint); animation: none; }
 
 /* ----------------------------------------------------------------- motion
    COUI feedback is short and physical: 0.14-var(--d-1), decelerating, opacity plus
@@ -3473,6 +3524,7 @@ input::placeholder { color: var(--faint); }
   padding: 0;
   cursor: pointer;
 }
+.attach-btn svg { fill: none; }
 .attach-btn {
   width: 34px;
   height: 34px;

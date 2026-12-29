@@ -1295,7 +1295,7 @@ pub async fn run_turn_with_images(
     orch.begin_goal(&message);
     orch.agent_mut().set_cancel(Some(cancel_rx.clone()));
     sink(TurnEvent::Mode {
-        mode: orch.mode().to_string(),
+        mode: orch.mode_label(),
     });
 
     let trimmed = message.trim();
@@ -1369,9 +1369,9 @@ pub async fn run_turn_with_images(
             interrupted = true;
             break;
         }
-        if let Some((mode, prompt)) = orch.continuation(handoff_round, result.as_ref().err()) {
+        if let Some((_, prompt)) = orch.continuation(handoff_round, result.as_ref().err()) {
             sink(TurnEvent::Mode {
-                mode: mode.to_string(),
+                mode: orch.mode_label(),
             });
             current_prompt = prompt.into();
             is_plan_prefix = false;
@@ -1386,7 +1386,7 @@ pub async fn run_turn_with_images(
     }
     let _ = orch.sync_session_meta(Some(&active_agent), swarm_flag);
 
-    let mode = orch.mode().to_string();
+    let mode = orch.mode_label();
     let model = orch.agent().model().to_string();
     let snapshot = OrchSnapshot::of(Some(orch));
     let outcome = if interrupted {
@@ -2164,18 +2164,29 @@ async fn session_fork_clone(request: &Request, state: &Arc<Mutex<WebState>>) -> 
     let Some(orch) = slot.as_mut() else {
         return Response::error("503 Service Unavailable", "no provider configured");
     };
-    let forked =
-        match guard
+    let source = orch.agent().session();
+    let result = if let Some(before) = payload.get("before_node") {
+        guard
             .store
-            .fork_clone(orch.agent().session(), node_id.as_deref(), title.as_deref())
-        {
-            Ok(tree) => tree,
-            Err(error) => return Response::error("400 Bad Request", error.to_string()),
-        };
+            .fork_before_turn(source, before.as_str().unwrap_or_default())
+            .map(|(tree, prompt)| (tree, Some(prompt)))
+    } else {
+        guard
+            .store
+            .fork_clone(source, node_id.as_deref(), title.as_deref())
+            .map(|tree| (tree, None))
+    };
+    let (forked, prompt) = match result {
+        Ok(value) => value,
+        Err(error) => return Response::error("400 Bad Request", error.to_string()),
+    };
     orch.replace_session(forked);
     rebind_session_swarm(&guard, orch);
     let snapshot = OrchSnapshot::of(Some(orch));
-    let response = session_payload(&guard, orch);
+    let mut response = session_payload(&guard, orch);
+    if let Some(prompt) = prompt {
+        response["prefill_prompt"] = json!(prompt);
+    }
     drop(slot);
     guard.store_snapshot(snapshot);
     Response::json("200 OK", response)

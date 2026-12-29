@@ -31,6 +31,8 @@ const SPINNER: [&str; 10] = [
 #[derive(Debug, Default)]
 pub struct HitMap {
     entries: Vec<(Rect, HitAction)>,
+    last_view: Option<(u16, usize)>,
+    pub(crate) transcript_scroll: usize,
     scroll_zones: Vec<(Rect, ScrollZone)>,
 }
 
@@ -188,6 +190,19 @@ fn draw_activity(frame: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+    let draft = app.input.text.trim_start();
+    if !draft.is_empty()
+        && (!draft.starts_with('/') || draft.starts_with("/route "))
+        && app.viewing_subagent.is_none()
+        && app.rail.steer_target().is_none()
+        && app.file_picker.is_none()
+    {
+        frame.render_widget(
+            Paragraph::new("  Enter interrupts & sends").style(Style::default().fg(theme::PLAN)),
+            area,
+        );
+        return;
+    }
     let elapsed = (app.busy_ticks as f64 * 0.06).max(0.1);
     let mut spans = vec![Span::styled(
         format!("  {} ", spinner(app)),
@@ -224,22 +239,47 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) 
         inner.height -= height;
     }
     let width = (inner.width as usize).max(1);
-    let (lines, user_ranges) = if app.items.is_empty() && app.viewing_subagent.is_none() {
-        (wrap_lines(&welcome_lines(app, width), width), Vec::new())
+    let (lines, targets) = if app.items.is_empty() && app.viewing_subagent.is_none() {
+        let mut lines = Vec::new();
+        let mut targets = Vec::new();
+        for (line, action) in welcome_lines(app, width) {
+            let start = lines.len();
+            lines.extend(wrap_lines(&[line], width));
+            if let Some(action) = action {
+                targets.push((start, lines.len(), action));
+            }
+        }
+        (lines, targets)
     } else {
         let mut all_lines = Vec::new();
-        let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+        let mut ranges = Vec::new();
         let mut user_idx = 0usize;
         for (item_idx, item) in app.items.iter().enumerate() {
-            let item_lines = wrap_lines(&single_item_lines(app, item), width);
+            let item_lines = wrap_lines(&single_item_lines(app, item, true), width);
             let start = all_lines.len();
+            if !app.verbose
+                && let Item::Tool { preview, diff, .. } = item
+                && (!preview.is_empty() || diff.is_some())
+            {
+                ranges.push((start, start + 1, HitAction::ToggleTool(item_idx)));
+            }
+            if !app.verbose && matches!(item, Item::Route { .. }) {
+                ranges.push((
+                    start,
+                    start + item_lines.len(),
+                    HitAction::ToggleRoute(item_idx),
+                ));
+            }
             all_lines.extend(item_lines);
             let end = all_lines.len();
             if app.viewing_subagent.is_none() && matches!(item, Item::User { .. }) {
-                ranges.push((start, end, user_idx));
+                ranges.push((start, end, HitAction::OpenMessageActions(user_idx)));
                 user_idx += 1;
             }
-            if item_idx + 1 < app.items.len() {
+            if item_idx + 1 < app.items.len()
+                && !(matches!(item, Item::Tool { .. })
+                    && matches!(app.items[item_idx + 1], Item::Tool { .. }))
+            {
                 all_lines.push(Line::from(""));
             }
         }
@@ -247,9 +287,18 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) 
     };
     let height = inner.height as usize;
     let max_scroll = lines.len().saturating_sub(height);
-    let offset = max_scroll.saturating_sub(app.scroll.min(max_scroll));
+    // The scroll wheel measures distance from the bottom. Keep the top line
+    // fixed when output grows, unless the user has returned to the live tail.
+    let previous = hits.last_view.replace((inner.width, max_scroll));
+    let offset = match previous {
+        Some((w, prev)) if w == inner.width && app.scroll > 0 => {
+            prev.saturating_sub(app.scroll).min(max_scroll)
+        }
+        _ => max_scroll.saturating_sub(app.scroll),
+    };
+    hits.transcript_scroll = max_scroll - offset;
 
-    for (start, end, uidx) in user_ranges {
+    for (start, end, action) in targets {
         let vis_start = start.max(offset);
         let vis_end = end.min(offset + height);
         if vis_start < vis_end {
@@ -260,7 +309,7 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) 
                     width: inner.width,
                     height: (vis_end - vis_start) as u16,
                 },
-                HitAction::OpenMessageActions(uidx),
+                action,
             );
         }
     }
@@ -282,7 +331,7 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) 
 pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if app.items.is_empty() && app.viewing_subagent.is_none() {
-        lines.extend(welcome_lines(app, width));
+        lines.extend(welcome_lines(app, width).into_iter().map(|(line, _)| line));
         return lines;
     }
 
@@ -294,17 +343,38 @@ pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
     }
 
-    for item in &app.items {
-        lines.extend(single_item_lines(app, item));
-        lines.push(Line::from(""));
+    for (index, item) in app.items.iter().enumerate() {
+        if index > 0
+            && !(matches!(item, Item::Tool { .. })
+                && matches!(app.items[index - 1], Item::Tool { .. }))
+        {
+            lines.push(Line::from(""));
+        }
+        lines.extend(single_item_lines(app, item, true));
     }
-    lines.pop();
     lines
 }
 
-fn single_item_lines(app: &App, item: &Item) -> Vec<Line<'static>> {
+fn single_item_lines(app: &App, item: &Item, top_level: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     match item {
+        Item::Route { route, expanded } => {
+            let open = app.verbose || *expanded;
+            lines.push(Line::from(vec![
+                Span::styled(if open { "▾ " } else { "▸ " }, theme::dim()),
+                Span::styled(
+                    format!("{} · {} · {}", route.source, route.label, route.phase),
+                    theme::muted(),
+                ),
+                Span::styled("  Why?", theme::accent()),
+            ]));
+            if open {
+                lines.push(Line::styled(
+                    format!("  {} · {}", route.model, route.reason),
+                    theme::muted(),
+                ));
+            }
+        }
         Item::User { text } => {
             for (index, raw) in text.lines().enumerate() {
                 let mut spans = vec![Span::styled(
@@ -333,7 +403,7 @@ fn single_item_lines(app: &App, item: &Item) -> Vec<Line<'static>> {
             };
             lines.push(Line::from(Span::styled(label, theme::accent())));
             for child in items {
-                for line in single_item_lines(app, child) {
+                for line in single_item_lines(app, child, false) {
                     let mut spans = vec![Span::raw("  ".to_string())];
                     spans.extend(line.spans);
                     lines.push(Line::from(spans));
@@ -357,13 +427,22 @@ fn single_item_lines(app: &App, item: &Item) -> Vec<Line<'static>> {
             name,
             summary,
             state,
+            expanded,
             preview,
             diff,
             ..
         } => {
-            lines.push(tool_header(app, name, summary, *state));
-            if !preview.is_empty() && (app.verbose || *state == ToolState::Err) {
-                let limit = if app.verbose {
+            let verbose = app.verbose || *expanded;
+            let mut header = tool_header(app, name, summary, *state);
+            if top_level && !app.verbose && (!preview.is_empty() || diff.is_some()) {
+                header.spans.push(Span::styled(
+                    if *expanded { "  ▾" } else { "  ▸" },
+                    theme::dim(),
+                ));
+            }
+            lines.push(header);
+            if !preview.is_empty() && (verbose || *state == ToolState::Err) {
+                let limit = if verbose {
                     usize::MAX
                 } else {
                     COMPACT_PREVIEW_LINES
@@ -379,7 +458,7 @@ fn single_item_lines(app: &App, item: &Item) -> Vec<Line<'static>> {
                 }
             }
             if let Some(diff) = diff {
-                lines.extend(diff_lines(diff, app.verbose));
+                lines.extend(diff_lines(diff, verbose));
             }
         }
         Item::Notice { level, text } => {
@@ -406,15 +485,6 @@ fn single_item_lines(app: &App, item: &Item) -> Vec<Line<'static>> {
     lines
 }
 
-fn pad_spans_to(spans: Vec<Span<'static>>, target_width: usize) -> Vec<Span<'static>> {
-    let used: usize = spans.iter().map(|s| width_of(&s.content)).sum();
-    let mut out = spans;
-    if target_width > used {
-        out.push(Span::raw(" ".repeat(target_width - used)));
-    }
-    out
-}
-
 fn truncate_str(s: &str, max_w: usize) -> String {
     if width_of(s) <= max_w {
         return s.to_string();
@@ -436,128 +506,50 @@ fn truncate_str(s: &str, max_w: usize) -> String {
     out
 }
 
-fn welcome_lines(app: &App, available_width: usize) -> Vec<Line<'static>> {
-    let box_w = available_width.clamp(36, 92);
-    let inner_w = box_w.saturating_sub(4);
-    let unconfigured = app.model.is_empty() || app.model == "unconfigured";
-
-    let mut left_rows: Vec<Vec<Span<'static>>> = vec![
-        vec![
-            Span::styled("\u{25c6} ", theme::bold(theme::accent())),
-            Span::styled("Welcome to Myriad", theme::bold(theme::text())),
-        ],
-        vec![Span::styled("coding & cyber swarm agent", theme::dim())],
-        vec![],
-        vec![
-            Span::styled("workspace  ", theme::dim()),
-            Span::styled(
-                truncate_str(&app.workspace, inner_w.saturating_sub(14)),
-                theme::muted(),
-            ),
-        ],
-        vec![
-            Span::styled("model      ", theme::dim()),
-            Span::styled(
-                if unconfigured {
-                    "unconfigured".to_string()
-                } else {
-                    truncate_str(&app.model, inner_w.saturating_sub(14))
-                },
-                if unconfigured {
-                    Style::default().fg(theme::PLAN)
-                } else {
-                    theme::text()
-                },
-            ),
-        ],
-    ];
-    if !app.provider.is_empty() {
-        left_rows.push(vec![
-            Span::styled("provider   ", theme::dim()),
-            Span::styled(app.provider.clone(), theme::muted()),
-        ]);
-    } else if unconfigured {
-        left_rows.push(vec![Span::styled(
-            "no provider yet \u{2014} /login to save encrypted key",
-            Style::default().fg(theme::PLAN),
-        )]);
-    }
-
-    let right_rows: Vec<Vec<Span<'static>>> = vec![
-        vec![Span::styled("Quick start", theme::bold(theme::muted()))],
-        vec![
-            Span::styled("/plan <goal>   ", theme::accent()),
-            Span::styled("read-only investigation", theme::dim()),
-        ],
-        vec![
-            Span::styled("tab            ", theme::accent()),
-            Span::styled("switch agent (A/B)", theme::dim()),
-        ],
-        vec![
-            Span::styled("shift+tab      ", theme::accent()),
-            Span::styled("plan \u{2194} execute", theme::dim()),
-        ],
-        vec![
-            Span::styled("ctrl+m \u{00b7} /orch ", theme::accent()),
-            Span::styled("model \u{00b7} dual-model engine", theme::dim()),
-        ],
-        vec![
-            Span::styled("/login         ", theme::accent()),
-            Span::styled("encrypted key vault", theme::dim()),
-        ],
-        vec![
-            Span::styled("ctrl+b \u{00b7} @file ", theme::accent()),
-            Span::styled("swarm rail \u{00b7} attach file", theme::dim()),
-        ],
-    ];
-
-    let mut lines = vec![Line::from("")];
-    let title = " \u{25c6} Myriad ";
-    let top_fill = box_w.saturating_sub(3 + width_of(title));
-    lines.push(Line::from(vec![
-        Span::styled("\u{256d}\u{2500}", theme::dim()),
-        Span::styled(title, theme::bold(theme::accent())),
+fn welcome_lines(app: &App, available_width: usize) -> Vec<(Line<'static>, Option<HitAction>)> {
+    let header = Line::from(vec![
+        Span::styled("◆ Myriad  ", theme::bold(theme::accent())),
         Span::styled(
-            format!("{}\u{256e}", "\u{2500}".repeat(top_fill)),
-            theme::dim(),
+            truncate_str(&app.workspace, available_width.saturating_sub(10)),
+            theme::muted(),
         ),
-    ]));
-
-    let two_col = box_w >= 74;
-    if two_col {
-        let left_w = (inner_w * 48) / 100;
-        let right_w = inner_w.saturating_sub(left_w + 3);
-        let row_count = left_rows.len().max(right_rows.len());
-        for i in 0..row_count {
-            let l = left_rows.get(i).cloned().unwrap_or_default();
-            let r = right_rows.get(i).cloned().unwrap_or_default();
-            let mut row = vec![Span::styled("\u{2502} ", theme::dim())];
-            row.extend(pad_spans_to(l, left_w));
-            row.push(Span::styled(" \u{2502} ", theme::dim()));
-            row.extend(pad_spans_to(r, right_w));
-            row.push(Span::styled(" \u{2502}", theme::dim()));
-            lines.push(Line::from(row));
-        }
-    } else {
-        for r in left_rows
-            .into_iter()
-            .chain(std::iter::once(vec![]))
-            .chain(right_rows)
-        {
-            let mut row = vec![Span::styled("\u{2502} ", theme::dim())];
-            row.extend(pad_spans_to(r, inner_w));
-            row.push(Span::styled(" \u{2502}", theme::dim()));
-            lines.push(Line::from(row));
-        }
+    ]);
+    let mut lines = vec![
+        (Line::from(""), None),
+        (header, None),
+        (Line::from(""), None),
+    ];
+    let shortcut = |key: &str, hint: &'static str, action| {
+        let line = Line::from(vec![
+            Span::styled(format!("{key:<14}"), theme::accent()),
+            Span::styled(hint, theme::muted()),
+        ]);
+        (line, Some(action))
+    };
+    if app.model.is_empty() || app.model == "unconfigured" {
+        lines.push(shortcut(
+            "/login",
+            "Connect a provider",
+            HitAction::OpenLogin,
+        ));
+        return lines;
     }
-
-    lines.push(Line::from(Span::styled(
-        format!(
-            "\u{2570}{}\u{256f}",
-            "\u{2500}".repeat(box_w.saturating_sub(2))
-        ),
-        theme::dim(),
-    )));
+    lines.push((
+        Line::styled("What should we work on?", theme::bold(theme::text())),
+        None,
+    ));
+    lines.push((Line::from(""), None));
+    lines.push(shortcut("@file", "Include a file", HitAction::IncludeFile));
+    lines.push(shortcut(
+        "/plan <goal>",
+        "Investigate without editing",
+        HitAction::StartPlan,
+    ));
+    lines.push(shortcut(
+        "Ctrl+R",
+        "Resume a conversation",
+        HitAction::OpenSessionPicker,
+    ));
     lines
 }
 
@@ -613,6 +605,7 @@ fn thinking_lines(
 
 fn tool_header(app: &App, name: &str, summary: &str, state: ToolState) -> Line<'static> {
     let (dot, dot_style, summary_style) = match state {
+        ToolState::Stopped => ("■ stopped".into(), theme::muted(), theme::muted()),
         ToolState::Running => (
             spinner(app).to_string(),
             Style::default().fg(theme::RUNNING),
@@ -1048,7 +1041,9 @@ pub(crate) fn layout_composer(
 fn draw_route_picker(frame: &mut Frame, area: Rect, selected: usize, hits: &mut HitMap) {
     let choices = myriad_core::routing::CHOICES;
     let width = area.width.min(69);
-    let height = area.height.min(choices.len() as u16 + 2);
+    let narrow = width < 65 && area.height >= 10;
+    let detail_rows = if narrow { 2 } else { 0 };
+    let height = area.height.min(choices.len() as u16 + 2 + detail_rows);
     let rect = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
@@ -1067,6 +1062,24 @@ fn draw_route_picker(frame: &mut Frame, area: Rect, selected: usize, hits: &mut 
         .title_bottom(" ↑↓ choose · Enter apply · Esc cancel ");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
+    if narrow {
+        let desc = wrap_lines(
+            &[Line::from(Span::styled(
+                choices[selected].2,
+                theme::muted(),
+            ))],
+            inner.width.max(1) as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(desc),
+            Rect::new(
+                inner.x,
+                inner.bottom() - detail_rows,
+                inner.width,
+                detail_rows,
+            ),
+        );
+    }
     let start = (selected + 1).saturating_sub(inner.height as usize);
     for (idx, (_, label, desc)) in choices
         .iter()
@@ -1083,7 +1096,7 @@ fn draw_route_picker(frame: &mut Frame, area: Rect, selected: usize, hits: &mut 
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(format!("{mark} {label:<12}"), style),
-                Span::styled(*desc, theme::muted()),
+                Span::styled(if narrow { "" } else { *desc }, theme::muted()),
             ])),
             row,
         );
@@ -1137,6 +1150,25 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
         block = block.title_top(Line::from(Span::styled(ctx_label, ctx_style)).right_aligned());
     }
 
+    if hits.transcript_scroll > 0 {
+        let jump = if area.width >= 32 {
+            " ↓ Latest · Ctrl+End "
+        } else {
+            " ↓ Latest "
+        };
+        let w = (width_of(jump) as u16).min(area.width);
+        block = block
+            .title_bottom(Line::from(Span::styled(jump, theme::bold(theme::accent()))).centered());
+        hits.push(
+            Rect::new(
+                area.x + (area.width - w) / 2,
+                area.bottom().saturating_sub(1),
+                w,
+                1,
+            ),
+            HitAction::JumpLatest,
+        );
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1746,6 +1778,9 @@ fn draw_session_picker(
                         },
                     ),
                 ];
+                if app.has_draft(&s.id) {
+                    spans.push(Span::styled("  Draft", theme::accent()));
+                }
                 if let Some(workspace) = &s.workspace {
                     spans.push(Span::styled(format!("  {workspace}"), theme::dim()));
                 }
@@ -1979,8 +2014,22 @@ fn draw_message_actions(
     selected: usize,
     hits: &mut HitMap,
 ) {
-    let width = area.width.clamp(40, 62);
-    let height = area.height.clamp(8, 9);
+    let turn = app.visible_turn(turn_index);
+    let context = turn.map(|t| &t.context);
+    let mut options = vec![
+        ("Fork from this turn", "new independent session"),
+        ("Revert before this turn", "restore chat and files"),
+        ("Reuse prompt", "add original text to draft"),
+        ("Retry in fork", "edit text in a new chat, keep files"),
+    ];
+    if let Some((label, _)) = context.and_then(|c| c.suggestion.as_ref()) {
+        options.push((label.as_str(), "add suggestion to draft"));
+    }
+    let files = context.map_or(&[][..], |c| c.files.as_slice());
+    let width = area.width.min(68);
+    let base = 5 + options.len() as u16;
+    let file_rows = (files.len() as u16).min(area.height.saturating_sub(base));
+    let height = area.height.min(base + file_rows);
     let rect = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -2007,22 +2056,13 @@ fn draw_message_actions(
     let rows = Layout::vertical([
         Constraint::Length(1), // prompt preview
         Constraint::Length(1), // separator
-        Constraint::Min(2),    // 2 actions
-        Constraint::Length(1), // hints
+        Constraint::Length(options.len() as u16),
+        Constraint::Length(file_rows),
+        Constraint::Length(1),
     ])
     .split(inner);
 
-    let fallback_prompt = app
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::User { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .nth(turn_index)
-        .unwrap_or("");
-    let turn = app.turns.get(turn_index);
-    let preview = turn.map(|t| t.prompt.as_str()).unwrap_or(fallback_prompt);
+    let preview = app.user_prompts().nth(turn_index).unwrap_or("");
     let mut preview_spans = vec![
         Span::styled("\u{276f} ", theme::accent()),
         Span::styled(
@@ -2049,16 +2089,12 @@ fn draw_message_actions(
         rows[1],
     );
 
-    let options = [
-        (
-            "Fork from this turn",
-            "clone into a new independent session",
-        ),
-        (
-            "Revert before this turn",
-            "rewind chat & restore workspace files",
-        ),
-    ];
+    let operations = files
+        .iter()
+        .take(file_rows as usize)
+        .map(|file| Line::styled(truncate_str(file, rows[3].width as usize), theme::dim()))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(operations), rows[3]);
     let items: Vec<ListItem<'_>> = options
         .iter()
         .enumerate()
@@ -2096,7 +2132,7 @@ fn draw_message_actions(
 
     render_hint_row(
         frame,
-        rows[3],
+        rows[4],
         &[
             (
                 "\u{21b5} select",
@@ -2289,7 +2325,14 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     let mut x = area.x + 1;
 
     // Left pill: ORCH badge in /orch mode, or clickable Permission pill (Shift+Tab) in manual mode
-    if orch_on {
+    if app.mode == "free" {
+        let label = " FREE·RW ";
+        x += width_of(label) as u16;
+        spans.push(Span::styled(
+            label,
+            theme::pill(ratatui::style::Color::Black, theme::RUNNING),
+        ));
+    } else if orch_on {
         let orch_label = " ORCH ";
         let orch_w = width_of(orch_label) as u16;
         x += orch_w;
@@ -2399,13 +2442,6 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
             None,
         ));
     } else {
-        if app.scroll > 0 {
-            right_segments.push((
-                format!("\u{2191} {} lines \u{00b7} ", app.scroll),
-                theme::dim(),
-                None,
-            ));
-        }
         if let Some(budget) = app.token_budget {
             right_segments.push((
                 format!(
@@ -2432,11 +2468,24 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
             Some(HitAction::ToggleRail),
         ));
         right_segments.push((" \u{00b7} ".to_string(), theme::dim(), None));
-        right_segments.push((
-            "Tab agent".to_string(),
-            theme::dim(),
-            Some(HitAction::CycleAgent),
-        ));
+        if let Some(index) = app
+            .user_prompts()
+            .count()
+            .checked_sub(1)
+            .filter(|_| app.viewing_subagent.is_none() && !app.busy)
+        {
+            right_segments.push((
+                "F4 actions".to_string(),
+                theme::accent(),
+                Some(HitAction::OpenMessageActions(index)),
+            ));
+        } else {
+            right_segments.push((
+                "Tab agent".to_string(),
+                theme::dim(),
+                Some(HitAction::CycleAgent),
+            ));
+        }
         right_segments.push((" \u{00b7} ".to_string(), theme::dim(), None));
         right_segments.push((
             "F1 help".to_string(),
@@ -2478,7 +2527,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
 
 fn draw_help(frame: &mut Frame, area: Rect, hits: &mut HitMap) {
     let width = area.width.clamp(20, 72);
-    let height = area.height.clamp(8, 25);
+    let height = area.height.min(26);
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -2512,11 +2561,15 @@ fn draw_help(frame: &mut Frame, area: Rect, hits: &mut HitMap) {
             "switch agent (A/B) \u{00b7} Plan \u{2194} Execute",
         ),
         help_row("F3", "choose how to work on the next message"),
+        help_row("F4", "last turn · reuse, follow up, fork or revert"),
         help_row("ctrl+m", "switch model / orch Planner & Executor"),
         help_row("/login", "encrypted Vault login modal"),
         help_row("@file", "attach workspace file path"),
         help_row("\u{2191} / \u{2193}", "history \u{00b7} popup selection"),
-        help_row("wheel / pgup", "scroll transcript"),
+        help_row(
+            "wheel / pgup",
+            "scroll transcript · Ctrl+End to return to latest",
+        ),
         help_row("esc", "close popup \u{00b7} press twice to interrupt"),
         help_row(
             "ctrl+c (\u{00d7}2)",
@@ -2672,6 +2725,17 @@ mod tests {
     }
 
     #[test]
+    fn free_mode_shows_active_access_and_disables_workflow_switching() {
+        let mut app = App::new("/ws", "m");
+        app.mode = "free".into();
+        let text = buffer_text(&app, 90, 20);
+        assert!(text.contains("FREE·RW") && !text.contains("Auto ▾ F3"));
+        assert_eq!(app.handle_key(crate::UiKey::BackTab), None);
+        app.handle_key(crate::UiKey::F3);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
     fn workflow_picker_is_visible_on_narrow_terminals() {
         let mut app = App::new("/ws", "m");
         assert!(buffer_text(&app, 46, 18).contains("Auto ▾ F3"));
@@ -2680,6 +2744,26 @@ mod tests {
         assert!(screen.contains("Next message") && screen.contains("Compare"));
         app.handle_hit(HitAction::ChooseRoute(3));
         assert!(buffer_text(&app, 46, 18).contains("Next · Parallel"));
+    }
+
+    #[test]
+    fn welcome_actions_keep_draft_and_busy_hint_explains_enter() {
+        let mut app = App::new("/ws", "deepseek-chat");
+        let mut hits = HitMap::default();
+        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        terminal
+            .draw(|f| draw_with_hits(f, &app, &mut hits))
+            .unwrap();
+        assert!((0..20).any(|y| hits.hit(3, y) == Some(HitAction::StartPlan)));
+        app.input.insert("检查代码");
+        app.busy = true;
+        assert!(buffer_text(&app, 40, 20).contains("Enter interrupts"));
+        app.busy = false;
+        app.handle_hit(HitAction::StartPlan);
+        app.handle_hit(HitAction::StartPlan);
+        assert_eq!(app.input.text, "/plan 检查代码");
+        app.handle_hit(HitAction::IncludeFile);
+        assert_eq!(app.input.text, "/plan 检查代码 @");
     }
 
     #[test]
@@ -2735,12 +2819,75 @@ mod tests {
     }
 
     #[test]
+    fn reading_position_survives_streaming_and_can_resume_following() {
+        let mut app = App::new("/ws", "m");
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let mut hits = HitMap::default();
+        for n in 0..30 {
+            app.push_item(Item::User {
+                text: format!("line {n}"),
+            });
+        }
+        let mut render = |app: &mut App, hits: &mut HitMap| {
+            terminal
+                .draw(|frame| draw_with_hits(frame, app, hits))
+                .unwrap();
+            app.scroll = hits.transcript_scroll;
+        };
+        render(&mut app, &mut hits);
+        app.handle_key(crate::UiKey::PageUp);
+        render(&mut app, &mut hits);
+        // A viewport may start on the spacer between messages.
+        let first_row = (0..2).find(|&y| hits.hit(0, y).is_some()).unwrap();
+        let top = hits.hit(0, first_row);
+        let distance = app.scroll;
+        assert!(matches!(top, Some(HitAction::OpenMessageActions(_))));
+        app.push_item(Item::User { text: "new".into() });
+        render(&mut app, &mut hits);
+        assert_eq!(hits.hit(0, first_row), top);
+        assert!(app.scroll > distance);
+        assert!((0..20).any(|y| hits.hit(40, y) == Some(HitAction::JumpLatest)));
+        app.handle_key(crate::UiKey::CtrlEnd);
+        render(&mut app, &mut hits);
+        assert_eq!(app.scroll, 0);
+        assert!(!(0..20).any(|y| hits.hit(40, y) == Some(HitAction::JumpLatest)));
+    }
+
+    #[test]
+    fn click_expands_one_tool_only() {
+        let mut app = App::new("/ws", "m");
+        for idx in 0..2 {
+            app.push_item(Item::Tool {
+                id: idx.to_string(),
+                expanded: false,
+                name: "Read".into(),
+                summary: "Read(file)".into(),
+                state: ToolState::Ok,
+                preview: format!("preview-{idx}"),
+                diff: None,
+            });
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| draw_with_hits(frame, &app, &mut hits))
+            .unwrap();
+        assert_eq!(hits.hit(2, 1), Some(HitAction::ToggleTool(1)));
+        app.handle_hit(hits.hit(2, 1).unwrap());
+        let screen = buffer_text(&app, 80, 20);
+        assert!(screen.contains("preview-1") && !screen.contains("preview-0"));
+        app.handle_hit(HitAction::ToggleTool(1));
+        assert!(!buffer_text(&app, 80, 20).contains("preview-1"));
+    }
+
+    #[test]
     fn renders_streamed_items_and_tool_diffs() {
         let mut app = App::new("/ws", "m");
         app.push_item(Item::User {
             text: "fix the parser".into(),
         });
         app.push_item(Item::Tool {
+            expanded: false,
             id: "c1".into(),
             name: "Edit".into(),
             summary: "Edit(src/lib.rs) +1 \u{2212}1".into(),
@@ -2802,6 +2949,26 @@ mod tests {
         let text = buffer_text(&app, 80, 24);
         assert!(text.contains("/model"), "{text}");
         assert!(text.contains("/mode"), "{text}");
+    }
+
+    #[test]
+    fn routing_explanation_expands_on_demand() {
+        let mut app = App::new("/ws", "m");
+        app.ingest(crate::UiEvent::Turn(
+            myriad_core::stream::TurnEvent::Routing {
+                route: myriad_core::routing::RouteEvent {
+                    label: "Parallel".into(),
+                    phase: "Execute".into(),
+                    model: "m".into(),
+                    source: "Auto".into(),
+                    reason: "Independent tasks".into(),
+                },
+            },
+        ));
+        let compact = buffer_text(&app, 80, 20);
+        assert!(compact.contains("Why?") && !compact.contains("Independent tasks"));
+        app.handle_hit(HitAction::ToggleRoute(0));
+        assert!(buffer_text(&app, 80, 20).contains("Independent tasks"));
     }
 
     #[test]
@@ -3121,6 +3288,7 @@ mod tests {
                 index: 1,
                 prompt: "Refactor auth".into(),
                 timestamp_ms: 1000,
+                context: Default::default(),
                 files_changed: 2,
                 has_git_tree: true,
             }],
@@ -3163,6 +3331,7 @@ mod tests {
                 index: 1,
                 prompt: "inspect main.rs".into(),
                 timestamp_ms: 1000,
+                context: Default::default(),
                 files_changed: 0,
                 has_git_tree: true,
             }],

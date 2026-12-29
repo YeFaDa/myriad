@@ -41,6 +41,7 @@ export const api = {
 
   sessions: () => request('/api/sessions'),
   fork: (nodeId) => post('/api/session/fork', { node_id: nodeId }),
+  retryInFork: (before_node) => post('/api/session/fork-clone', { before_node }),
   forkClone: (nodeId = null, title = null) =>
     post('/api/session/fork-clone', { node_id: nodeId, title }),
   revertSession: (body = {}) => post('/api/session/revert', body),

@@ -69,6 +69,7 @@ pub fn run(mut app: App, mut client: Option<DaemonClient>, session: Session) -> 
             break Err(error);
         }
 
+        app.scroll = hits.transcript_scroll;
         iterations += 1;
         if iterations % POLL_EVERY == 0
             && let Some(daemon) = client.as_mut()
@@ -235,6 +236,7 @@ fn map_key(key: KeyEvent) -> Option<UiKey> {
         KeyCode::Up => UiKey::Up,
         KeyCode::Down => UiKey::Down,
         KeyCode::Home => UiKey::Home,
+        KeyCode::End if ctrl => UiKey::CtrlEnd,
         KeyCode::End => UiKey::End,
         KeyCode::Tab => UiKey::Tab,
         KeyCode::BackTab => UiKey::BackTab,
@@ -244,6 +246,7 @@ fn map_key(key: KeyEvent) -> Option<UiKey> {
         KeyCode::F(1) => UiKey::F1,
         KeyCode::F(2) => UiKey::F2,
         KeyCode::F(3) => UiKey::F3,
+        KeyCode::F(4) => UiKey::F4,
         _ => return None,
     })
 }
@@ -359,6 +362,14 @@ fn dispatch(
                 None => "/fork --current".into(),
             };
             if commands.try_send(SessionCommand::Line(cmd)).is_err() {
+                app.push_notice(NoticeLevel::Error, "session driver is gone");
+            }
+        }
+        Effect::RetryInFork(id) => {
+            if commands
+                .try_send(SessionCommand::Line(format!("/fork --before {id}")))
+                .is_err()
+            {
                 app.push_notice(NoticeLevel::Error, "session driver is gone");
             }
         }

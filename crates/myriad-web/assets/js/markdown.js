@@ -131,7 +131,7 @@ export function renderMarkdown(source) {
       const code = escapeHtml(body.join('\n'));
       const label = language ? escapeHtml(language) : 'text';
       out.push(
-        `<div class="code-block"><div class="code-head"><span>${label}</span><span>${body.length} lines</span></div><pre><code>${code}</code></pre></div>`,
+        `<div class="code-block"><div class="code-head"><span>${label}</span><span>${body.length} ${body.length === 1 ? 'line' : 'lines'}</span><button type="button" class="copy-code" aria-label="Copy code">Copy</button></div><pre><code>${code}</code></pre></div>`,
       );
       continue;
     }

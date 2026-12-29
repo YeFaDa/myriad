@@ -47,28 +47,16 @@
   <main class="center" id="center">
     <div class="canvas" id="canvas">
       <div class="canvas-inner" id="transcript" role="log" aria-live="off" aria-label="Conversation">
-        <div class="hero" id="hero">
-          <div class="hero-mark" id="hero-mark" aria-hidden="true"></div>
-          <h1>What should we build?</h1>
-          <p>Describe the task. Auto will plan and split the work when needed.</p>
-          <div class="chips">
-            <button type="button" class="chip" data-prompt="/plan Map this workspace and propose the three highest-leverage changes">/plan architecture review</button>
-            <button type="button" class="chip" data-prompt="/swarm Audit error handling across crates in parallel">/swarm parallel audit</button>
-            <button type="button" class="chip" data-prompt="Read Cargo.toml and explain the crate layering">Explain crate layering</button>
-          </div>
-          <div class="hero-offline" id="hero-offline" hidden>
-            <span>No provider is configured yet.</span>
-            <button type="button" class="btn small" id="btn-hero-vault">Add a key in the Vault</button>
-          </div>
-        </div>
       </div>
     </div>
 
+    <button type="button" id="jump-latest" hidden aria-label="Jump to latest message" title="Jump to latest (Ctrl+End)">↓</button>
     <div class="composer-wrap">
       <form class="composer" id="composer" autocomplete="off">
         <div class="slash-menu" id="slash-menu" hidden role="listbox"></div>
         <div class="menu" id="workflow-pop" role="dialog" aria-label="How to work" hidden>
           <div class="workflow-heading">Next message</div>
+          <div id="workflow-note" class="workflow-heading" hidden></div>
           <div id="workflow-list"></div>
           <div class="menu-rule"></div>
           <div class="workflow-heading">Session</div>
@@ -85,7 +73,8 @@
         </div>
         <div class="attach-strip" id="attach-strip" hidden aria-label="Attached images"></div>
         <input type="file" id="image-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
-        <textarea id="input" rows="1" placeholder="Ask Myriad — type / for commands" spellcheck="false"
+        <div id="interrupt-hint" role="status" hidden>Enter interrupts the current task and sends your message.</div>
+        <textarea aria-describedby="interrupt-hint" id="input" rows="1" placeholder="Ask Myriad — type / for commands" spellcheck="false"
                   role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="slash-menu"></textarea>
         <div class="composer-foot">
           <div class="composer-controls">
@@ -164,6 +153,7 @@
                   <i class="conic-glow"></i>
                 </div>
                 <dl class="ctx-rows">
+                  <div><dt>Session</dt><dd id="ctx-session"></dd></div>
                   <div><dt>Tokens</dt><dd id="ctx-used">0</dd></div>
                   <div><dt>Window</dt><dd id="ctx-limit">—</dd></div>
                   <div><dt>Model</dt><dd id="ctx-model">—</dd></div>

@@ -428,8 +428,8 @@ impl OrchSnapshot {
         });
         Self {
             configured: true,
-            orch_enabled: orchestrator.is_enabled(),
-            mode: orchestrator.mode().to_string(),
+            orch_enabled: orchestrator.is_enabled() && !orchestrator.is_free_mode(),
+            mode: orchestrator.mode_label(),
             planner: orchestrator.planner_slot().model.clone(),
             planner_provider: orchestrator.planner_slot().provider_name.clone(),
             planner_effort: orchestrator.planner_slot().reasoning_effort.clone(),

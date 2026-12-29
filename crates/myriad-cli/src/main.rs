@@ -386,16 +386,8 @@ fn resolve_model_slot(
     config.resolve_slot(Some(base_pcfg), catalog, resilience, raw)
 }
 
-fn orch_mode_label(orch: &Orchestrator) -> String {
-    if orch.is_free_mode() {
-        "free".into()
-    } else {
-        orch.mode().to_string()
-    }
-}
-
 fn orch_summary_label(orch: &Orchestrator) -> Option<String> {
-    orch.is_enabled().then(|| {
+    (orch.is_enabled() && !orch.is_free_mode()).then(|| {
         format!(
             "Plan: {} | Exec: {}",
             orch.planner_slot().display_label(),
@@ -670,7 +662,7 @@ impl Driver {
         match &self.session {
             Some((provider, _, _, orch)) => {
                 let _ = events.try_send(myriad_tui::UiEvent::Status {
-                    mode: Some(orch_mode_label(orch)),
+                    mode: Some(orch.mode_label()),
                     model: Some(orch.agent().model().to_string()),
                     effort: Some(orch.agent().reasoning_effort().map(str::to_string)),
                     provider: Some(provider.clone()),
@@ -1240,12 +1232,23 @@ impl Driver {
             };
             match target_node.and_then(|node| {
                 let (_, _, _, orch) = self.session.as_ref().expect("checked");
-                self.store
-                    .fork_clone(orch.agent().session(), node.as_deref(), None)
+                let source = orch.agent().session();
+                if let Some(id) = arg.strip_prefix("--before ") {
+                    self.store
+                        .fork_before_turn(source, id.trim())
+                        .map(|(tree, prompt)| (tree, Some(prompt)))
+                } else {
+                    self.store
+                        .fork_clone(source, node.as_deref(), None)
+                        .map(|tree| (tree, None))
+                }
             }) {
-                Ok(forked) => {
+                Ok((forked, prompt)) => {
                     let fid = forked.id().to_string();
                     self.load_session(forked, events);
+                    if let Some(prompt) = prompt {
+                        send_ui_reliable(events, myriad_tui::UiEvent::PrefillInput(prompt));
+                    }
                     notice(
                         events,
                         myriad_tui::NoticeLevel::Info,
@@ -2588,7 +2591,7 @@ fn status(events: &UiEventSender, orch: &Orchestrator, busy: bool) {
     send_ui_reliable(
         events,
         myriad_tui::UiEvent::Status {
-            mode: Some(orch_mode_label(orch)),
+            mode: Some(orch.mode_label()),
             model: Some(orch.agent().model().to_string()),
             effort: Some(orch.agent().reasoning_effort().map(str::to_string)),
             provider: None,
@@ -2793,7 +2796,7 @@ async fn cmd_tui(
                 .unwrap_or_default();
             app.provider = provider.clone();
             app.effort = orch.agent().reasoning_effort().map(str::to_string);
-            app.mode = orch_mode_label(orch);
+            app.mode = orch.mode_label();
             app.orch_summary = orch_summary_label(orch);
             app.orch_planner = orch.planner_slot().model.clone();
             app.orch_planner_effort = orch.planner_slot().reasoning_effort.clone();

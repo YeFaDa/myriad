@@ -594,6 +594,15 @@ impl Orchestrator {
         self.mode
     }
 
+    /// The UI reflects the active tool policy even when role slots are configured.
+    pub fn mode_label(&self) -> String {
+        if self.is_free_mode() {
+            "free".into()
+        } else {
+            self.mode().to_string()
+        }
+    }
+
     pub fn guardrails(&self) -> &Guardrails {
         &self.guardrails
     }

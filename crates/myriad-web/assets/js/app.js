@@ -180,9 +180,9 @@ const state = {
 };
 
 const HERO_CHIPS = [
-  ['/plan Map this workspace and propose the three highest-leverage changes', '/plan architecture review'],
-  ['/swarm Audit error handling across crates in parallel', '/swarm parallel audit'],
-  ['Read Cargo.toml and explain the crate layering', 'Explain crate layering'],
+  ['Explain what this project does, where it starts, and how its main parts fit together.', 'Explain this project'],
+  ['Review my current changes for bugs and missing tests. Report findings without editing files.', 'Review my changes'],
+  ['Trace the cause of this problem and suggest a fix. Here is what happened: ', 'Debug a problem'],
 ];
 
 /** Fresh empty-state hero (chips re-wired on every rebuild). */
@@ -198,16 +198,18 @@ function buildHero() {
   ]);
   return h('div', { class: 'hero', id: 'hero' }, [
     h('div', { class: 'hero-mark', html: ICON.grid }),
-    h('h1', { text: 'What should we build?' }),
+    h('h1', { text: 'What should we work on?' }),
     h('p', {
-      text: 'Plan \u2194 Execute orchestrator, parallel swarm workers in isolated worktrees, branchable sessions.',
+      text: 'Start with a task or choose an example to edit.',
     }),
     h('div', { class: 'chips' }, HERO_CHIPS.map(([prompt, label]) =>
       h('button', {
         class: 'chip',
         type: 'button',
         text: label,
+        title: prompt,
         onclick: () => {
+          if (input.value) return;
           input.value = prompt;
           autosize();
           input.focus();
@@ -222,6 +224,8 @@ function showHero() {
   $('#transcript').replaceChildren(buildHero());
   const offline = $('#hero-offline');
   if (offline) offline.hidden = Boolean(state.status?.configured);
+  updateComposer();
+  scrollToBottom();
 }
 
 // ---------------------------------------------------------------- utilities
@@ -875,6 +879,9 @@ function renderTitlebar() {
   }
   const pct = $('#ctx-pct');
   if (pct) pct.textContent = ctxLimit > 0 ? `${Math.round(ctxP * 100)}%` : '—';
+  const session = $('#ctx-session');
+  session.textContent = state.sessions?.title || state.sessions?.session_id || 'New chat';
+  session.title = session.textContent;
   const usedEl = $('#ctx-used');
   if (usedEl) usedEl.textContent = formatCount(ctxUsed);
   const limitEl = $('#ctx-limit');
@@ -895,12 +902,12 @@ function renderTitlebar() {
     modelEl.title = label || 'none';
   }
 
-  $('#btn-send').hidden = false;
+  updateComposer();
   $('#btn-stop').hidden = !(state.busy || status?.busy);
   const inputEl = $('#input');
   if (inputEl && !inputEl.disabled) {
     inputEl.placeholder = (state.busy || status?.busy)
-      ? 'Type to interrupt & steer immediately…'
+      ? 'Send a message to interrupt the current task…'
       : 'Ask Myriad — type / for commands';
   }
 
@@ -1445,7 +1452,7 @@ let sessionsSig = null;
 
 function buildSessionRow(s, activeId) {
   const isActive = s.id === activeId;
-  const age = formatAge(s.updated_at_ms);
+  const age = drafts.has(s.id) ? 'Draft' : formatAge(s.updated_at_ms);
   const label = s.title || s.id;
   const tip = [label, `${s.message_count} msg`, age].filter(Boolean).join(' · ');
   return h(
@@ -1547,11 +1554,13 @@ function renderSessions() {
     active_project_id: activeProjectId = null,
   } = state.sessions;
   const collapsed = [...state.collapsedProjects].sort();
+  const draftIds = [...drafts.keys()].sort();
   const sig = JSON.stringify([
     Boolean(configured),
     activeId || '',
     activeProjectId || '',
     collapsed,
+    draftIds,
     standalone.map((s) => [s.id, s.title || '', s.message_count || 0, s.updated_at_ms || 0]),
     projects.map((p) => [
       p.id,
@@ -2620,26 +2629,65 @@ function stickToBottom() {
   return canvas.scrollHeight - canvas.scrollTop - canvas.clientHeight < 48;
 }
 
+const jumpLatest = $('#jump-latest');
 let pinned = true;
 
+function syncFollow(follow) {
+  pinned = follow;
+  jumpLatest.hidden = follow;
+}
+
 function scrollToBottom() {
-  pinned = true;
+  syncFollow(true);
   canvas.scrollTop = canvas.scrollHeight;
 }
 
 function pinToBottom() {
   if (pinned) scrollToBottom();
+  else if (stickToBottom()) syncFollow(true);
 }
 
-canvas.addEventListener(
-  'scroll',
-  () => {
-    pinned = stickToBottom();
-  },
-  { passive: true },
-);
+canvas.addEventListener('scroll', () => syncFollow(stickToBottom()), { passive: true });
+jumpLatest.addEventListener('click', scrollToBottom);
+document.addEventListener('keydown', event => {
+  if (event.ctrlKey && event.key === 'End' && !pinned &&
+      !event.target.closest('input, textarea, [contenteditable], [role="dialog"]')) {
+    event.preventDefault();
+    scrollToBottom();
+  }
+});
+new ResizeObserver(pinToBottom).observe($('#transcript'));
 
-new ResizeObserver(() => pinToBottom()).observe($('#transcript'));
+// Keep the clicked disclosure under the pointer when its content grows.
+canvas.addEventListener('click', event => {
+  if (event.target.closest('summary, .tool-head')) {
+    pinned = false;
+    requestAnimationFrame(() => syncFollow(stickToBottom()));
+  }
+});
+
+const answerSources = new WeakMap();
+
+async function copyText(button, text) {
+  if (!text || button.disabled) return;
+  const label = button.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = 'Copied';
+    button.disabled = true;
+    setTimeout(() => {
+      button.disabled = false;
+      button.textContent = label;
+    }, 1300);
+  } catch {
+    toast('Clipboard unavailable. Select the text to copy it manually.', 'error');
+  }
+}
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('.copy-code');
+  if (button) copyText(button, button.closest('.code-block').querySelector('pre code').textContent);
+});
 
 function appendUserMessage(text, images = []) {
   $('#hero')?.remove();
@@ -2662,11 +2710,36 @@ function appendUserMessage(text, images = []) {
   return msgEl;
 }
 
-function attachRevertButton(msgEl, nodeId) {
-  if (!msgEl || !nodeId || $('.msg-actions', msgEl)) return;
+// Reusing a prompt is a local edit. Never replace unsent work or submit it.
+function stagePrompt(text) {
+  if (!text) return;
+  input.value = input.value ? input.value + '\n\n' + text : text;
+  input.setSelectionRange(input.value.length, input.value.length);
+  hideSlashMenu();
+  autosize();
+  input.focus();
+  input.scrollTop = input.scrollHeight;
+}
+
+function attachPromptActions(msgEl, nodeId) {
+  if (!msgEl) return;
+  const existing = $('.msg-actions', msgEl);
+  if (existing && (!nodeId || $('.danger', existing))) return;
+  existing?.remove();
+  const prompt = $('.bubble', msgEl)?.textContent;
   msgEl.append(
     h('div', { class: 'msg-actions' }, [
-      h('button', {
+      prompt && h('button', {
+        class: 'msg-act-btn reuse', type: 'button', text: 'Reuse',
+        title: 'Add the original text to your draft',
+        onclick: () => stagePrompt(prompt),
+      }),
+      nodeId && prompt && h('button', {
+        class: 'msg-act-btn retry', type: 'button', text: 'Retry in fork',
+        title: 'Edit this text in a new chat before this turn. Workspace files stay as they are.',
+        onclick: () => retryInFork(nodeId),
+      }),
+      nodeId && h('button', {
         class: 'msg-act-btn danger',
         type: 'button',
         title: 'Revert conversation and workspace files back before this turn',
@@ -2677,21 +2750,62 @@ function attachRevertButton(msgEl, nodeId) {
   );
 }
 
-function attachForkButton(turnEl, targetNodeId) {
-  if (!turnEl || !targetNodeId || $('.turn-actions', turnEl)) return;
-  const actions = h('div', { class: 'turn-actions' }, [
-    h('button', {
-      class: 'msg-act-btn',
-      type: 'button',
-      title: 'Fork from this answer into a new independent session',
-      text: 'Fork',
+function attachAnswerActions(turnEl, meta) {
+  const targetNodeId = meta?.reply_node_id;
+  // Scope Copy/Fork to the last top-level answer, excluding child logs and tool output.
+  const answer = $$(':scope > .turn-block.md', turnEl).at(-1);
+  const raw = answerSources.get(answer);
+  const hasAnswer = Boolean(raw?.trim());
+  const context = meta?.context;
+  if (!hasAnswer && !context?.files?.length && !context?.suggestion) return;
+  let actions = $(':scope > .turn-actions', turnEl);
+  if (!actions) {
+    if (hasAnswer) {
+      actions = h('div', { class: 'turn-actions' }, [
+        h('button', {
+          type: 'button', class: 'msg-act-btn copy-answer', text: 'Copy',
+          title: 'Copy reply as Markdown',
+          onclick: event => copyText(event.currentTarget, raw),
+        }),
+      ]);
+      answer.after(actions);
+      const details = actions.nextElementSibling;
+      if (details?.classList.contains('reply-details')) actions.append(details);
+    } else {
+      actions = h('div', { class: 'turn-actions' });
+      const details = $(':scope > .reply-details', turnEl);
+      turnEl.append(actions);
+      if (details) actions.append(details);
+    }
+  }
+  if (hasAnswer && targetNodeId && !$('.fork-answer', actions)) {
+    const fork = h('button', {
+      class: 'msg-act-btn fork-answer', type: 'button', text: 'Fork',
+      title: 'Start a separate session from this answer',
       onclick: () => forkCloneSession(targetNodeId),
-    }),
-  ]);
-  // Fork belongs to a top-level model answer, never nested child text or tool output.
-  const answers = $$(':scope > .turn-block.md', turnEl).filter((el) => el.textContent.trim());
-  const anchor = answers[answers.length - 1];
-  if (anchor) anchor.insertAdjacentElement('afterend', actions);
+    });
+    actions.insertBefore(fork, $('.reply-details', actions));
+  }
+  if (!context || actions.dataset.context) return;
+  actions.dataset.context = 'true';
+  if (context.files?.length) {
+    let details = $('.reply-details', actions);
+    if (!details) {
+      details = answerDetails([]);
+      actions.append(details);
+    }
+    details.append(h('div', { class: 'turn-files' }, [
+      h('strong', { text: 'Recent file operations' }),
+      ...context.files.map(file => h('code', { text: file })),
+    ]));
+  }
+  if (context.suggestion) {
+    const [label, prompt] = context.suggestion;
+    actions.insertBefore(h('button', {
+      type: 'button', class: 'msg-act-btn suggest', text: label,
+      title: prompt, onclick: () => stagePrompt(prompt),
+    }), $('.reply-details', actions));
+  }
 }
 
 function createTurn() {
@@ -2813,6 +2927,7 @@ function finalizeStreamingText(turn) {
   }
   turn.text.dirty = false;
   flushMarkdown(turn.text, true);
+  answerSources.set(turn.text.el, turn.text.raw);
   turn.text = null;
 }
 
@@ -2972,7 +3087,7 @@ function appendToolRow(parent, entry) {
   let group = parent.lastElementChild;
   if (!group?.classList.contains('activity')) {
     group = h('details', { class: 'activity' }, [h('summary'), h('div', {class:'activity-list'})]);
-    group.counts = { total: 0, running: 0, failed: 0 };
+    group.counts = { total: 0, running: 0, failed: 0, stopped: 0 };
     parent.append(group);
   }
   entry.group = group;
@@ -2984,15 +3099,14 @@ function appendToolRow(parent, entry) {
 function updateActivity(entry) {
   if (!entry.group) return;
   const { counts, firstElementChild: header } = entry.group;
-  if (entry.previousState === 'running') counts.running--;
-  if (entry.previousState === 'error') counts.failed--;
-  entry.previousState = entry.card.dataset.state;
-  if (entry.previousState === 'running') counts.running++;
-  if (entry.previousState === 'error') counts.failed++;
+  const key = entry.card.dataset.state === 'error' ? 'failed' : entry.card.dataset.state;
+  if (entry.counted) counts[entry.counted]--;
+  entry.counted = key === 'ok' ? null : key;
+  if (entry.counted) counts[entry.counted]++;
   const label = counts.running ? 'Running ' + counts.running + ' of ' + counts.total :
     counts.total === 1 ? '1 tool call' : counts.total + ' tool calls';
   header.classList.toggle('failed', counts.failed > 0);
-  header.replaceChildren(h('span', { text: label + (counts.failed ? ' · ' + counts.failed + ' failed' : '') }),
+  header.replaceChildren(h('span', { text: label + (counts.failed ? ' · ' + counts.failed + ' failed' : '') + (counts.stopped ? ' · ' + counts.stopped + ' stopped' : '') }),
     h('span', { class: 'activity-hint', text: entry.summary.textContent }));
 }
 
@@ -3091,6 +3205,7 @@ function appendSubagentEvent(turn, event) {
     sub = childGroup(event, [], true);
     turn.el.append(sub.details);
   }
+  if (turn !== sub) (turn.children ??= new Set()).add(sub);
   handleTurnEvent(sub, event.event || {});
   pinToBottom();
 }
@@ -3120,20 +3235,32 @@ function appendPlanCard(turn, event, readonly = false) {
   if (turn.el) pinToBottom();
 }
 
-function appendTurnError(turn, message) {
+function stopRendering(turn, seen = new Set()) {
+  if (!turn || seen.has(turn)) return;
+  seen.add(turn);
   clearTurnPending(turn);
   finalizeStreamingText(turn);
-  finalizeThinkingBlock(turn.thinking);
+  for (const block of turn.thinkings || []) finalizeThinkingBlock(block);
+  for (const entry of turn.tools.values()) {
+    if (entry.card.dataset.state !== 'running') continue;
+    entry.card.dataset.state = 'stopped';
+    entry.meta.textContent = 'Stopped';
+    updateActivity(entry);
+  }
+  for (const child of turn.children || []) stopRendering(child, seen);
+}
+
+function appendTurnError(turn, message) {
+  turn.ended = true;
+  stopRendering(turn);
   turn.el.querySelectorAll('.caret-blink').forEach((el) => el.classList.remove('caret-blink'));
   turn.el.append(h('div', { class: 'msg error' }, [h('div', { class: 'bubble', text: message })]));
   pinToBottom();
 }
 
 function finalizeTurn(turn, event) {
-  clearTurnPending(turn);
-  for (const b of turn.thinkings || []) finalizeThinkingBlock(b);
-  finalizeThinkingBlock(turn.thinking);
-  finalizeStreamingText(turn);
+  turn.ended = true;
+  stopRendering(turn);
   turn.el.querySelectorAll('.caret-blink').forEach((el) => el.classList.remove('caret-blink'));
   const usage = turn.usage;
   const reasoningTokens = Number(usage?.reasoning_tokens || 0);
@@ -3171,6 +3298,7 @@ function finalizeTurn(turn, event) {
     }
   }
   turn.el.append(answerDetails(foot));
+  if (!turn.nested) attachAnswerActions(turn.el);
   pinToBottom();
   if (turn.nested) {
     if (event.model) updateChildLabel(turn, event);
@@ -3200,16 +3328,15 @@ function renderTranscript(items) {
   let turn = null;
   for (const item of items) {
     if (item.type === 'user' || item.type === 'notification') {
-      if (turn && currentTurnMeta) {
-        attachForkButton(turn, currentTurnMeta.reply_node_id);
+      if (turn) {
+        attachAnswerActions(turn, currentTurnMeta);
       }
       turn = null;
-      currentTurnMeta = turns[userTurnIdx] || null;
-      userTurnIdx += 1;
       const notice = item.type === 'notification';
+      currentTurnMeta = notice ? null : turns[userTurnIdx++] || null;
       const msgEl = h('div', { class: notice ? 'msg notice' : 'msg user' }, [h('div', { class: 'bubble', text: item.text })]);
-      if (!notice && currentTurnMeta?.node_id) {
-        attachRevertButton(msgEl, currentTurnMeta.node_id);
+      if (!notice) {
+        attachPromptActions(msgEl, currentTurnMeta?.node_id);
       }
       nodes.push(msgEl);
       continue;
@@ -3239,7 +3366,9 @@ function renderTranscript(items) {
         turn.append(details);
       }
     } else if (item.type === 'assistant') {
-      turn.append(h('div', { class: 'turn-block md', html: renderMarkdown(item.text) }));
+      const reply = h('div', { class: 'turn-block md', html: renderMarkdown(item.text) });
+      answerSources.set(reply, item.text);
+      turn.append(reply);
     } else if (item.type === 'turn_footer') {
       turn.append(answerDetails([h('span', { class: 'meta', text: item.text })]));
     } else if (item.type === 'subagent') {
@@ -3268,8 +3397,8 @@ function renderTranscript(items) {
       }
     }
   }
-  if (turn && currentTurnMeta) {
-    attachForkButton(turn, currentTurnMeta.reply_node_id);
+  if (turn) {
+    attachAnswerActions(turn, currentTurnMeta);
   }
   $('#transcript').replaceChildren(...nodes);
   scrollToBottom();
@@ -3428,7 +3557,7 @@ async function sendMessage(text, images = []) {
       state.abortController = null;
     }
     if (state.activeTurn) {
-      finalizeStreamingText(state.activeTurn);
+      stopRendering(state.activeTurn);
       state.activeTurn.el.querySelectorAll('.caret-blink').forEach((el) => el.classList.remove('caret-blink'));
       state.activeTurn = null;
     }
@@ -3438,8 +3567,8 @@ async function sendMessage(text, images = []) {
   const controller = new AbortController();
   state.abortController = controller;
   renderTitlebar();
-  $('#btn-send').disabled = false;
   const msgEl = appendUserMessage(text.replace(/^\/route\s+\S+\s+/, ''), images);
+  attachPromptActions(msgEl);
   const turn = createTurn();
   state.activeTurn = turn;
   if (interrupt) toast('Interrupting the active turn and inserting your message…', 'info');
@@ -3454,7 +3583,11 @@ async function sendMessage(text, images = []) {
       interrupt,
       images,
     );
+    if (epoch === state.turnEpoch && !turn.ended) {
+      appendTurnError(turn, 'The stream ended before completion. The reply may be incomplete.');
+    }
   } catch (error) {
+    if (epoch === state.turnEpoch && error?.name === 'AbortError') stopRendering(turn);
     if (epoch === state.turnEpoch && error?.name !== 'AbortError') {
       appendTurnError(turn, error.message || String(error));
       toast(error.message || String(error), 'error');
@@ -3473,8 +3606,8 @@ async function sendMessage(text, images = []) {
     if (epoch !== state.turnEpoch) return;
     const latestTurn = (state.sessions.turns || []).at(-1);
     if (latestTurn?.node_id && latestTurn.node_id !== previousNode) {
-      attachRevertButton(msgEl, latestTurn.node_id);
-      attachForkButton(turn.el, latestTurn.reply_node_id);
+      attachPromptActions(msgEl, latestTurn.node_id);
+      attachAnswerActions(turn.el, latestTurn);
     }
     if (state.tab === 'context') refreshOptimize();
     renderTitlebar();
@@ -3514,7 +3647,23 @@ const input = $('#input');
 const slashMenu = $('#slash-menu');
 let composing = false;
 
+function updateComposer() {
+  const text = input.value.trim();
+  const busy = state.busy || state.status?.busy;
+  const hasContent = Boolean(text || state.attachments.length);
+  const interrupts = busy && hasContent && (!text.startsWith('/') || text.startsWith('/route '));
+  const send = $('#btn-send');
+  send.hidden = Boolean(busy && !hasContent);
+  send.disabled = !hasContent;
+  send.title = interrupts ? 'Interrupt and send (Enter)' : 'Send (Enter)';
+  send.setAttribute('aria-label', send.title);
+  $('#interrupt-hint').hidden = !interrupts;
+  const chips = $('#hero .chips');
+  if (chips) chips.hidden = Boolean(input.value);
+}
+
 function autosize() {
+  updateComposer();
   input.style.height = 'auto';
   input.style.height = `${Math.min(input.scrollHeight, 200)}px`;
 }
@@ -3547,8 +3696,13 @@ function selectRoute(key) {
     row.disabled = locked;
     row.setAttribute('aria-pressed', String(!locked && row.dataset.key === chosen?.key));
   }
-  $('#btn-orch').disabled = readOnly || state.busy;
-  for (const row of $$('#mode-seg button')) row.disabled = state.busy;
+  const busy = state.busy || Boolean(state.status?.busy);
+  $('#btn-orch').disabled = locked || busy;
+  for (const row of $$('#mode-seg button')) row.disabled = freeMode || busy;
+  const note = $('#workflow-note');
+  note.hidden = !locked;
+  note.textContent = freeMode ? 'Free mode controls the workflow. Use /free off in the terminal to change it.'
+    : 'Read-only access is active. Choose Edit to enable workflows.';
 }
 
 function closeWorkflow() {
@@ -3600,14 +3754,14 @@ function appendRoute(turn, route) {
   const changed = turn.lastRoute && turn.lastRoute.label !== route.label;
   trail.append(h('div', { class: 'route-entry' }, [
     h('strong', { text: route.phase + ' · ' + route.label }),
-    h('span', { text: route.model + ' · ' + route.reason }),
+    h('span', { text: [route.source, route.model, route.reason].filter(Boolean).join(' · ') }),
   ]));
   const count = trail.childElementCount - 1;
   trail.firstElementChild.replaceChildren(
     h('span', { class: 'route-source', text: route.source }),
     h('strong', { text: route.label }),
     h('span', { class: 'route-phase', text: route.phase }),
-    ...(count > 1 ? [h('span', {text: '· ' + count + ' steps'})] : []),
+    h('span', { class: 'route-why', text: count > 1 ? 'Why? · ' + count + ' steps' : 'Why?' }),
   );
   if (changed) {
     // Also leave a short marker at the precise point where delegation changed.
@@ -3673,6 +3827,7 @@ function applySlash(entry) {
 }
 
 function renderAttachStrip() {
+  updateComposer();
   const strip = $('#attach-strip');
   if (!strip) return;
   if (!state.attachments.length) {
@@ -3700,10 +3855,13 @@ function renderAttachStrip() {
   );
 }
 
+const pendingImages = new WeakMap();
+
 function addImageFiles(fileList) {
+  const target = state.attachments;
   const allowed = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
   for (const file of Array.from(fileList || [])) {
-    if (state.attachments.length >= 4) {
+    if (target.length + (pendingImages.get(target) || 0) >= 4) {
       toast('At most 4 images per message', 'info');
       break;
     }
@@ -3716,23 +3874,27 @@ function addImageFiles(fileList) {
       continue;
     }
     const reader = new FileReader();
+    pendingImages.set(target, (pendingImages.get(target) || 0) + 1);
+    reader.onloadend = () => pendingImages.set(target, pendingImages.get(target) - 1);
+    reader.onerror = () => toast('Unable to read image', 'error');
     reader.onload = () => {
       const dataUrl = String(reader.result || '');
       const comma = dataUrl.indexOf(',');
       if (comma === -1) return;
-      state.attachments.push({
+      target.push({
         media_type: file.type,
         data: dataUrl.slice(comma + 1),
         name: file.name || 'image',
         previewUrl: dataUrl,
       });
-      renderAttachStrip();
+      if (target === state.attachments) renderAttachStrip();
     };
     reader.readAsDataURL(file);
   }
 }
 
 async function submit() {
+  if (pendingImages.get(state.attachments)) return toast('Still loading images…', 'info');
   const text = input.value.trim();
   const images = state.attachments.slice();
   if (!text && !images.length) return;
@@ -3827,9 +3989,30 @@ async function workerAction(id, action, body = {}) {
   renderInspector();
 }
 
+// Only inactive conversations live here. Keep attachments in this tab, off disk.
+const drafts = new Map();
+
+function switchDraft(previous, id) {
+  if (input.value || routeOverride || state.attachments.length || pendingImages.get(state.attachments)) {
+    drafts.set(previous, {
+      text: input.value, start: input.selectionStart, end: input.selectionEnd,
+      images: state.attachments, route: routeOverride,
+    });
+  }
+  const saved = drafts.get(id);
+  drafts.delete(id);
+  input.value = saved?.text || '';
+  input.setSelectionRange(saved?.start || 0, saved?.end || 0);
+  state.attachments = saved?.images || [];
+  selectRoute(saved?.route || '');
+  hideSlashMenu();
+  renderAttachStrip();
+  autosize();
+}
+
 function noteSession(id) {
   if (!id || state.hydratedSessionId === id) return false;
-  if (state.hydratedSessionId && routeChoices.length) selectRoute('');
+  if (state.hydratedSessionId) switchDraft(state.hydratedSessionId, id);
   state.hydratedSessionId = id;
   state.daemonSeq = -1;
   state.remoteTurn = null;
@@ -3908,7 +4091,7 @@ async function resumeSession(sessionId) {
   try {
     const data = await api.sessionResume(sessionId);
     await applySessionState(data, { resetSwarm: true, hydrate: true });
-    toast(`Resumed: ${data.title || sessionId}`, 'ok');
+    if (window.matchMedia('(pointer: fine)').matches) input.focus();
   } catch (error) {
     reportError(error);
   }
@@ -3944,6 +4127,7 @@ async function deleteSession(sessionId) {
     if (data.session_id && data.session_id !== state.hydratedSessionId) {
       await refreshSessions();
     }
+    drafts.delete(sessionId);
     await refreshStatus();
     renderSessions();
     toast('Session deleted', 'ok');
@@ -3980,6 +4164,19 @@ async function continueSubagent(id) {
   }
 }
 
+async function retryInFork(nodeId) {
+  if (state.busy || state.status?.busy) return toast('Wait for this task to finish', 'info');
+  try {
+    const data = await api.retryInFork(nodeId);
+    await applySessionState(data, { resetSwarm: true, refreshInspectorNow: true });
+    if (state.hydratedSessionId !== data.session_id) return;
+    stagePrompt(data.prefill_prompt);
+    toast('New chat ready. Review the text and reattach any images before sending.', 'ok');
+  } catch (error) {
+    reportError(error);
+  }
+}
+
 async function forkCloneSession(nodeId = null) {
   try {
     const data = await api.forkClone(nodeId);
@@ -3994,7 +4191,7 @@ async function revertToTurn(body = { steps: 1 }) {
   try {
     const data = await api.revertSession(body);
     await applySessionState(data, { hydrate: false, refreshInspectorNow: true });
-    if (data.prefill_prompt) {
+    if (data.prefill_prompt && !input.value && !state.attachments.length) {
       input.value = data.prefill_prompt;
       autosize();
       input.focus();
@@ -4398,7 +4595,6 @@ function wire() {
     const index = rows.indexOf(document.activeElement);
     rows[(index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length].focus();
   });
-  $('#hero-mark').innerHTML = ICON.grid;
   $('#btn-orch').addEventListener('click', toggleOrch);
   $('#btn-agent').addEventListener('click', openAgentPicker);
   $('#btn-vault-provider')?.addEventListener('click', openVaultProviderPicker);
