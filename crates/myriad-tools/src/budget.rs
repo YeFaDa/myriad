@@ -93,6 +93,10 @@ impl Budget {
         }
     }
 
+    pub fn available_workers(&self) -> usize {
+        self.workers.available_permits()
+    }
+
     pub fn worker(&self) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
         self.workers
             .clone()

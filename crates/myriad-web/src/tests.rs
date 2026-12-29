@@ -250,7 +250,13 @@ async fn streams_turn_events_over_sse() {
     );
     let state = state(dir.path(), Some(orchestrator));
 
-    let payload = serde_json::to_vec(&json!({ "message": "read a.txt" })).unwrap();
+    let (status, _, choices) = dispatch("GET", "/api/routes", &[], &state).await;
+    assert_eq!(status, "200 OK");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&choices).unwrap()["choices"],
+        json!(myriad_core::routing::CHOICES)
+    );
+    let payload = serde_json::to_vec(&json!({ "message": "/route solo read a.txt" })).unwrap();
     let (status, content_type, body) = dispatch("POST", "/api/chat/stream", &payload, &state).await;
     assert_eq!(status, "200 OK");
     assert_eq!(content_type, "text/event-stream");
@@ -258,6 +264,7 @@ async fn streams_turn_events_over_sse() {
     assert!(text.ends_with("\n\n"), "stream must end with a frame break");
 
     let events = parse_sse(&text);
+    assert_eq!(events[1]["route"]["source"], "Manual");
     let kinds: Vec<&str> = events
         .iter()
         .map(|event| event["type"].as_str().unwrap())
@@ -266,6 +273,7 @@ async fn streams_turn_events_over_sse() {
         kinds,
         vec![
             "mode",
+            "routing",
             "usage",
             "tool_started",
             "tool_finished",
@@ -276,17 +284,19 @@ async fn streams_turn_events_over_sse() {
         ],
         "{events:?}"
     );
+    assert_eq!(events[1]["route"]["label"], "Solo");
+    assert_eq!(events[1]["route"]["phase"], "Execute");
     assert_eq!(events[0]["mode"], "execute");
-    assert_eq!(events[1]["type"], "usage");
-    assert_eq!(events[1]["input_tokens"], 0);
-    assert_eq!(events[2]["name"], "Read");
-    assert_eq!(events[2]["summary"], "Read(a.txt)");
-    assert_eq!(events[3]["is_error"], false);
-    assert!(events[3]["preview"].as_str().unwrap().contains("hello"));
-    assert_eq!(events[4]["text"], "done");
-    assert_eq!(events[5]["input_tokens"], 7);
-    assert_eq!(events[6]["mode"], "execute");
-    assert_eq!(events[7]["stop_reason"], "end_turn");
+    assert_eq!(events[2]["type"], "usage");
+    assert_eq!(events[2]["input_tokens"], 0);
+    assert_eq!(events[3]["name"], "Read");
+    assert_eq!(events[3]["summary"], "Read(a.txt)");
+    assert_eq!(events[4]["is_error"], false);
+    assert!(events[4]["preview"].as_str().unwrap().contains("hello"));
+    assert_eq!(events[5]["text"], "done");
+    assert_eq!(events[6]["input_tokens"], 7);
+    assert_eq!(events[7]["mode"], "execute");
+    assert_eq!(events[8]["stop_reason"], "end_turn");
 }
 
 #[tokio::test]

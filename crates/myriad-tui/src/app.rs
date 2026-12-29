@@ -136,6 +136,7 @@ fn history_items(items: Vec<TranscriptItem>) -> Vec<Item> {
 
 /// Slash commands offered by the composer palette.
 pub const COMMANDS: &[(&str, &str)] = &[
+    ("/route", "choose how to work on the next message (F3)"),
     ("/resume", "browse and switch saved sessions (Ctrl+R)"),
     ("/new", "start a fresh session"),
     (
@@ -371,6 +372,7 @@ pub enum UiKey {
     CtrlW,
     F1,
     F2,
+    F3,
 }
 
 /// Side effects requested by the UI.
@@ -695,6 +697,8 @@ pub enum ScrollZone {
 /// Interactive click targets recorded during TUI rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitAction {
+    PickRoute,
+    ChooseRoute(usize),
     ToggleMode,
     CycleAgent,
     OpenModelPicker(PickerTarget),
@@ -738,6 +742,9 @@ pub enum TurnPickerMode {
 /// Centered interactive modal overlays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modal {
+    RoutePicker {
+        selected: usize,
+    },
     ModelPicker {
         query: String,
         selected: usize,
@@ -1080,6 +1087,9 @@ pub struct App {
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,
+    pub adaptive: bool,
+    pub next_route: Option<usize>,
+    pub route: Option<myriad_core::routing::RouteEvent>,
     pub mode: String,
     pub agent_name: String,
     pub agents: Vec<String>,
@@ -1135,6 +1145,9 @@ impl App {
             workspace,
             workspace_dir,
             model,
+            adaptive: true,
+            next_route: None,
+            route: None,
             mode: "execute".into(),
             agent_name: "build".into(),
             context_limit,
@@ -1224,7 +1237,16 @@ impl App {
                     && mode != self.mode
                 {
                     self.mode = mode.clone();
-                    let label = if mode == "plan" {
+                    if mode == "free"
+                        || (mode == "plan"
+                            && !busy.unwrap_or(self.busy)
+                            && self.orch_summary.is_none())
+                    {
+                        self.next_route = None;
+                    }
+                    let label = if mode == "free" {
+                        "Free mode"
+                    } else if mode == "plan" {
                         "Permission \u{2192} PLAN (read-only)"
                     } else {
                         "Permission \u{2192} EXECUTE (full write)"
@@ -1335,6 +1357,8 @@ impl App {
                 items,
                 parent_id,
             } => {
+                self.next_route = None;
+                self.route = None;
                 self.cancel_deadline = None;
                 self.turn = TurnProgress::default();
                 match parent_id {
@@ -1642,6 +1666,18 @@ impl App {
                     self.ingest_turn_into(*event, child, Some(&id));
                 }
             }
+            TurnEvent::Routing { route } => {
+                if scope.is_none() {
+                    Self::push_scoped(
+                        items,
+                        Item::Notice {
+                            level: NoticeLevel::Info,
+                            text: route.summary(),
+                        },
+                    );
+                    self.route = Some(route);
+                }
+            }
             TurnEvent::Mode { .. } if scope.is_some() => {}
             TurnEvent::Mode { mode } => {
                 if mode != self.mode {
@@ -1821,7 +1857,6 @@ impl App {
             .unwrap_or(0);
         (selected, effort_index)
     }
-
     /// Open the interactive model picker modal pre-targeted at `Active`, `Planner`, or `Executor`.
     pub fn open_model_picker_for(&mut self, target: PickerTarget) -> Option<Effect> {
         self.palette = None;
@@ -1843,13 +1878,13 @@ impl App {
         let provider_index = LOGIN_PROVIDERS
             .iter()
             .position(|p| *p == self.provider)
+
             .unwrap_or(0);
         self.modal = Some(Modal::Login {
             provider_index,
             key: String::new(),
         });
     }
-
     /// Open the interactive session picker modal and request the latest session list.
     pub fn open_session_picker(&mut self) -> Option<Effect> {
         self.palette = None;
@@ -1858,6 +1893,7 @@ impl App {
             query: String::new(),
             selected: 0,
         });
+
         Some(Effect::RequestSessions)
     }
 
@@ -1872,13 +1908,12 @@ impl App {
             .filter(|s| {
                 query.is_empty()
                     || s.title.to_lowercase().contains(&query)
+
                     || s.id.to_lowercase().contains(&query)
                     || s.preview.to_lowercase().contains(&query)
             })
             .collect()
     }
-
-
     /// Open the interactive `/fork` or `/revert` turn picker modal.
     pub fn open_turn_picker(&mut self, mode: TurnPickerMode) -> Option<Effect> {
         self.palette = None;
@@ -1888,6 +1923,7 @@ impl App {
             query: String::new(),
             selected: 0,
         });
+
         Some(Effect::RequestTurns(mode))
     }
 
@@ -1897,6 +1933,7 @@ impl App {
             Some(Modal::TurnPicker { query, .. }) => query.to_lowercase(),
             _ => return Vec::new(),
         };
+
         self.turns
             .iter()
             .rev()
@@ -1908,11 +1945,12 @@ impl App {
             .collect()
     }
 
-
     /// Models matching the active `Modal::ModelPicker` query.
     pub fn model_picker_matches(&self) -> Vec<String> {
         let query = match &self.modal {
+
             Some(Modal::ModelPicker { query, .. }) => query.clone(),
+
             _ => return Vec::new(),
         };
         self.model_picker_matches_for(&query)
@@ -1933,7 +1971,6 @@ impl App {
             .collect()
     }
 
-
     /// Workspace files matching the active `@file` query (capped at 12).
     pub fn file_picker_matches(&self) -> Vec<String> {
         let Some(picker) = &self.file_picker else {
@@ -1947,7 +1984,6 @@ impl App {
             .cloned()
             .collect()
     }
-
 
     /// Seed the rail from the daemon's task list.
     pub fn seed_tasks(&mut self, tasks: &[Task]) {
@@ -2177,7 +2213,9 @@ impl App {
             return " Commands ";
         };
         let q = palette.query.as_str();
-        if q.starts_with("/orch planner ") {
+        if q.starts_with("/route ") {
+            " /route · one goal "
+        } else if q.starts_with("/orch planner ") {
             " /orch planner — models "
         } else if q.starts_with("/orch executor ") {
             " /orch executor — models "
@@ -2224,6 +2262,7 @@ impl App {
                     let needs_arg = matches!(
                         *name,
                         "/orch"
+                            | "/route"
                             | "/agent"
                             | "/cd"
                             | "/project"
@@ -2245,6 +2284,19 @@ impl App {
                         description: (*desc).to_string(),
                         submit_on_enter: !needs_arg,
                     }
+                })
+                .collect();
+        }
+
+        if let Some(rest) = query.strip_prefix("/route ") {
+            return myriad_core::routing::CHOICES
+                .iter()
+                .filter(|(key, _, _)| key.starts_with(rest))
+                .map(|(key, label, desc)| PaletteItem {
+                    label: key.to_string(),
+                    insert: format!("/route {key} "),
+                    description: format!("{label} · {desc}"),
+                    submit_on_enter: false,
                 })
                 .collect();
         }
@@ -2744,6 +2796,34 @@ impl App {
                     Some(Effect::ToggleMode)
                 }
             }
+            HitAction::PickRoute => {
+                if self.viewing_subagent.is_some()
+                    || self.mode == "free"
+                    || (self.mode == "plan" && self.orch_summary.is_none())
+                {
+                    self.set_toast(
+                        NoticeLevel::Info,
+                        "Choose a workflow in the main editable session",
+                    );
+                    return None;
+                }
+                self.modal = Some(Modal::RoutePicker {
+                    selected: self.next_route.unwrap_or(0),
+                });
+                None
+            }
+            HitAction::ChooseRoute(index) => {
+                if index < myriad_core::routing::CHOICES.len() {
+                    self.next_route = if index == 0 && self.adaptive {
+                        None
+                    } else {
+                        Some(index)
+                    };
+                    self.focus = Focus::Composer;
+                    self.modal = None;
+                }
+                None
+            }
             HitAction::CycleAgent => {
                 if self.agents.len() <= 1 {
                     self.set_toast(
@@ -2996,6 +3076,9 @@ impl App {
             }
             return None;
         }
+        if key == UiKey::F3 {
+            return self.handle_hit(HitAction::PickRoute);
+        }
         if key == UiKey::BackTab {
             if self.orch_summary.is_some() {
                 self.set_toast(
@@ -3062,6 +3145,18 @@ impl App {
     fn handle_modal_key(&mut self, key: UiKey) -> Option<Effect> {
         let modal = self.modal.take()?;
         match modal {
+            Modal::RoutePicker { mut selected } => {
+                let len = myriad_core::routing::CHOICES.len();
+                match key {
+                    UiKey::Esc | UiKey::F3 => return None,
+                    UiKey::Up | UiKey::BackTab => selected = (selected + len - 1) % len,
+                    UiKey::Down | UiKey::Tab => selected = (selected + 1) % len,
+                    UiKey::Enter => return self.handle_hit(HitAction::ChooseRoute(selected)),
+                    _ => {}
+                }
+                self.modal = Some(Modal::RoutePicker { selected });
+                None
+            }
             Modal::ModelPicker {
                 mut query,
                 mut selected,
@@ -3815,6 +3910,22 @@ mod tests {
 
     fn app() -> App {
         App::new("/tmp/ws", "model-a")
+    }
+
+    #[test]
+    fn route_picker_preserves_multiline_drafts() {
+        let mut draft = app();
+        draft.input.insert("重构\n接口");
+        draft.handle_key(UiKey::F3);
+        draft.handle_key(UiKey::Down);
+        draft.handle_key(UiKey::Enter);
+        assert_eq!(draft.next_route, Some(1));
+        assert_eq!(draft.input.text, "重构\n接口");
+        draft.input.insert("!");
+        draft.handle_hit(HitAction::PickRoute);
+        draft.handle_key(UiKey::Esc);
+        assert_eq!(draft.next_route, Some(1));
+        assert_eq!(draft.input.text, "重构\n接口!");
     }
 
     fn snapshot(input: u64, output: u64, elapsed_ms: u64) -> TurnEvent {

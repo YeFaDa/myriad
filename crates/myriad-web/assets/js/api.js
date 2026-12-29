@@ -32,6 +32,7 @@ const post = (path, body) =>
   });
 
 export const api = {
+  routes: () => request('/api/routes'),
   status: () => request('/api/status'),
   models: () => request('/api/models'),
   orch: (body) => post('/api/orch', body),

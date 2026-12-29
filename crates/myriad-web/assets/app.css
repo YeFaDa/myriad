@@ -681,7 +681,6 @@ a:hover { text-decoration: underline; }
 .item,
 .model-btn,
 .provider-btn,
-.orch-toggle,
 .ctx-ring,
 .menu-row,
 .slash-item,
@@ -699,7 +698,6 @@ a:hover { text-decoration: underline; }
 .item::after,
 .model-btn::after,
 .provider-btn::after,
-.orch-toggle::after,
 .ctx-ring::after,
 .menu-row::after,
 .slash-item::after,
@@ -724,7 +722,6 @@ a:hover { text-decoration: underline; }
 .item:active::after,
 .model-btn:active::after,
 .provider-btn:active::after,
-.orch-toggle:active::after,
 .ctx-ring:active::after,
 .menu-row:active::after,
 .slash-item:active::after,
@@ -741,7 +738,6 @@ a:hover { text-decoration: underline; }
 .new-session-btn:hover::after,
 .model-btn:hover::after,
 .provider-btn:hover::after,
-.orch-toggle:hover::after,
 .ctx-ring:hover::after { opacity: 0.5; }
 
 .btn:disabled::after { opacity: 0; }
@@ -1123,7 +1119,6 @@ input::placeholder { color: var(--faint); }
 .new-session-btn,
 .model-btn,
 .provider-btn,
-.orch-toggle,
 .ctx-ring {
   --rim-a: var(--rim-btn-a);
   --rim-b: var(--rim-btn-b);
@@ -1165,7 +1160,6 @@ input::placeholder { color: var(--faint); }
 .icon-btn::before,
 .model-btn::before,
 .provider-btn::before,
-.orch-toggle::before,
 .ctx-ring::before,
 .chip::before,
 .tabs button.active::before,
@@ -1199,7 +1193,6 @@ input::placeholder { color: var(--faint); }
   .icon-btn::before,
   .model-btn::before,
   .provider-btn::before,
-  .orch-toggle::before,
   .ctx-ring::before,
   .chip::before,
   .tabs button.active::before,
@@ -2848,35 +2841,6 @@ input::placeholder { color: var(--faint); }
 .agent-btn { max-width: 132px; padding-right: 10px; }
 .agent-pick .caret { margin-left: 1px; }
 
-/* Orchestrator toggle — the kit's AI glyph in a circular attachment. Unlit at
-   rest, accent glass while the dual-model loop is running. */
-.orch-toggle {
-  position: relative;
-  isolation: isolate;
-  flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: var(--pill-bg);
-  color: var(--muted);
-  cursor: pointer;
-  box-shadow: var(--inset-glow-btn), var(--shadow-contact);
-  transition: color var(--d-1) var(--ease), background-color var(--d-1) var(--ease),
-              box-shadow var(--d-1) var(--ease);
-}
-.orch-toggle svg { width: var(--icon-s); height: var(--icon-s); fill: currentColor; }
-.orch-toggle:hover { color: var(--text); }
-.orch-toggle.active {
-  color: var(--accent-text);
-  background: color-mix(in srgb, var(--accent-soft) 80%, var(--pill-bg));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent),
-              var(--shadow-contact);
-}
-
 /* Dual-model slots: the phase chip plus the two model pills share one trough. */
 .orch-slots {
   display: inline-flex;
@@ -3381,7 +3345,6 @@ input::placeholder { color: var(--faint); }
   .slot-btn,
   .btn.small,
   .msg-act-btn,
-  .orch-toggle,
   .ctx-ring,
   .composer-actions .btn {
     min-width: 44px;
@@ -3536,4 +3499,133 @@ input::placeholder { color: var(--faint); }
 .tool-live {
   max-height: 220px;
   overflow: auto;
+}
+
+
+/* One workflow picker for the composer, separate from session permissions. */
+#btn-workflow { flex-shrink: 0; }
+#btn-workflow.overridden { color: var(--accent-text); }
+#workflow-pop { width: min(335px,100%); max-height: min(510px,60dvh); overflow-y: auto; }
+#workflow-pop > * { flex-shrink: 0; }
+.workflow-heading { padding: 7px 10px; color: var(--muted); font-size: 12px; font-weight: 500; }
+#workflow-list button, #btn-orch, .workflow-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  text-align: left;
+  width: 100%;
+  gap: 8px;
+  background: none;
+  border: 0;
+  padding: 8px 10px;
+  border-radius: 12px;
+  font-size: 14px;
+}
+#workflow-pop small { display: block; font-size: 12px; color: var(--muted); line-height: 1.45; }
+#workflow-list button:not(:disabled):hover, #btn-orch:not(:disabled):hover { background: var(--state-hover); }
+#workflow-list button[aria-pressed=true]::after { content: "✓"; color: var(--accent-text); }
+#workflow-pop button:disabled { opacity: .5; cursor: default; }
+#btn-orch::after { content: "Off"; color: var(--muted); }
+#btn-orch.active::after { content: "On"; color: var(--accent-text); }
+#workflow-pop #mode-seg[hidden] { display:none; }
+.route-step { color: var(--muted); font-size: var(--fs-label); margin: 6px 0 12px; }
+.route-step summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.route-step strong { color: var(--text); }
+.route-step summary::after { content: '⌄'; }
+.route-step[open] summary::after { transform: rotate(180deg); }
+.route-step > div { padding: 8px 0; overflow-wrap: anywhere; }
+.route-source { padding: 3px 8px; border-radius: 12px; }
+.route-phase { color: var(--accent-text); }
+/* Conversation first. Keep diagnostics within reach without competing with prose. */
+#transcript { gap: 24px; }
+#transcript > .turn { gap: 9px; min-width: 0; }
+#transcript .msg.user .bubble {
+  max-width: min(85%, 620px);
+  border-radius: 18px;
+  padding: 10px 16px;
+  font-size: 15px;
+  line-height: 1.55;
+}
+#transcript .turn-block.md {
+  font-size: 15px;
+  line-height: 1.68;
+  overflow-wrap: anywhere;
+}
+#transcript .turn-block.md h1 { font-size: 20px; }
+#transcript .turn-block.md h2 { font-size: 17px; }
+#transcript .turn-block.md h3 { font-size: 15px; }
+#transcript .turn-block.md p { margin-bottom: 12px; }
+#transcript .turn-block.md p:last-child { margin-bottom: 0; }
+#transcript .turn-block.md pre { overflow-x: auto; }
+#transcript .route-step, #transcript .thinking { margin: 0; }
+#transcript .route-source { background: none; padding: 0; color: inherit; font-weight: 400; }
+#transcript .route-step strong, #transcript .route-phase { color: inherit; font-weight: 500; }
+#transcript .route-phase::before { content: '·  '; }
+#transcript .thinking:not(.streaming) .thinking-preview,
+#transcript .thinking:not(.streaming) .meta,
+#transcript .tool .name, #transcript .tool::before { display: none; }
+.activity, .reply-details, #transcript .route-step { min-width: 0; font-size: 13px; color: var(--muted); }
+.activity > summary, .reply-details > summary, #transcript .route-step > summary {
+  display: flex;
+  align-items: center;
+  min-height: 22px;
+  gap: 7px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.activity > summary::-webkit-details-marker,
+.reply-details > summary::-webkit-details-marker,
+.route-step > summary::-webkit-details-marker { display: none; }
+.activity > summary::after, .reply-details > summary::after, #transcript .route-step > summary::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid;
+  border-bottom: 1.5px solid;
+  transform: rotate(-45deg);
+  flex: none;
+}
+.activity[open] > summary::after, .reply-details[open] > summary::after,
+#transcript .route-step[open] > summary::after { transform: rotate(45deg); }
+.activity > summary:hover, .reply-details > summary:hover, #transcript .route-step > summary:hover { color: var(--text); }
+.activity > summary.failed { color: var(--err); }
+.activity > summary > :first-child { flex: none; }
+.activity-hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); max-width: 54%; }
+.activity[open] .activity-hint { display: none; }
+.activity-list { border-left: 1px solid var(--line); padding-left: 10px; margin: 6px 0 4px 4px; }
+#transcript .tool { box-shadow: none; background: transparent; border-radius: 6px; }
+#transcript .tool-head { grid-template-columns: auto minmax(0, 1fr) auto; padding: 7px 8px; }
+#transcript .tool .summary { color: var(--text); }
+.reply-details { font-size: 12px; }
+.reply-details .turn-foot { flex-wrap: wrap; padding: 6px 0; }
+#transcript .turn-actions { margin: 0; }
+#transcript .msg-actions { margin: 0; position: absolute; top: 100%; right: 0; z-index: 1; }
+@media (hover: hover) { #transcript .msg.user:not(:hover):not(:focus-within) .msg-actions { pointer-events: none; } }
+#transcript .msg.user:hover .msg-actions { pointer-events: auto; }
+@media (hover: none) {
+  #transcript .msg-actions { position: static; opacity: 1; pointer-events: auto; }
+  #transcript .turn-actions { opacity: 1; }
+}
+body:has(#transcript > .turn) { background: #171718; }
+[data-theme="light"] body:has(#transcript > .turn) { background: #fff; }
+#transcript .route-entry {
+  display: grid;
+  gap: 2px;
+  padding: 5px 12px;
+  border-left: 1px solid var(--line);
+  margin-left: 4px;
+}
+#transcript .route-entry strong { color: var(--text); }
+.route-change { color: var(--muted); font-size: 13px; }
+.route-change summary { cursor: pointer; color: var(--accent-text); }
+.route-change div { margin: 4px 0 2px 14px; }
+@media (max-width: 600px) {
+  #transcript .route-step > summary { flex-wrap: wrap; }
 }

@@ -23,6 +23,9 @@ pub const DIFF_LINES: usize = 240;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TurnEvent {
+    Routing {
+        route: crate::routing::RouteEvent,
+    },
     Thinking {
         text: String,
     },
@@ -104,6 +107,7 @@ impl TurnEvent {
     /// Derive the UI event for one kernel event.
     pub fn from_agent(event: AgentEvent) -> Self {
         match event {
+            AgentEvent::Routing(route) => Self::Routing { route },
             AgentEvent::TextDelta(text) => Self::Text { text },
             AgentEvent::ThinkingDelta(text) => Self::Thinking { text },
             AgentEvent::ThinkingRedacted => Self::ThinkingRedacted,
@@ -124,15 +128,18 @@ impl TurnEvent {
                 name,
                 arguments,
                 result,
-            } => Self::ToolFinished {
-                summary: tool_summary(&name, &arguments),
-                diff: tool_diff(&name, &arguments),
-                preview: result_preview(&result.content),
-                bytes: result.content.len(),
-                is_error: result.is_error,
-                id,
-                name,
-            },
+            } => {
+                let (preview, is_error) = tool_outcome(&name, &result.content, result.is_error);
+                Self::ToolFinished {
+                    summary: tool_summary(&name, &arguments),
+                    diff: tool_diff(&name, &arguments),
+                    preview,
+                    bytes: result.content.len(),
+                    is_error,
+                    id,
+                    name,
+                }
+            }
             AgentEvent::Subagent { id, role, event } => Self::Subagent { id, role, event },
         }
     }
@@ -182,6 +189,26 @@ pub fn tool_summary(name: &str, arguments: &Value) -> String {
         "Glob" => format!("Glob({})", truncate(text("pattern").unwrap_or("?"), 48)),
         "web_search" => format!("web_search({})", truncate(text("query").unwrap_or("?"), 60)),
         "web_fetch" => format!("web_fetch({})", truncate(text("url").unwrap_or("?"), 72)),
+        "Swarm" => {
+            let action = text("action").unwrap_or("?");
+            let target = if action == "compare" {
+                arguments["candidates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(4)
+                    .filter_map(Value::as_str)
+                    .map(|id| truncate(id, 16))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                truncate(text("task_id").or_else(|| text("role")).unwrap_or(""), 48)
+            };
+            format!(
+                "Swarm({})",
+                format!("{} {target}", truncate(action, 20)).trim_end()
+            )
+        }
         "Subagent" => {
             let role = text("role").unwrap_or("agent");
             format!(
@@ -195,6 +222,50 @@ pub fn tool_summary(name: &str, arguments: &Value) -> String {
             truncate(first_string(arguments).unwrap_or(""), 48)
         ),
     }
+}
+
+/// An RPC can succeed with a failing verification report. Use the same
+/// outcome for live events and replay, retaining the original tool payload.
+fn tool_outcome(name: &str, content: &str, error: bool) -> (String, bool) {
+    if name == "Swarm"
+        && let Ok(report) = serde_json::from_str::<Value>(content)
+    {
+        if let Some(rows) = report["candidates"].as_array().filter(|r| !r.is_empty()) {
+            let passed = rows.iter().filter(|r| r["passed"] == true).count();
+            let mut lines = vec![format!("{passed}/{} passed", rows.len())];
+            for row in rows.iter().take(4) {
+                let status = if row["passed"] == true {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
+                lines.push(format!(
+                    "{status}  {}  {}",
+                    row["id"].as_str().unwrap_or("?"),
+                    row["error"]
+                        .as_str()
+                        .or_else(|| row["diff_stat"].as_str())
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                ));
+            }
+            return (result_preview(&lines.join("\n")), error || passed == 0);
+        }
+        if let Some(passed) = report["passed"].as_bool() {
+            let status = if passed {
+                "Checks passed"
+            } else {
+                "Checks failed"
+            };
+            return (
+                result_preview(&format!("{status}\n{content}")),
+                error || !passed,
+            );
+        }
+    }
+    (result_preview(content), error)
 }
 
 /// Bounded preview of a tool result: first lines, each clipped, total clipped.
@@ -507,14 +578,15 @@ pub fn history_to_transcript(messages: &[myriad_wire::Message]) -> Vec<Transcrip
                         ContentBlock::ToolResult(res) => {
                             if let Some(&idx) = tool_index.get(&res.tool_call_id)
                                 && let Some(TranscriptItem::Tool {
+                                    name,
                                     is_error,
                                     preview,
                                     bytes,
                                     ..
                                 }) = items.get_mut(idx)
                             {
-                                *is_error = res.is_error;
-                                *preview = result_preview(&res.content);
+                                (*preview, *is_error) =
+                                    tool_outcome(name, &res.content, res.is_error);
                                 *bytes = res.content.len();
                             }
                         }
@@ -584,14 +656,14 @@ pub fn history_to_transcript(messages: &[myriad_wire::Message]) -> Vec<Transcrip
                     if let ContentBlock::ToolResult(res) = block
                         && let Some(&idx) = tool_index.get(&res.tool_call_id)
                         && let Some(TranscriptItem::Tool {
+                            name,
                             is_error,
                             preview,
                             bytes,
                             ..
                         }) = items.get_mut(idx)
                     {
-                        *is_error = res.is_error;
-                        *preview = result_preview(&res.content);
+                        (*preview, *is_error) = tool_outcome(name, &res.content, res.is_error);
                         *bytes = res.content.len();
                     }
                 }
@@ -732,6 +804,22 @@ mod tests {
     use super::*;
     use myriad_tools::registry::ToolResult;
     use serde_json::json;
+
+    #[test]
+    fn swarm_reports_distinguish_check_failure_from_rpc_success() {
+        assert_eq!(
+            tool_summary("Swarm", &json!({"action":"compare","candidates":["a","b"]})),
+            "Swarm(compare a, b)"
+        );
+        let (preview, error) = tool_outcome(
+            "Swarm",
+            r#"{"candidates":[{"id":"a","passed":false},{"id":"b","passed":true}]}"#,
+            false,
+        );
+        assert!(!error && preview.contains("1/2 passed") && preview.contains("FAIL  a"));
+        assert!(tool_outcome("Swarm", r#"{"passed":false}"#, false).1);
+        assert!(!tool_outcome("Read", r#"{"passed":false}"#, false).1);
+    }
 
     #[test]
     fn summarises_core_tool_calls() {

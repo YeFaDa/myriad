@@ -8,16 +8,21 @@
 
 ---
 
-## 四象限编排拓扑（点 → 线 → 排 → 面）
+## 直接说出目标
 
-| 拓扑 | 形态 | 触发方式 | 核心能力 |
-| :--- | :--- | :--- | :--- |
-| **`1 × 1` 单点** | 单模型 Agent + `Subagent` | 默认模式 | 日常编码秒级响应；`Tab` 热切 `.myriad/agents/*.md` 做提示词 A/B 对比；`Shift+Tab` 切换 `Plan ↔ Execute` 权限锁 |
-| **`2 × 1` 垂直** | 强脑 Planner ↔ 快手 Executor | `/orch on` 或 `/orch <goal>` | 同会话无损交接、独立指定模型与思考档位（`provider/model` + effort）、代码级三道硬护栏 + `<plan_review>` 自动复盘 |
-| **`1 × n` 水平** | Lead 并发调度 `n` 个隔离 Worker | `/swarm <goal>` · `/swarm-audit <goal>` | 独立 `git worktree` 并发开发、`Verifier` 真实构建测试门禁；支持异构模型与思考档位及角色 Profile |
-| **`2 × n` 平面** | **`Orchestrator` × `Swarm` 协同** | `/orch` + `/swarm` | `Plan` 阶段强制只读 Scout/Hunter 并发侦察汇聚证据 → 强脑收口精确计划 → `Execute` 阶段并发 worktree 落地与验证（失败自动回退 Planner） |
+默认让 **Auto** 判断是否需要规划、分工或比较方案。比如输入「重构两个独立模块，分别跑测试」，Myriad 会先规划依赖，再建议并行处理。
 
----
+需要指定工作方式时，TUI 按 **F3**，Web 点击输入框下方的 **Auto**。选择只影响下一条消息。
+
+| 想怎么做 | 选择 |
+| --- | --- |
+| 根据任务自动调整 | Auto |
+| 只让主代理处理 | Solo |
+| 先规划再执行 | Plan first |
+| 分工处理独立任务 | Parallel |
+| 用两个隔离工作树比较方案 | Compare |
+
+只想分析、不想改动文件时，Web 选择 **Read only**，TUI 用 **Shift+Tab** 切换只读权限。需要分别指定规划和执行模型时，在 Web 菜单中开启 **Separate planner and executor**，或在 TUI 输入 `/orch on`。
 
 ## 核心能力与内置工具
 
@@ -88,7 +93,7 @@ myriadd
 - **快捷键**：`Tab` 切换主 Agent、`Shift+Tab` 切换 `Plan ↔ Execute`、`Ctrl+M` 模型选择、`@` 引用工作区文件、连续两次 `Esc` 中断当前生成。
 - **子会话**：`/subagents` 列出当前会话的子代理，`/subagent <id>` 查看历史，`/subagent <id> <任务>` 在原上下文中异步续聊，`/back` 回到父会话。
 - **工具预算与防死循环护栏**：主 Agent 默认不限工具轮数（`[agent].max_tool_rounds` 省略或设为 `0` 时不限），改由内核级护栏自动止损——连续 3 次重复完全相同的工具调用（doom-loop）或连续 6 轮工具全部报错时优雅暂停并保留已完成工作；Subagent 默认 50 轮 / 10 分钟超时 / 连续 5 轮全错止损（支持续聊）；Swarm Worker 默认 80 轮 / 20 分钟超时 / 连续 5 轮全错止损（保留 worktree）。Orchestrator 的执行步数与连续失败限制独立计算。
-- **斜杠命令**：`/orch`、`/swarm`、`/swarm-audit`、`/model`、`/login`、`/agent`、`/plan`、`/execute`、`/compact`、`/free`、`/subagent(s)`、`/back`
+- **斜杠命令**：`/route`、`/orch`、`/swarm`、`/swarm-audit`、`/model`、`/login`、`/agent`、`/plan`、`/execute`、`/compact`、`/free`、`/subagent(s)`、`/back`
 
 ---
 

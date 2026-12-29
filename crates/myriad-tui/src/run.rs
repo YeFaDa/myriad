@@ -182,7 +182,7 @@ pub fn run(mut app: App, mut client: Option<DaemonClient>, session: Session) -> 
                             query.push_str(&cleaned);
                             *selected = 0;
                         }
-                        Some(Modal::MessageActions { .. }) => {}
+                        Some(Modal::MessageActions { .. } | Modal::RoutePicker { .. }) => {}
                         None => {
                             app.input.insert(&text);
                             app.refresh_palette();
@@ -243,6 +243,7 @@ fn map_key(key: KeyEvent) -> Option<UiKey> {
         KeyCode::PageDown => UiKey::PageDown,
         KeyCode::F(1) => UiKey::F1,
         KeyCode::F(2) => UiKey::F2,
+        KeyCode::F(3) => UiKey::F3,
         _ => return None,
     })
 }
@@ -378,25 +379,45 @@ fn dispatch(
             }
         }
         Effect::Submit(line) => {
+            let (override_key, goal) = match myriad_core::routing::command(&line) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    app.input.insert(&line);
+                    app.push_notice(NoticeLevel::Warn, err.to_string());
+                    return true;
+                }
+            };
+            let routed = override_key.is_some();
             let child = app
                 .viewing_subagent
                 .as_ref()
                 .filter(|_| !line.trim_start().starts_with('/'));
-            let command = match child {
-                Some((id, _)) => format!("/subagent {id} {line}"),
-                None => line.clone(),
+            let choice = app
+                .next_route
+                .and_then(|i| myriad_core::routing::CHOICES.get(i));
+            let command = match (child, choice) {
+                (Some((id, _)), _) => format!("/subagent {id} {line}"),
+                (None, Some((key, _, _))) if !line.trim_start().starts_with('/') => {
+                    format!("/route {key} {line}")
+                }
+                _ => line.clone(),
             };
             let Ok(permit) = commands.try_reserve() else {
                 app.input.insert(&line);
                 app.push_notice(NoticeLevel::Error, "session unavailable; message not sent");
                 return true;
             };
-            if app.busy && child.is_none() && !line.trim_start().starts_with('/') {
+            if app.busy && child.is_none() && (routed || !line.trim_start().starts_with('/')) {
                 let next = session.cancel.borrow().wrapping_add(1);
                 let _ = session.cancel.send(next);
             }
-            if !line.trim_start().starts_with('/') || line.starts_with("/plan ") {
-                app.push_item(Item::User { text: line });
+            if routed || !line.trim_start().starts_with('/') || line.starts_with("/plan ") {
+                if child.is_none() {
+                    app.next_route = None;
+                }
+                app.route = None;
+                let text = if routed { goal.to_owned() } else { line };
+                app.push_item(Item::User { text });
                 app.busy = true;
             }
             permit.send(SessionCommand::Line(command));

@@ -876,10 +876,60 @@ impl Orchestrator {
     /// Run one user turn with arbitrary content blocks (e.g. text + images).
     pub async fn turn_with_blocks(
         &mut self,
-        blocks: Vec<myriad_wire::ContentBlock>,
+        mut blocks: Vec<myriad_wire::ContentBlock>,
         mut on_event: impl FnMut(AgentEvent),
     ) -> Result<TurnOutcome, OrchestratorError> {
         self.last_handoff = None;
+        if let Some(myriad_wire::ContentBlock::Text(text)) = blocks.first_mut() {
+            let (requested, goal) =
+                crate::routing::command(text).map_err(OrchestratorError::Agent)?;
+            if requested.is_some() {
+                *text = goal.to_owned();
+            }
+        }
+        let phase = if self.free_mode {
+            "Free"
+        } else if self.mode == Mode::Plan {
+            "Plan"
+        } else {
+            "Execute"
+        };
+        let mut event = if let Some(route) = &self.agent.route {
+            route.event(phase, self.agent.model())
+        } else {
+            let (label, reason) = if self.free_mode {
+                ("Free", "Model controls the workflow")
+            } else if self.enabled {
+                ("Plan → Execute", "Configured planner and executor")
+            } else if self.mode == Mode::Plan {
+                ("Read only", "Plan permissions are active")
+            } else {
+                ("Standard", "Using the current session policy")
+            };
+            crate::routing::RouteEvent {
+                label: label.into(),
+                source: "Session".into(),
+                reason: reason.into(),
+                phase: phase.into(),
+                model: self.agent.model().into(),
+            }
+        };
+        if self.enabled
+            && !self.free_mode
+            && self.mode == Mode::Plan
+            && let Some(reason) = self.pending_review_reason.as_deref()
+        {
+            event.phase = "Review".into();
+            event.reason = match reason {
+                "step_limit" => "Execution reached the step limit",
+                "consecutive_failures" => "Repeated tool failures require a revised plan",
+                "executor_requested" => "Executor requested a revised plan",
+                "user_interrupt" => "Review partial work after interruption",
+                other => other,
+            }
+            .into();
+        }
+        on_event(AgentEvent::Routing(event));
         if !self.enabled {
             return self
                 .agent
@@ -1109,27 +1159,48 @@ impl Orchestrator {
     }
 
     fn begin_routed(&mut self, goal: &str, adaptive: bool) {
-        if adaptive
-            && !self.enabled
-            && !self.free_mode
-            && self.mode == Mode::Execute
-            && !goal.trim_start().starts_with('/')
-        {
-            let route = crate::routing::Strategy::choose(goal, self.agent.prefer_serial());
-            self.agent.route = Some(route);
-            if route.plans() {
-                let current = self.active_slot.read().unwrap().clone();
-                self.restore_route = Some(RouteRestore {
-                    active: current.clone(),
-                    planner: self.planner.clone(),
-                    executor: self.executor.clone(),
-                });
-                self.planner = current.clone();
-                self.executor = current;
-                self.set_enabled(true);
-            }
-        }
         self.begin_user_turn();
+        self.agent.route = None;
+        let Ok((requested, task)) = crate::routing::command(goal) else {
+            return;
+        };
+        let manual_swarm = goal.split_whitespace().next() == Some("/swarm");
+        // The legacy /swarm directive can also run one worker. Its own budget
+        // enforcement still applies when parallel routing is unavailable.
+        if manual_swarm && self.agent.budget().available_workers() < 2 {
+            return;
+        }
+        let explicit = requested.is_some() || manual_swarm;
+        // Existing permissions and explicitly configured role models always win.
+        if self.free_mode
+            || (!self.enabled && self.mode == Mode::Plan)
+            || (!explicit && (!adaptive || goal.trim_start().starts_with('/')))
+        {
+            return;
+        }
+        let name = requested.unwrap_or(if manual_swarm { "parallel" } else { "auto" });
+        let route = crate::routing::Route::select(
+            task,
+            name,
+            self.enabled,
+            self.agent.prefer_serial(),
+            self.agent.budget().available_workers() >= 2,
+            self.agent.git_workspace(),
+        );
+        let temporary = route.planned && !self.enabled;
+        self.agent.route = Some(route);
+        if temporary {
+            let current = self.active_slot.read().unwrap().clone();
+            self.restore_route = Some(RouteRestore {
+                active: current.clone(),
+                planner: self.planner.clone(),
+                executor: self.executor.clone(),
+            });
+            self.planner = current.clone();
+            self.executor = current;
+            self.set_enabled(true);
+            self.set_mode(Mode::Plan);
+        }
     }
 
     fn end_route(&mut self) {
@@ -1423,9 +1494,144 @@ mod tests {
         assert!(matches!(error, OrchestratorError::StepLimit { max: 1 }));
         assert_eq!(orchestrator.mode(), Mode::Plan);
 
+        let mut review = None;
+        orchestrator
+            .turn("review", |event| {
+                if let AgentEvent::Routing(r) = event {
+                    review = Some(r)
+                }
+            })
+            .await
+            .unwrap();
+        let review = review.unwrap();
+        assert_eq!(review.phase, "Review");
+        assert!(review.reason.contains("step limit"));
         orchestrator.approve_plan();
         assert_eq!(orchestrator.mode(), Mode::Execute);
         assert_eq!(orchestrator.steps(), 0);
+    }
+
+    #[tokio::test]
+    async fn dynamic_handoff_changes_guidance_and_blocks_new_spawns_only() {
+        use myriad_tools::registry::{Tool, ToolResult, ToolSpec};
+        use serde_json::{Value, json};
+        struct Workers;
+        #[async_trait]
+        impl Tool for Workers {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "Swarm".into(),
+                    description: "fixture".into(),
+                    input_schema: json!({}),
+                }
+            }
+            async fn run(&self, _: &ToolContext, args: Value) -> ToolResult {
+                match args["action"].as_str().unwrap() {
+                    "check" => ToolResult::ok(r#"{"passed":false}"#),
+                    "compare" => {
+                        ToolResult::ok(r#"{"candidates":[{"passed":true},{"passed":false}]}"#)
+                    }
+                    "wait" => ToolResult::ok("{}"),
+                    _ => panic!("new worker should be blocked"),
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let provider = Arc::new(ScriptedProvider::new(
+            "test",
+            vec![
+                tool_round("p", "exit_plan_mode", r#"{"plan":"check both tasks"}"#),
+                text_round("planned"),
+                tool_round("a", "Swarm", r#"{"action":"check","task_id":"a"}"#),
+                tool_round("b", "Swarm", r#"{"action":"check","task_id":"b"}"#),
+                tool_round(
+                    "c",
+                    "Swarm",
+                    r#"{"action":"compare","candidates":["a","b"]}"#,
+                ),
+                tool_round("d", "Swarm", r#"{"action":"spawn"}"#),
+                tool_round("e", "Swarm", r#"{"action":"wait"}"#),
+                text_round("reviewed"),
+            ],
+        ));
+        let mut orch = orchestrator_with(provider.clone(), dir.path(), Guardrails::default())
+            .with_enabled(true);
+        orch.agent_mut().tools_mut().push(Box::new(Workers));
+        let mut steps = vec![];
+        let mut results = vec![];
+        let out = orch
+            .run_goal("/route parallel check modules", |e| match e {
+                AgentEvent::Routing(r) => steps.push((r.phase, r.label)),
+                AgentEvent::ToolCallFinished { name, result, .. } if name == "Swarm" => {
+                    results.push(result.is_error)
+                }
+                _ => {}
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.text, "reviewed");
+        assert_eq!(
+            steps
+                .iter()
+                .map(|(p, l)| (p.as_str(), l.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Plan", "Plan + Parallel"),
+                ("Execute", "Plan + Parallel"),
+                ("Execute", "Plan + Compare"),
+                ("Execute", "Lead review")
+            ]
+        );
+        assert_eq!(results, [false, false, false, true, false]);
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            requests[4]
+                .system
+                .as_deref()
+                .unwrap()
+                .contains("two competing")
+        );
+        assert!(
+            requests[5]
+                .system
+                .as_deref()
+                .unwrap()
+                .contains("No new workers")
+        );
+        assert!(orch.is_enabled() && orch.agent.route.is_none());
+    }
+
+    #[tokio::test]
+    async fn parallel_route_spans_both_phases_and_restores_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(
+            "test",
+            vec![
+                tool_round("c1", "exit_plan_mode", r#"{"plan":"write a.txt"}"#),
+                text_round("plan ready"),
+                text_round("executed"),
+            ],
+        ));
+        let mut orch = orchestrator_with(provider.clone(), dir.path(), Guardrails::default())
+            .with_enabled(false);
+        let mut phases = vec![];
+        let out = orch
+            .run_goal("/route parallel refactor and write a.txt", |event| {
+                if let AgentEvent::Routing(r) = event {
+                    assert_eq!(r.label, "Plan + Parallel");
+                    phases.push(r.phase);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.text, "executed");
+        assert_eq!(phases, ["Plan", "Execute"]);
+        assert!(!orch.is_enabled());
+        assert!(orch.agent.route.is_none());
+        let requests = provider.requests.lock().unwrap();
+        let messages = format!("{:?}", requests[0].messages);
+        assert!(messages.contains("write a.txt") && !messages.contains("/route parallel"));
     }
 
     #[tokio::test]

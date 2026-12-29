@@ -62,6 +62,13 @@ pub async fn route(request: &Request, state: &Arc<Mutex<WebState>>) -> Response 
         // ---- status / models / orchestrator -------------------------------
         ("GET", ["api", "events"]) => live_events(request, state).await,
         ("GET", ["api", "status"]) => status(state).await,
+        ("GET", ["api", "routes"]) => Response::json(
+            "200 OK",
+            json!({
+                "choices":myriad_core::routing::CHOICES,
+                "adaptive":state.lock().await.config.routing.adaptive_enabled()
+            }),
+        ),
         ("GET", ["api", "models"]) => models(state).await,
         ("POST", ["api", "orch"]) => orch(request, state).await,
         ("POST", ["api", "auth"]) => auth(request, state).await,

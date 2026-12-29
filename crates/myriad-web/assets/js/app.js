@@ -72,6 +72,7 @@ const SLASH_COMMANDS = [
   { cmd: '/revert', desc: 'Undo last turn and restore workspace files', run: () => revertToTurn({ steps: 1 }) },
   { cmd: '/unrevert', desc: 'Restore the most recent /revert', run: () => unrevertLast() },
   { cmd: '/rename', desc: 'Rename the active session: /rename <title>', fill: '/rename ' },
+  { cmd: '/route', desc: 'Choose a strategy for one message', fill: '/route ' },
   { cmd: '/orch', desc: 'Dual-model orchestrator: /orch on|off|planner|executor|<goal>', fill: '/orch ' },
   { cmd: '/swarm', desc: 'Launch parallel worktree swarm: /swarm <goal>', fill: '/swarm ' },
   { cmd: '/swarm-audit', desc: 'Security Hunt → Refute → Verify swarm', fill: '/swarm-audit ' },
@@ -781,6 +782,11 @@ function dismissTopLayer() {
   if (!$('#vault-modal').hidden) return closeVaultModal(), true;
   if (!$('#model-pop').hidden) return closeModelPicker(), true;
   if (!$('#agent-pop').hidden) return closeAgentPicker(), true;
+  if (!$('#workflow-pop').hidden) {
+    closeWorkflow();
+    $('#btn-workflow').focus();
+    return true;
+  }
   if (!slashMenu.hidden) return hideSlashMenu(), true;
   const ctx = $('#ctx');
   if (ctx && (ctx.classList.contains('open') || (!ctx.classList.contains('dismissed') && ctx.matches(':hover, :focus-within')))) {
@@ -909,8 +915,10 @@ function renderTitlebar() {
   if (modeSeg) modeSeg.hidden = orchOn;
 
   const mode = status?.mode || 'offline';
+  if (routeChoices.length) selectRoute(routeOverride);
   for (const button of $$('#mode-seg button')) {
     button.classList.toggle('active', button.dataset.mode === mode);
+    button.setAttribute('aria-pressed',String(button.dataset.mode === mode));
   }
 
   const singleBtn = $('#btn-model');
@@ -2958,12 +2966,48 @@ function createToolCard(event, state = 'running') {
   return entry;
 }
 
+// Consecutive calls share one disclosure, bounded by prose, plans and handoffs.
+// Keep each original card so diffs, arguments and streamed output stay inspectable.
+function appendToolRow(parent, entry) {
+  let group = parent.lastElementChild;
+  if (!group?.classList.contains('activity')) {
+    group = h('details', { class: 'activity' }, [h('summary'), h('div', {class:'activity-list'})]);
+    group.counts = { total: 0, running: 0, failed: 0 };
+    parent.append(group);
+  }
+  entry.group = group;
+  group.lastElementChild.append(entry.card);
+  group.counts.total++;
+  updateActivity(entry);
+}
+
+function updateActivity(entry) {
+  if (!entry.group) return;
+  const { counts, firstElementChild: header } = entry.group;
+  if (entry.previousState === 'running') counts.running--;
+  if (entry.previousState === 'error') counts.failed--;
+  entry.previousState = entry.card.dataset.state;
+  if (entry.previousState === 'running') counts.running++;
+  if (entry.previousState === 'error') counts.failed++;
+  const label = counts.running ? 'Running ' + counts.running + ' of ' + counts.total :
+    counts.total === 1 ? '1 tool call' : counts.total + ' tool calls';
+  header.classList.toggle('failed', counts.failed > 0);
+  header.replaceChildren(h('span', { text: label + (counts.failed ? ' · ' + counts.failed + ' failed' : '') }),
+    h('span', { class: 'activity-hint', text: entry.summary.textContent }));
+}
+
+function answerDetails(parts) {
+  return h('details', { class: 'reply-details' }, [
+    h('summary', { text: 'Response details' }), h('div', { class: 'turn-foot' }, parts),
+  ]);
+}
+
 function appendToolStart(turn, event) {
   clearTurnPending(turn);
   finalizeStreamingText(turn);
   finalizeThinkingBlock(turn.thinking);
   const entry = createToolCard(event, 'running');
-  turn.el.append(entry.card);
+  appendToolRow(turn.el, entry);
   turn.tools.set(event.id, entry);
 
   if (event.name === 'exit_plan_mode') appendPlanCard(turn, event);
@@ -3002,6 +3046,7 @@ function appendToolFinished(turn, event) {
     entry = turn.tools.get(event.id);
   }
   populateToolResult(entry, event);
+  updateActivity(entry);
   pinToBottom();
 }
 
@@ -3125,7 +3170,7 @@ function finalizeTurn(turn, event) {
       foot.push(h('span', { text: `cache ${Math.round(rate * 100)}%` }));
     }
   }
-  turn.el.append(h('div', { class: 'turn-foot' }, foot));
+  turn.el.append(answerDetails(foot));
   pinToBottom();
   if (turn.nested) {
     if (event.model) updateChildLabel(turn, event);
@@ -3135,7 +3180,7 @@ function finalizeTurn(turn, event) {
   // making the screen reader walk the whole transcript again.
   const live = $('#sr-live');
   if (live) {
-    const body = turn.text?.el?.textContent?.trim() || '';
+    const body = $$(':scope > .turn-block.md', turn.el).at(-1)?.textContent?.trim() || '';
     const head = body.length > 140 ? `${body.slice(0, 140)}…` : body;
     live.textContent = head ? `Reply ready. ${head}` : `Turn finished: ${event.stop_reason}.`;
   }
@@ -3196,7 +3241,7 @@ function renderTranscript(items) {
     } else if (item.type === 'assistant') {
       turn.append(h('div', { class: 'turn-block md', html: renderMarkdown(item.text) }));
     } else if (item.type === 'turn_footer') {
-      turn.append(h('div', { class: 'turn-foot' }, [h('span', { class: 'meta', text: item.text })]));
+      turn.append(answerDetails([h('span', { class: 'meta', text: item.text })]));
     } else if (item.type === 'subagent') {
       const childNodes = (item.items || []).map((sub) => {
         if (sub.type === 'assistant') {
@@ -3217,7 +3262,7 @@ function renderTranscript(items) {
       turn.append(childGroup(item, childNodes).details);
     } else if (item.type === 'tool') {
       const entry = createToolCard(item, item.is_error ? 'error' : 'ok');
-      turn.append(entry.card);
+      appendToolRow(turn, entry);
       if (item.name === 'exit_plan_mode' && item.arguments?.plan) {
         appendPlanCard(turn, item, true);
       }
@@ -3254,6 +3299,9 @@ function handleTurnEvent(turn, event) {
       break;
     case 'subagent':
       appendSubagentEvent(turn, event);
+      break;
+    case 'routing':
+      appendRoute(turn, event.route);
       break;
     case 'mode':
       if (turn.nested) break;
@@ -3391,7 +3439,7 @@ async function sendMessage(text, images = []) {
   state.abortController = controller;
   renderTitlebar();
   $('#btn-send').disabled = false;
-  const msgEl = appendUserMessage(text, images);
+  const msgEl = appendUserMessage(text.replace(/^\/route\s+\S+\s+/, ''), images);
   const turn = createTurn();
   state.activeTurn = turn;
   if (interrupt) toast('Interrupting the active turn and inserting your message…', 'info');
@@ -3477,16 +3525,106 @@ function hideSlashMenu() {
   input.removeAttribute('aria-activedescendant');
 }
 
+let routeChoices = [];
+let routeOverride = '';
+let defaultRoute = '';
+
+function selectRoute(key) {
+  const readOnly = !state.busy && !state.status?.orch_enabled && state.status?.mode === 'plan';
+  routeOverride = readOnly ? '' : key;
+  const chosen = routeChoices.find(item => item.key === (routeOverride || defaultRoute));
+  const button = $('#btn-workflow');
+  $('#workflow-current').textContent = readOnly ? 'Read only' : chosen?.label || 'Workflow';
+  button.classList.toggle('overridden', Boolean(readOnly || routeOverride));
+  button.title = readOnly ? 'Read-only session. Change access to edit.' : chosen?.desc || 'How to work';
+  for (const row of $$('#workflow-list button')) {
+    row.disabled = readOnly;
+    row.setAttribute('aria-pressed', String(!readOnly && row.dataset.key === chosen?.key));
+  }
+  $('#btn-orch').disabled = readOnly || state.busy;
+  for (const row of $$('#mode-seg button')) row.disabled = state.busy;
+}
+
+function closeWorkflow() {
+  $('#workflow-pop').hidden = true;
+  $('#btn-workflow').setAttribute('aria-expanded', 'false');
+}
+
+function toggleWorkflow() {
+  const panel = $('#workflow-pop');
+  if (!panel.hidden) return closeWorkflow();
+  closeAgentPicker();
+  closeModelPicker();
+  hideSlashMenu();
+  panel.hidden = false;
+  $('#btn-workflow').setAttribute('aria-expanded', 'true');
+  ($('#workflow-list [aria-pressed=true]', panel) || $('button:not(:disabled)', panel))?.focus();
+}
+
+async function mountRoutes() {
+  const { choices, adaptive } = await api.routes();
+  routeChoices = choices.map(([key, label, desc]) => ({
+    cmd: '/route ' + key, fill: '/route ' + key + ' ', desc, label, key,
+  }));
+  defaultRoute = adaptive ? 'auto' : '';
+  $('#workflow-list').replaceChildren(...routeChoices.map(({key,label,desc}) =>
+    h('button', {
+      type: 'button', 'data-key': key,
+      onclick: () => {
+        selectRoute(key === defaultRoute ? '' : key);
+        closeWorkflow();
+        input.focus();
+      },
+    }, [h('span', {}, [label, h('small', {text: desc})])])
+  ));
+  selectRoute('');
+}
+
+function appendRoute(turn, route) {
+  if (!route || turn.nested) return;
+  finalizeStreamingText(turn);
+  if (!turn.trail) {
+    turn.trail = h('details', { class: 'route-step' }, [
+      h('summary', { title: 'Show routing history' }),
+    ]);
+    if (turn.pending) turn.pending.before(turn.trail);
+    else turn.el.append(turn.trail);
+  }
+  const trail = turn.trail;
+  const changed = turn.lastRoute && turn.lastRoute.label !== route.label;
+  trail.append(h('div', { class: 'route-entry' }, [
+    h('strong', { text: route.phase + ' · ' + route.label }),
+    h('span', { text: route.model + ' · ' + route.reason }),
+  ]));
+  const count = trail.childElementCount - 1;
+  trail.firstElementChild.replaceChildren(
+    h('span', { class: 'route-source', text: route.source }),
+    h('strong', { text: route.label }),
+    h('span', { class: 'route-phase', text: route.phase }),
+    ...(count > 1 ? [h('span', {text: '· ' + count + ' steps'})] : []),
+  );
+  if (changed) {
+    // Also leave a short marker at the precise point where delegation changed.
+    turn.el.append(h('details', { class: 'route-change' }, [
+      h('summary', { text: turn.lastRoute.label + ' → ' + route.label }),
+      h('div', { text: route.reason }),
+    ]));
+  }
+  turn.lastRoute = route;
+  pinToBottom();
+}
+
 function updateSlashMenu() {
   const value = input.value;
-  const open = value.startsWith('/') && !value.includes('\n') && !value.includes(' ');
+  const routing = /^\/route [^\s]*$/.test(value);
+  const open = routing || value.startsWith('/') && !value.includes('\n') && !value.includes(' ');
   if (!open || composing) {
     hideSlashMenu();
     state.slashMatches = [];
     return;
   }
   const query = value.toLowerCase();
-  state.slashMatches = SLASH_COMMANDS.filter((entry) => entry.cmd.startsWith(query));
+  state.slashMatches = (routing ? routeChoices : SLASH_COMMANDS).filter((entry) => entry.cmd.startsWith(query));
   if (!state.slashMatches.length) {
     hideSlashMenu();
     return;
@@ -3592,6 +3730,9 @@ async function submit() {
   const text = input.value.trim();
   const images = state.attachments.slice();
   if (!text && !images.length) return;
+  if (/^\/route(?:\s|$)/.test(text) && !routeChoices.some(({cmd}) => text.startsWith(cmd + ' ') && text.slice(cmd.length).trim())) {
+    return toast('Choose a strategy and add a goal', 'info');
+  }
   const [head, ...rest] = text.split(/\s+/);
   const argument = rest.join(' ').trim();
   const entry = SLASH_COMMANDS.find((command) => command.cmd === head);
@@ -3644,7 +3785,9 @@ async function submit() {
       return spec ? api.orch({ executor: spec }).then(() => refreshStatus()) : openModelPicker(false, 'executor');
     }
   }
-  return sendMessage(text, images);
+  const override = routeOverride && text && !text.startsWith('/') ? routeOverride : '';
+  if (override || head === '/route') selectRoute('');
+  return sendMessage(override ? '/route ' + override + ' ' + text : text, images);
 }
 
 // ------------------------------------------------------------------ actions
@@ -3680,6 +3823,7 @@ async function workerAction(id, action, body = {}) {
 
 function noteSession(id) {
   if (!id || state.hydratedSessionId === id) return false;
+  if (state.hydratedSessionId && routeChoices.length) selectRoute('');
   state.hydratedSessionId = id;
   state.daemonSeq = -1;
   state.remoteTurn = null;
@@ -4238,7 +4382,16 @@ function wire() {
     syncInspectorButton();
   });
 
-  $('#btn-orch').innerHTML = ICON.ai;
+  void mountRoutes().catch(reportError);
+  $('#btn-workflow').addEventListener('click', toggleWorkflow);
+  $('#workflow-pop').addEventListener('keydown', event => {
+    if (!['ArrowDown','ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    const rows = $$('#workflow-pop button:not(:disabled)').filter(row => row.getClientRects().length);
+    if (!rows.length) return;
+    const index = rows.indexOf(document.activeElement);
+    rows[(index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length].focus();
+  });
   $('#hero-mark').innerHTML = ICON.grid;
   $('#btn-orch').addEventListener('click', toggleOrch);
   $('#btn-agent').addEventListener('click', openAgentPicker);
@@ -4299,6 +4452,7 @@ function wire() {
     renderModelList();
   });
   document.addEventListener('click', (event) => {
+    if (!$('#workflow-pop').contains(event.target) && !$('#btn-workflow').contains(event.target)) closeWorkflow();
     if (!$('#model-picker').contains(event.target)) closeModelPicker();
     if (!$('#agent-picker').contains(event.target)) closeAgentPicker();
     if ($('#vault-provider-picker') && !$('#vault-provider-picker').contains(event.target)) {

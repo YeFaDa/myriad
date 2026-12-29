@@ -90,6 +90,7 @@ Commands inside Chat / REPL:
   /agent [name]          List or switch primary agent prompts (Tab cycles).
   /plan <goal>           Enter Plan mode (read-only) and investigate the goal.
   /execute               Approve the plan and switch to Execute mode.
+  /route <strategy> <goal>  Next task: auto, solo, plan, parallel or compare.
   /orch [on|off|status|planner|executor|models|<goal>]  Vertical dual-model orchestrator.
   /mode                  Show the current mode and guardrail counters.
   /models                Fetch and list models from the active provider.
@@ -386,7 +387,11 @@ fn resolve_model_slot(
 }
 
 fn orch_mode_label(orch: &Orchestrator) -> String {
-    orch.mode().to_string()
+    if orch.is_free_mode() {
+        "free".into()
+    } else {
+        orch.mode().to_string()
+    }
 }
 
 fn orch_summary_label(orch: &Orchestrator) -> Option<String> {
@@ -2414,6 +2419,13 @@ impl Driver {
             return;
         }
 
+        if input == "/route" || input.starts_with("/route ") {
+            if let Err(error) = myriad_core::routing::command(input) {
+                notice(events, myriad_tui::NoticeLevel::Info, error.to_string());
+                return;
+            }
+            prompt_override = Some(input.to_owned());
+        }
         if prompt_override.is_none() && input.starts_with('/') && !input.starts_with("/plan ") {
             notice(
                 events,
@@ -2806,6 +2818,7 @@ async fn cmd_tui(
             app
         }
     };
+    app.adaptive = driver.config.routing.adaptive_enabled();
     app.workspace_dir = driver.session_workspace.clone();
     app.projects = driver.projects.list().unwrap_or_default();
     app.agent_name = active_agent;
@@ -3037,6 +3050,7 @@ fn render_event(event: AgentEvent) {
         AgentEvent::ThinkingRedacted => {
             eprintln!("\x1b[2m[thinking omitted by provider]\x1b[0m");
         }
+        AgentEvent::Routing(route) => eprintln!("[route] {}", route.summary()),
         AgentEvent::RoundUsage { .. } => {}
         AgentEvent::ToolCallStarted { id, name, .. } => {
             eprintln!("\n[tool] {name} ({id}) \u{2026}");
@@ -3343,7 +3357,7 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
             orchestrator.agent_mut().set_cancel(Some(cancel_rx));
             let turn = async {
-                if orchestrator.is_enabled() {
+                if orchestrator.is_enabled() && !input.starts_with("/route ") {
                     orchestrator.agent_mut().set_budget(Default::default());
                     orchestrator.turn(input, render_event).await
                 } else {

@@ -50,7 +50,7 @@
         <div class="hero" id="hero">
           <div class="hero-mark" id="hero-mark" aria-hidden="true"></div>
           <h1>What should we build?</h1>
-          <p>Plan ↔ Execute orchestrator, parallel swarm workers in isolated worktrees, branchable sessions.</p>
+          <p>Describe the task. Auto will plan and split the work when needed.</p>
           <div class="chips">
             <button type="button" class="chip" data-prompt="/plan Map this workspace and propose the three highest-leverage changes">/plan architecture review</button>
             <button type="button" class="chip" data-prompt="/swarm Audit error handling across crates in parallel">/swarm parallel audit</button>
@@ -67,12 +67,32 @@
     <div class="composer-wrap">
       <form class="composer" id="composer" autocomplete="off">
         <div class="slash-menu" id="slash-menu" hidden role="listbox"></div>
+        <div class="menu" id="workflow-pop" role="dialog" aria-label="How to work" hidden>
+          <div class="workflow-heading">Next message</div>
+          <div id="workflow-list"></div>
+          <div class="menu-rule"></div>
+          <div class="workflow-heading">Session</div>
+          <div class="workflow-setting" id="mode-seg">
+            <span>Access</span>
+            <div class="seg" role="group" aria-label="Session permissions">
+              <button type="button" data-mode="plan">Read only</button>
+              <button type="button" data-mode="execute">Edit</button>
+            </div>
+          </div>
+          <button type="button" id="btn-orch" aria-pressed="false">
+            <span>Separate planner and executor<small>Plan first using dedicated model slots</small></span>
+          </button>
+        </div>
         <div class="attach-strip" id="attach-strip" hidden aria-label="Attached images"></div>
         <input type="file" id="image-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
         <textarea id="input" rows="1" placeholder="Ask Myriad — type / for commands" spellcheck="false"
                   role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="slash-menu"></textarea>
         <div class="composer-foot">
           <div class="composer-controls">
+            <button type="button" class="model-btn" id="btn-workflow" aria-controls="workflow-pop"
+                    aria-expanded="false" aria-haspopup="dialog" title="How to work">
+              <span id="workflow-current">Workflow</span><i class="caret"></i>
+            </button>
             <div class="agent-pick" id="agent-picker">
               <!-- A native <select> can never carry the kit's contour light:
                    the element is replaced, so ::before never paints. Same pill
@@ -85,12 +105,6 @@
               <div class="menu" id="agent-pop" hidden role="dialog" aria-label="Agent">
                 <div class="menu-list" id="agent-list" role="listbox" aria-label="Agents"></div>
               </div>
-            </div>
-            <button type="button" class="orch-toggle" id="btn-orch" aria-pressed="false"
-                    title="Dual-model orchestrator (Plan ↔ Execute)" aria-label="Dual-model orchestrator"></button>
-            <div class="seg" id="mode-seg" role="group" aria-label="Orchestrator mode">
-              <button type="button" data-mode="plan" title="Read-only investigation">Plan</button>
-              <button type="button" data-mode="execute" title="Full tool access, step-capped">Execute</button>
             </div>
             <div class="picker" id="model-picker">
               <button type="button" class="model-btn" id="btn-model" aria-haspopup="dialog" aria-expanded="false">

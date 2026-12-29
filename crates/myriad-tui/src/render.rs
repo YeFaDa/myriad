@@ -118,6 +118,7 @@ pub fn draw_with_hits(frame: &mut Frame, app: &App, hits: &mut HitMap) {
 
     if let Some(modal) = &app.modal {
         match modal {
+            Modal::RoutePicker { selected } => draw_route_picker(frame, area, *selected, hits),
             Modal::ModelPicker {
                 query,
                 selected,
@@ -1044,6 +1045,52 @@ pub(crate) fn layout_composer(
     (lines, cursor_row, cursor_col)
 }
 
+fn draw_route_picker(frame: &mut Frame, area: Rect, selected: usize, hits: &mut HitMap) {
+    let choices = myriad_core::routing::CHOICES;
+    let width = area.width.min(69);
+    let height = area.height.min(choices.len() as u16 + 2);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    hits.push(area, HitAction::CloseOverlay);
+    hits.push(rect, HitAction::Noop);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent())
+        .style(Style::default().bg(theme::MODAL_BG))
+        .title(" Next message ")
+        .title_bottom(" ↑↓ choose · Enter apply · Esc cancel ");
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let start = (selected + 1).saturating_sub(inner.height as usize);
+    for (idx, (_, label, desc)) in choices
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(inner.height as usize)
+    {
+        let row = Rect::new(inner.x, inner.y + (idx - start) as u16, inner.width, 1);
+        let (mark, style) = if selected == idx {
+            ("›", theme::bold(theme::accent()))
+        } else {
+            (" ", theme::muted())
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("{mark} {label:<12}"), style),
+                Span::styled(*desc, theme::muted()),
+            ])),
+            row,
+        );
+        hits.push(row, HitAction::ChooseRoute(idx));
+    }
+}
+
 fn draw_composer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     hits.push(area, HitAction::FocusComposer);
     let focused = app.focus == Focus::Composer && app.modal.is_none() && !app.help;
@@ -1057,6 +1104,26 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) {
     };
     let (title, title_style) = match app.rail.steer_target() {
         Some(worker) => (format!(" steer \u{2192} {worker} "), theme::accent()),
+        None if app.viewing_subagent.is_none()
+            && app.mode != "free"
+            && (!planning || app.orch_summary.is_some()) =>
+        {
+            let label = if let Some(i) = app.next_route {
+                format!("Next · {}", myriad_core::routing::CHOICES[i].1)
+            } else if let Some(r) = app.route.as_ref().filter(|_| app.busy) {
+                format!("{} · {}", r.label, r.phase)
+            } else if app.adaptive {
+                "Auto".into()
+            } else {
+                "Workflow".into()
+            };
+            let title = format!(" {label} ▾ F3 ");
+            hits.push(
+                Rect::new(area.x, area.y, (width_of(&title) as u16).min(area.width), 1),
+                HitAction::PickRoute,
+            );
+            (title, theme::accent())
+        }
         None => (String::new(), theme::accent()),
     };
     let mut block = Block::default()
@@ -2444,6 +2511,7 @@ fn draw_help(frame: &mut Frame, area: Rect, hits: &mut HitMap) {
             "tab / \u{21e7}tab",
             "switch agent (A/B) \u{00b7} Plan \u{2194} Execute",
         ),
+        help_row("F3", "choose how to work on the next message"),
         help_row("ctrl+m", "switch model / orch Planner & Executor"),
         help_row("/login", "encrypted Vault login modal"),
         help_row("@file", "attach workspace file path"),
@@ -2601,6 +2669,17 @@ mod tests {
         app.busy = true;
         app.handle_key(crate::UiKey::Esc);
         assert!(buffer_text(&app, 40, 16).contains("Press Esc again"));
+    }
+
+    #[test]
+    fn workflow_picker_is_visible_on_narrow_terminals() {
+        let mut app = App::new("/ws", "m");
+        assert!(buffer_text(&app, 46, 18).contains("Auto ▾ F3"));
+        app.handle_key(crate::UiKey::F3);
+        let screen = buffer_text(&app, 46, 18);
+        assert!(screen.contains("Next message") && screen.contains("Compare"));
+        app.handle_hit(HitAction::ChooseRoute(3));
+        assert!(buffer_text(&app, 46, 18).contains("Next · Parallel"));
     }
 
     #[test]

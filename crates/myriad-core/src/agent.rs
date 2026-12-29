@@ -120,6 +120,7 @@ impl AgentOptions {
 /// Incremental notifications emitted during a turn.
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
+    Routing(crate::routing::RouteEvent),
     TextDelta(String),
     ThinkingDelta(String),
     ThinkingRedacted,
@@ -197,7 +198,7 @@ pub struct Agent {
     artifacts: ArtifactStore,
     allowlist: Option<Vec<String>>,
     denylist: Option<Vec<String>>,
-    pub(crate) route: Option<crate::routing::Strategy>,
+    pub(crate) route: Option<crate::routing::Route>,
     turn_suffix: Option<String>,
     last_revert: Option<UndoSnapshot>,
     /// Monotonic interrupt signal shared with the frontend (TUI/CLI driver).
@@ -514,7 +515,14 @@ impl Agent {
             .await
     }
 
+    pub(crate) fn git_workspace(&self) -> bool {
+        self.ctx.root().join(".git").exists()
+    }
+
     fn tool_allowed(&self, name: &str) -> bool {
+        if self.route.as_ref().is_some_and(|r| r.serial) && matches!(name, "Subagent" | "Swarm") {
+            return false;
+        }
         self.allowlist
             .as_ref()
             .is_none_or(|tools| tools.iter().any(|t| t == name))
@@ -876,7 +884,7 @@ impl Agent {
                 }
                 _ => self.options.system.clone(),
             };
-            if let Some(route) = self.route {
+            if let Some(route) = &self.route {
                 system.push_str(&format!("\n\n<routing>{}</routing>", route.guidance()));
             }
             let history = self.session.active_history();
@@ -1296,11 +1304,17 @@ impl Agent {
                 }
 
                 // Parallel batch for contiguous eligible read-only calls.
-                let batch_end = if is_parallel_eligible(&calls[idx], |n| self.tool_allowed(n)) {
+                // Apply runtime limits to dispatch without changing cached tool schemas.
+                let eligible = |call: &Call| {
+                    is_parallel_eligible(call, |n| self.tool_allowed(n))
+                        && !self
+                            .route
+                            .as_ref()
+                            .is_some_and(|r| r.blocks_new_worker(&call.name, &call.arguments))
+                };
+                let batch_end = if eligible(&calls[idx]) {
                     let mut end = idx + 1;
-                    while end < calls.len()
-                        && is_parallel_eligible(&calls[end], |n| self.tool_allowed(n))
-                    {
+                    while end < calls.len() && eligible(&calls[end]) {
                         end += 1;
                     }
                     end
@@ -1378,7 +1392,15 @@ impl Agent {
                             name: call.name.clone(),
                             arguments: call.arguments.clone(),
                         });
-                        if !self.tool_allowed(&call.name) {
+                        if self
+                            .route
+                            .as_ref()
+                            .is_some_and(|r| r.blocks_new_worker(&call.name, &call.arguments))
+                        {
+                            LocalToolResult::error(
+                                "Routing switched to lead review. Collect existing work without spawning more workers.",
+                            )
+                        } else if !self.tool_allowed(&call.name) {
                             LocalToolResult::error(format!(
                                 "tool `{}` is disabled in the current mode",
                                 call.name
@@ -1435,6 +1457,25 @@ impl Agent {
                     arguments: call.arguments.clone(),
                     result: result.clone(),
                 });
+                if !tool_interrupted
+                    && !tool_timed_out
+                    && call.parse_error.is_none()
+                    && matches!(call.name.as_str(), "Bash" | "Swarm")
+                    && self.tool_allowed("Write")
+                    && self.tool_allowed("Swarm")
+                    && self.tools.catalog().any(|(spec, _)| spec.name == "Swarm")
+                    && let Some(route) = &mut self.route
+                    && route.observe(
+                        &call.name,
+                        &call.arguments,
+                        &result,
+                        self.ctx.budget.available_workers(),
+                    )
+                {
+                    on_event(AgentEvent::Routing(
+                        route.event("Execute", &self.options.model),
+                    ));
+                }
                 let stored = self
                     .artifacts
                     .externalize(&result.content)
