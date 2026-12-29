@@ -3356,14 +3356,7 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
         let outcome = {
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
             orchestrator.agent_mut().set_cancel(Some(cancel_rx));
-            let turn = async {
-                if orchestrator.is_enabled() && !input.starts_with("/route ") {
-                    orchestrator.agent_mut().set_budget(Default::default());
-                    orchestrator.turn(input, render_event).await
-                } else {
-                    orchestrator.run_goal(input, render_event).await
-                }
-            };
+            let turn = orchestrator.run_goal(input, render_event);
             tokio::pin!(turn);
             loop {
                 tokio::select! {

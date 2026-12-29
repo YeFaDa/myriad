@@ -3537,8 +3537,6 @@ input::placeholder { color: var(--faint); }
   white-space: nowrap;
 }
 .route-step strong { color: var(--text); }
-.route-step summary::after { content: '⌄'; }
-.route-step[open] summary::after { transform: rotate(180deg); }
 .route-step > div { padding: 8px 0; overflow-wrap: anywhere; }
 .route-source { padding: 3px 8px; border-radius: 12px; }
 .route-phase { color: var(--accent-text); }

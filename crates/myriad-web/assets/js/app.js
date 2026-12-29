@@ -3530,16 +3530,22 @@ let routeOverride = '';
 let defaultRoute = '';
 
 function selectRoute(key) {
+  const freeMode = Boolean(state.status?.free_mode || state.status?.mode === 'free');
   const readOnly = !state.busy && !state.status?.orch_enabled && state.status?.mode === 'plan';
-  routeOverride = readOnly ? '' : key;
+  const locked = readOnly || freeMode;
+  routeOverride = locked ? '' : key;
   const chosen = routeChoices.find(item => item.key === (routeOverride || defaultRoute));
   const button = $('#btn-workflow');
-  $('#workflow-current').textContent = readOnly ? 'Read only' : chosen?.label || 'Workflow';
-  button.classList.toggle('overridden', Boolean(readOnly || routeOverride));
-  button.title = readOnly ? 'Read-only session. Change access to edit.' : chosen?.desc || 'How to work';
+  $('#workflow-current').textContent = freeMode ? 'Free' : readOnly ? 'Read only' : chosen?.label || 'Workflow';
+  button.classList.toggle('overridden', Boolean(locked || routeOverride));
+  button.title = freeMode
+    ? 'Free mode is active. Model controls the workflow.'
+    : readOnly
+      ? 'Read-only session. Change access to edit.'
+      : chosen?.desc || 'How to work';
   for (const row of $$('#workflow-list button')) {
-    row.disabled = readOnly;
-    row.setAttribute('aria-pressed', String(!readOnly && row.dataset.key === chosen?.key));
+    row.disabled = locked;
+    row.setAttribute('aria-pressed', String(!locked && row.dataset.key === chosen?.key));
   }
   $('#btn-orch').disabled = readOnly || state.busy;
   for (const row of $$('#mode-seg button')) row.disabled = state.busy;

@@ -242,6 +242,21 @@ impl Route {
         self.integrating() && (tool == "Subagent" || (tool == "Swarm" && args["action"] == "spawn"))
     }
 
+    /// Enforce serial and integration limits at dispatch time so tool schemas stay cache-stable.
+    pub fn dispatch_block_reason(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Option<&'static str> {
+        if self.serial && matches!(tool, "Subagent" | "Swarm") {
+            Some("Routing is serial for this turn. Handle directly without delegation.")
+        } else if self.blocks_new_worker(tool, args) {
+            Some("Routing switched to lead review. Collect existing work without spawning more workers.")
+        } else {
+            None
+        }
+    }
+
     /// Acyclic within a goal. Never change model slots, permissions, or budgets.
     pub fn observe(
         &mut self,

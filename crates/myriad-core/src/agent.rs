@@ -516,13 +516,10 @@ impl Agent {
     }
 
     pub(crate) fn git_workspace(&self) -> bool {
-        self.ctx.root().join(".git").exists()
+        self.ctx.root().ancestors().any(|p| p.join(".git").exists())
     }
 
     fn tool_allowed(&self, name: &str) -> bool {
-        if self.route.as_ref().is_some_and(|r| r.serial) && matches!(name, "Subagent" | "Swarm") {
-            return false;
-        }
         self.allowlist
             .as_ref()
             .is_none_or(|tools| tools.iter().any(|t| t == name))
@@ -1310,7 +1307,10 @@ impl Agent {
                         && !self
                             .route
                             .as_ref()
-                            .is_some_and(|r| r.blocks_new_worker(&call.name, &call.arguments))
+                            .is_some_and(|r| {
+                                r.dispatch_block_reason(&call.name, &call.arguments)
+                                    .is_some()
+                            })
                 };
                 let batch_end = if eligible(&calls[idx]) {
                     let mut end = idx + 1;
@@ -1392,14 +1392,12 @@ impl Agent {
                             name: call.name.clone(),
                             arguments: call.arguments.clone(),
                         });
-                        if self
+                        if let Some(reason) = self
                             .route
                             .as_ref()
-                            .is_some_and(|r| r.blocks_new_worker(&call.name, &call.arguments))
+                            .and_then(|r| r.dispatch_block_reason(&call.name, &call.arguments))
                         {
-                            LocalToolResult::error(
-                                "Routing switched to lead review. Collect existing work without spawning more workers.",
-                            )
+                            LocalToolResult::error(reason)
                         } else if !self.tool_allowed(&call.name) {
                             LocalToolResult::error(format!(
                                 "tool `{}` is disabled in the current mode",

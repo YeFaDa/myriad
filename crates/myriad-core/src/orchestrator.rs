@@ -1635,6 +1635,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serial_route_keeps_tool_schemas_cached_and_blocks_at_dispatch() {
+        use myriad_tools::registry::{Tool, ToolResult, ToolSpec};
+        use serde_json::{Value, json};
+        struct DummySwarm;
+        #[async_trait]
+        impl Tool for DummySwarm {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "Swarm".into(),
+                    description: "fixture".into(),
+                    input_schema: json!({}),
+                }
+            }
+            async fn run(&self, _: &ToolContext, _: Value) -> ToolResult {
+                panic!("Swarm must be blocked at dispatch during serial route");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let nested = dir.path().join("crates/sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let provider = Arc::new(ScriptedProvider::new(
+            "test",
+            vec![
+                tool_round("s1", "Swarm", r#"{"action":"spawn"}"#),
+                text_round("done"),
+            ],
+        ));
+        let mut orch = orchestrator_with(provider.clone(), &nested, Guardrails::default())
+            .with_enabled(false);
+        assert!(orch.agent().git_workspace());
+        orch.agent_mut().tools_mut().push(Box::new(DummySwarm));
+        let mut swarm_error = None;
+        let out = orch
+            .run_goal("/route solo check this", |event| {
+                if let AgentEvent::ToolCallFinished { name, result, .. } = event
+                    && name == "Swarm"
+                {
+                    swarm_error = Some(result);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.text, "done");
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            requests[0].tools.iter().any(|t| t.name == "Swarm"),
+            "Swarm schema must remain in request.tools to preserve prompt caching"
+        );
+        let err = swarm_error.expect("Swarm tool call should produce a dispatch error");
+        assert!(err.is_error && err.content.contains("serial"), "{err:?}");
+    }
+
+    #[tokio::test]
     async fn handoff_switches_mode_and_model_in_same_session() {
         let dir = tempfile::tempdir().unwrap();
         let planner = Arc::new(ScriptedProvider::new(
