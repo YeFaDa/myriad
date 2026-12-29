@@ -1,4 +1,4 @@
-//! Per-generation repetition detector. No provider tokens or raw text retained.
+//! Per-generation text and per-turn exploration detectors. No provider tokens or raw text retained.
 use myriad_tools::context::Sensitivity;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -121,9 +121,97 @@ impl Detector {
     }
 }
 
+pub const EXPLORATION_HINT: &str = "<exploration_review>Recent reads and searches returned the same results. Use the evidence already collected. Answer now, ask for missing information, or check one genuinely new hypothesis. Do not repeat unchanged queries.</exploration_review>";
+
+/// Track the latest result per query, independent of batch order, call IDs,
+/// and short reasoning blocks between calls. Retain only bounded fingerprints.
+#[derive(Default)]
+pub struct Exploration {
+    recent: VecDeque<(u64, u64)>,
+    stale: usize,
+    revisited: std::collections::HashSet<u64>,
+    repeats: usize,
+}
+
+impl Exploration {
+    pub fn observe(&mut self, batch: &[(u64, u64)], sensitivity: Sensitivity) -> Option<Report> {
+        if batch.is_empty() {
+            // A write or an unknown tool may have changed the workspace.
+            *self = Self::default();
+            return None;
+        }
+        let unchanged = batch.iter().all(|entry| self.recent.contains(entry));
+        for &(query, result) in batch {
+            self.recent.retain(|(key, _)| *key != query);
+            self.recent.push_back((query, result));
+            if self.recent.len() > 32 {
+                self.recent.pop_front();
+            }
+        }
+        if !unchanged {
+            self.stale = 0;
+            self.revisited.clear();
+            self.repeats = 0;
+            return None;
+        }
+        self.stale += 1;
+        // One deliberate second pass over a set of files isn't a loop.
+        if batch.iter().any(|(key, _)| self.revisited.contains(key)) {
+            self.repeats += 1;
+        }
+        self.revisited.extend(batch.iter().map(|(key, _)| *key));
+        let (warn, stop) = match sensitivity {
+            Sensitivity::Conservative => (4, 10),
+            Sensitivity::Balanced => (2, 6),
+            Sensitivity::Aggressive => (2, 4),
+        };
+        if self.stale >= stop && self.repeats >= 2 {
+            return Some(Report::new(
+                Stage::Paused,
+                format!(
+                    "Paused after {} rounds of unchanged reads and searches. Send guidance to continue.",
+                    self.stale
+                ),
+            ));
+        }
+        if self.stale == warn {
+            return Some(Report::new(
+                Stage::Observing,
+                "Repeated reads and searches returned no new results. Asking the model to use existing evidence.",
+            ));
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exploration_handles_reordered_batches_but_resets_on_progress() {
+        let mut detector = Exploration::default();
+        let mut observe = |batch: &[(u64, u64)]| {
+            detector
+                .observe(batch, Sensitivity::Balanced)
+                .map(|r| r.stage)
+        };
+        assert_eq!(observe(&[(1, 1), (2, 2), (3, 3)]), None);
+        assert_eq!(observe(&[(3, 3), (1, 1)]), None);
+        assert_eq!(observe(&[(2, 2)]), Some(Stage::Observing));
+        assert_eq!(observe(&[(1, 7)]), None);
+        assert_eq!(observe(&[(1, 1)]), None);
+        assert_eq!(observe(&[]), None);
+        assert_eq!(observe(&[(1, 1)]), None);
+        for i in 0..20 {
+            assert_eq!(observe(&[(i, i)]), None);
+        }
+        for i in 0..20 {
+            assert!(!matches!(observe(&[(i, i)]), Some(Stage::Paused)));
+        }
+        assert_eq!(observe(&[(3, 3)]), None);
+        assert_eq!(observe(&[(2, 2)]), Some(Stage::Paused));
+    }
 
     #[test]
     fn default_on_and_configurable_for_children() {

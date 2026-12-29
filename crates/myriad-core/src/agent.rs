@@ -895,6 +895,8 @@ impl Agent {
     ) -> anyhow::Result<TurnOutcome> {
         use crate::watchdog::{Detector, Report, Stage};
         let policy = self.ctx.watchdog;
+        let mut exploration = crate::watchdog::Exploration::default();
+        let mut review_reads = false;
         let mut recoveries = 0u8;
         let mut recovering = false;
         let mut previous_actions = std::collections::HashSet::new();
@@ -1031,6 +1033,9 @@ impl Agent {
             self.last_cache_fp = Some(fp);
             let mut effort = self.options.reasoning_effort.clone();
             let mut max_tokens = self.options.max_tokens;
+            if std::mem::take(&mut review_reads) {
+                reminders.push(crate::watchdog::EXPLORATION_HINT.into());
+            }
             if recovering {
                 reminders.push(crate::watchdog::GUIDANCE.into());
                 if recoveries >= 2 && policy.reduce_effort {
@@ -1522,6 +1527,22 @@ impl Agent {
                 });
             }
             let mut result_blocks = Vec::new();
+            let track_reads = policy.enabled
+                && self.options.max_stagnant_rounds > 0
+                && calls
+                    .iter()
+                    .all(|c| matches!(c.name.as_str(), "Read" | "Grep" | "Glob" | "Symbols"));
+            // Hash before externalization: large results get a fresh artifact
+            // path each time, even when their contents are identical.
+            let mut reads = Vec::new();
+            let mut record_read = |index: usize, result: &LocalToolResult| {
+                if track_reads && !result.is_error {
+                    reads.push((
+                        hash_cache_value(&round_sig[index]),
+                        hash_cache_value(&result.content),
+                    ));
+                }
+            };
             let mut tool_interrupted = false;
             let mut tool_timed_out = false;
             let mut idx = 0usize;
@@ -1613,7 +1634,8 @@ impl Agent {
                     while let Ok(progress) = progress_rx.try_recv() {
                         forward_progress(progress, on_event);
                     }
-                    for (call, result) in batch.iter().zip(results) {
+                    for (offset, (call, result)) in batch.iter().zip(results).enumerate() {
+                        record_read(idx + offset, &result);
                         on_event(AgentEvent::ToolCallFinished {
                             id: call.id.clone(),
                             name: call.name.clone(),
@@ -1725,6 +1747,7 @@ impl Agent {
                         route.event("Execute", &self.options.model),
                     ));
                 }
+                record_read(idx, &result);
                 let stored = self
                     .artifacts
                     .externalize(&result.content)
@@ -1849,6 +1872,26 @@ impl Agent {
                     reasoning_effort: self.options.reasoning_effort.clone(),
                     elapsed_ms: generation_ms,
                 });
+            }
+            if policy.enabled {
+                if reads.len() != calls.len() {
+                    reads.clear();
+                }
+                if let Some(report) = exploration.observe(&reads, policy.sensitivity) {
+                    let paused = report.stage == Stage::Paused;
+                    on_event(AgentEvent::Watchdog(report));
+                    if paused {
+                        return Ok(TurnOutcome {
+                            text: last_text,
+                            usage: last_usage,
+                            stop_reason: StopReason::Other("stagnation".into()),
+                            model: self.options.model.clone(),
+                            reasoning_effort: effort,
+                            elapsed_ms: generation_ms,
+                        });
+                    }
+                    review_reads = true;
+                }
             }
             if all_errors {
                 consecutive_error_rounds += 1;
@@ -3372,6 +3415,72 @@ mod tests {
         );
         let outcome = agent.run_turn("go", |_| {}).await.unwrap();
         assert_eq!(outcome.stop_reason, StopReason::Other("timeout:0s".into()));
+    }
+
+    #[tokio::test]
+    async fn short_thinking_and_shuffled_exploration_get_one_hint_then_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
+        let queries = [
+            ("Read", r#"{"path":"a.txt"}"#),
+            ("Grep", r#"{"pattern":"alpha"}"#),
+            ("Read", r#"{"path":"b.txt"}"#),
+            ("Glob", r#"{"pattern":"*.txt"}"#),
+        ];
+        let scripts = [0, 1, 2, 3, 2, 0, 3, 1, 0, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(i, index)| {
+                let id = format!("query-{i}");
+                let (name, args) = queries[index];
+                vec![
+                    StreamEvent::ThinkingDelta {
+                        text: format!("Reviewing step {i}"),
+                    },
+                    StreamEvent::ToolCallStart {
+                        id: id.clone(),
+                        name: name.into(),
+                    },
+                    StreamEvent::ToolCallDelta {
+                        id,
+                        arguments_delta: args.into(),
+                    },
+                    StreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                    },
+                ]
+            })
+            .collect();
+        let (mut agent, requests) = agent_with_requests(scripts, dir.path());
+        agent.artifacts = ArtifactStore::with_threshold(artifacts.path(), 1);
+        let mut stages = Vec::new();
+        let out = agent
+            .run_turn("investigate", |event| {
+                if let AgentEvent::Watchdog(report) = event {
+                    stages.push(report.stage);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.stop_reason, StopReason::Other("stagnation".into()));
+        use crate::watchdog::Stage;
+        assert_eq!(stages, [Stage::Observing, Stage::Paused]);
+        assert_eq!(agent.history().len(), 21);
+        assert!(!format!("{:?}", agent.history()).contains("exploration_review"));
+        let req = requests.lock().unwrap();
+        assert_eq!(req.len(), 10);
+        assert_eq!(
+            req.iter()
+                .filter(|r| format!("{:?}", r.messages.last()).contains("exploration_review"))
+                .count(),
+            1
+        );
+        assert!(req.iter().all(|r| r.system == req[0].system
+            && r.tools == req[0].tools
+            && r.model == req[0].model));
     }
 
     #[tokio::test]
