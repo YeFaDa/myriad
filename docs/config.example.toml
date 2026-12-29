@@ -6,7 +6,14 @@ provider = "deepseek"   # default provider entry
 max_tokens = 8192
 temperature = 0.2
 # max_tool_rounds = 0    # 0 or omitted = unlimited (protected by doom-loop & error guards)
+# cache_ttl = "1h"       # optional Anthropic prompt-cache TTL: "5m" (default) or "1h"
 # profile = "coder"      # loads profiles/coder.md into the system prompt
+
+[reasoning.watchdog]
+enabled = true
+sensitivity = "balanced" # conservative | balanced | aggressive
+max_recoveries = 2       # same model only, 0 pauses immediately
+reduce_effort = true     # second recovery, only if supported
 
 [routing]
 adaptive = true          # auto-route complex/parallel tasks in single-model Execute mode (env: MYRIAD_ADAPTIVE)

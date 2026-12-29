@@ -12,6 +12,36 @@ use crate::checkpoint::CheckpointStore;
 use crate::hooks::Hooks;
 use crate::sandbox::SandboxPolicy;
 
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sensitivity {
+    Conservative,
+    #[default]
+    Balanced,
+    Aggressive,
+}
+
+/// Inherited policy only. Each agent owns its independent detection state.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(default)]
+pub struct WatchdogConfig {
+    pub enabled: bool,
+    pub sensitivity: Sensitivity,
+    pub max_recoveries: u8,
+    pub reduce_effort: bool,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sensitivity: Sensitivity::Balanced,
+            max_recoveries: 2,
+            reduce_effort: true,
+        }
+    }
+}
+
 /// Progress emitted by a tool while it runs, e.g. a nested subagent turn.
 ///
 /// `source` identifies the child (its session id), `label` is the human role,
@@ -35,6 +65,7 @@ struct ReadAccess {
 /// Per-run context: workspace root plus checkpoint storage.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
+    pub watchdog: WatchdogConfig,
     pub budget: Arc<crate::budget::Budget>,
     root: PathBuf,
     checkpoints: CheckpointStore,
@@ -85,6 +116,7 @@ impl ToolContext {
         let (progress_tx, progress_rx) = tokio::sync::mpsc::channel(64);
         drop(progress_rx);
         Self {
+            watchdog: Default::default(),
             budget: Default::default(),
             root,
             checkpoints,

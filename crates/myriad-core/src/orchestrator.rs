@@ -749,7 +749,7 @@ impl Orchestrator {
                 .set_reasoning_effort(slot.reasoning_effort.clone());
             self.agent.set_context_limit(slot.context_limit);
             *self.active_slot.write().unwrap() = slot;
-            self.agent.set_allowlist(Some(
+            self.agent.set_dispatch_allowlist(Some(
                 [
                     "Bash",
                     "Read",
@@ -768,7 +768,7 @@ impl Orchestrator {
                 .map(|s| s.to_string())
                 .collect(),
             ));
-            self.agent.set_denylist(Some(vec![
+            self.agent.set_dispatch_denylist(Some(vec![
                 ENTER_PLAN_MODE.to_string(),
                 EXIT_PLAN_MODE.to_string(),
                 "Subagent".to_string(),
@@ -787,18 +787,21 @@ impl Orchestrator {
                 Mode::Plan => {
                     self.plan_mode_flag.store(true, Ordering::SeqCst);
                     self.agent
-                        .set_allowlist(Some(self.guardrails.read_only_tools.clone()));
+                        .set_dispatch_allowlist(Some(self.guardrails.read_only_tools.clone()));
+                    self.agent.set_turn_suffix(Some(
+                        "<plan_mode>\nRead-only Plan mode is active. Write tools (Edit, Write, apply_patch, Bash) and handoff tools are disabled at dispatch.\n</plan_mode>".to_string(),
+                    ));
                 }
                 Mode::Execute => {
                     self.plan_mode_flag.store(false, Ordering::SeqCst);
-                    self.agent.set_allowlist(None);
+                    self.agent.set_dispatch_allowlist(None);
+                    self.agent.set_turn_suffix(None);
                 }
             }
-            self.agent.set_denylist(Some(vec![
+            self.agent.set_dispatch_denylist(Some(vec![
                 ENTER_PLAN_MODE.to_string(),
                 EXIT_PLAN_MODE.to_string(),
             ]));
-            self.agent.set_turn_suffix(None);
             return;
         }
 
@@ -813,8 +816,8 @@ impl Orchestrator {
                     .set_reasoning_effort(self.planner.reasoning_effort.clone());
                 self.agent.set_context_limit(self.planner.context_limit);
                 *self.active_slot.write().unwrap() = self.planner.clone();
-                self.agent.set_allowlist(Some(allowed));
-                self.agent.set_denylist(None);
+                self.agent.set_dispatch_allowlist(Some(allowed));
+                self.agent.set_dispatch_denylist(None);
 
                 let mut suffix = format!(
                     "<orchestrator_plan_mode executor=\"{}\">\n\
@@ -847,9 +850,9 @@ impl Orchestrator {
                     .set_reasoning_effort(self.executor.reasoning_effort.clone());
                 self.agent.set_context_limit(self.executor.context_limit);
                 *self.active_slot.write().unwrap() = self.executor.clone();
-                self.agent.set_allowlist(None);
+                self.agent.set_dispatch_allowlist(None);
                 self.agent
-                    .set_denylist(Some(vec![EXIT_PLAN_MODE.to_string()]));
+                    .set_dispatch_denylist(Some(vec![EXIT_PLAN_MODE.to_string()]));
                 let plan = self.last_plan.as_deref().unwrap_or(
                     "(No explicit plan recorded; carry out the user request carefully.)",
                 );
@@ -1011,6 +1014,14 @@ impl Orchestrator {
             self.pending_review_note = None;
         }
 
+        // A watchdog pause must not trigger another model slot or automatic handoff.
+        if let Ok(outcome) = &result
+            && matches!(&outcome.stop_reason, myriad_wire::StopReason::Other(reason)
+                if reason == "reasoning_paused" || reason == "stagnation" || reason.starts_with("doom_loop:"))
+        {
+            self.last_handoff = None;
+            return Ok(outcome.clone());
+        }
         if let Some(mode) = pending_mode {
             if let Some(plan) = pending_plan {
                 self.last_plan = Some(plan);
@@ -1234,12 +1245,17 @@ impl Orchestrator {
         if self.free_mode {
             return;
         }
-        if self.pending_review_reason.as_deref() != Some("user_interrupt") {
+        let consumed_interrupt = self.pending_review_reason.as_deref() == Some("user_interrupt");
+        if !consumed_interrupt {
             self.pending_review_reason = None;
             self.pending_review_note = None;
         }
         self.mode = Mode::Plan;
         self.apply_mode();
+        if consumed_interrupt {
+            self.pending_review_reason = None;
+            self.pending_review_note = None;
+        }
     }
 
     /// Immediately return to Planner when the user interrupts an in-flight turn.
@@ -1415,11 +1431,10 @@ mod tests {
         orchestrator.plan("make a plan", |_| {}).await.unwrap();
 
         assert!(!dir.path().join("secret.txt").exists());
+        // Tool schemas stay stable across Plan <-> Execute for prompt caching;
+        // write tools are rejected at dispatch time.
         let advertised = provider.advertised_tools();
-        assert!(
-            !advertised.iter().any(|tool| tool == "Write"),
-            "{advertised:?}"
-        );
+        assert!(advertised.iter().any(|tool| tool == "Write"));
         assert!(advertised.iter().any(|tool| tool == EXIT_PLAN_MODE));
 
         let history = orchestrator.agent().history();
@@ -1594,20 +1609,13 @@ mod tests {
         );
         assert_eq!(results, [false, false, false, true, false]);
         let requests = provider.requests.lock().unwrap();
-        assert!(
-            requests[4]
-                .system
-                .as_deref()
-                .unwrap()
-                .contains("two competing")
-        );
-        assert!(
-            requests[5]
-                .system
-                .as_deref()
-                .unwrap()
-                .contains("No new workers")
-        );
+        let req4 = format!("{:?}", requests[4].messages);
+        assert!(req4.contains("two competing"), "{req4}");
+        let req5 = format!("{:?}", requests[5].messages);
+        assert!(req5.contains("No new workers"), "{req5}");
+        assert_eq!(requests[4].system, requests[5].system);
+        assert_eq!(orch.agent().cache_diagnostics().tools_breaks, 0);
+        assert_eq!(orch.agent().cache_diagnostics().system_breaks, 0);
         assert!(orch.is_enabled() && orch.agent.route.is_none());
     }
 
@@ -1861,9 +1869,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_orchestrator_acts_as_normal_agent_and_hides_control_tools() {
+    async fn disabled_orchestrator_acts_as_normal_agent_and_blocks_control_tools_at_dispatch() {
         let dir = tempfile::tempdir().unwrap();
-        let provider = Arc::new(ScriptedProvider::new("normal", vec![text_round("ok")]));
+        let provider = Arc::new(ScriptedProvider::new(
+            "normal",
+            vec![
+                tool_round("e1", EXIT_PLAN_MODE, r#"{"plan":"nope"}"#),
+                text_round("ok"),
+            ],
+        ));
         let agent = Agent::new(
             provider.clone(),
             ToolRegistry::core(),
@@ -1873,15 +1887,30 @@ mod tests {
         let mut orchestrator = Orchestrator::new(agent, Guardrails::default()).with_enabled(false);
         assert!(!orchestrator.plan_mode_flag().load(Ordering::SeqCst));
         orchestrator.turn("hello", |_| {}).await.unwrap();
-        let advertised = provider.advertised_tools();
-        assert!(!advertised.contains(&ENTER_PLAN_MODE.to_string()));
-        assert!(!advertised.contains(&EXIT_PLAN_MODE.to_string()));
+        let history = orchestrator.agent().history();
+        let err = history
+            .iter()
+            .find_map(|m| {
+                m.content.iter().find_map(|b| match b {
+                    myriad_wire::ContentBlock::ToolResult(r) => Some(r),
+                    _ => None,
+                })
+            })
+            .expect("control tool result");
+        assert!(err.is_error && err.content.contains("disabled"), "{err:?}");
+        assert_eq!(orchestrator.agent().cache_diagnostics().tools_breaks, 0);
     }
 
     #[tokio::test]
-    async fn disabled_orchestrator_supports_plan_read_only_without_model_swap_or_handoff_tools() {
+    async fn disabled_orchestrator_supports_plan_read_only_without_model_swap_or_schema_churn() {
         let dir = tempfile::tempdir().unwrap();
-        let provider = Arc::new(ScriptedProvider::new("single", vec![text_round("planned")]));
+        let provider = Arc::new(ScriptedProvider::new(
+            "single",
+            vec![
+                tool_round("w1", "Write", r#"{"path":"nope.txt","content":"x"}"#),
+                text_round("planned"),
+            ],
+        ));
         let mut agent = Agent::new(
             provider.clone(),
             ToolRegistry::core(),
@@ -1901,16 +1930,13 @@ mod tests {
         assert_eq!(orchestrator.agent().model(), "my-active-model");
 
         orchestrator.turn("inspect", |_| {}).await.unwrap();
+        assert!(!dir.path().join("nope.txt").exists());
         let req = provider.requests.lock().unwrap().pop().unwrap();
-        let tools: Vec<String> = req.tools.into_iter().map(|t| t.name).collect();
-        assert!(tools.contains(&"Read".to_string()));
-        assert!(tools.contains(&"web_search".to_string()));
-        assert!(tools.contains(&"web_fetch".to_string()));
-        assert!(!tools.contains(&"Edit".to_string()));
-        assert!(!tools.contains(&"apply_patch".to_string()));
-        assert!(!tools.contains(&"Bash".to_string()));
-        assert!(!tools.contains(&EXIT_PLAN_MODE.to_string()));
         assert_eq!(req.system.as_deref(), Some("Custom Agent Prompt"));
+        let tail = format!("{:?}", req.messages.last().unwrap());
+        assert!(tail.contains("<plan_mode>"), "{tail}");
+        assert_eq!(orchestrator.agent().cache_diagnostics().tools_breaks, 0);
+        assert_eq!(orchestrator.agent().cache_diagnostics().system_breaks, 0);
     }
 
     #[test]
@@ -2018,10 +2044,25 @@ mod tests {
         orch.turn("stop and check tests instead", |_| {})
             .await
             .unwrap();
+        let last_text = |reqs: &[ChatRequest]| -> String {
+            reqs.last()
+                .and_then(|r| r.messages.last())
+                .map(|m| {
+                    m.content
+                        .iter()
+                        .filter_map(|b| match b {
+                            myriad_wire::ContentBlock::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        };
         {
             let reqs = planner_prov.requests.lock().unwrap();
-            let sys = reqs.last().unwrap().system.as_deref().unwrap();
-            assert!(sys.contains("reason=\"user_interrupt\""), "{sys}");
+            let tail = last_text(&reqs);
+            assert!(tail.contains("reason=\"user_interrupt\""), "{tail}");
         }
 
         // Subsequent turn clears the consumed user_interrupt review
@@ -2029,8 +2070,8 @@ mod tests {
         orch.turn("next question", |_| {}).await.unwrap();
         {
             let reqs = planner_prov.requests.lock().unwrap();
-            let sys = reqs.last().unwrap().system.as_deref().unwrap();
-            assert!(!sys.contains("<plan_review"), "{sys}");
+            let tail = last_text(&reqs);
+            assert!(!tail.contains("<plan_review"), "{tail}");
         }
     }
 

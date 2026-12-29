@@ -2952,6 +2952,16 @@ mod tests {
     }
 
     #[test]
+    fn watchdog_pause_is_visible_in_compact_mode() {
+        use myriad_core::watchdog::{Report, Stage};
+        let mut app = App::new("/ws", "m");
+        app.ingest(crate::UiEvent::Turn(myriad_core::stream::TurnEvent::Watchdog {
+            report: Report::new(Stage::Paused, "Repeated reasoning paused"),
+        }));
+        assert!(buffer_text(&app, 60, 15).contains("Repeated reasoning paused"));
+    }
+
+    #[test]
     fn routing_explanation_expands_on_demand() {
         let mut app = App::new("/ws", "m");
         app.ingest(crate::UiEvent::Turn(

@@ -1737,6 +1737,15 @@ impl App {
                     self.ingest_turn_into(*event, child, Some(&id));
                 }
             }
+            TurnEvent::Watchdog { report } => {
+                use myriad_core::watchdog::Stage;
+                let level = if matches!(report.stage, Stage::Paused | Stage::Recovering) {
+                    NoticeLevel::Warn
+                } else {
+                    NoticeLevel::Info
+                };
+                Self::push_scoped(items, Item::Notice { level, text: report.message });
+            }
             TurnEvent::Routing { route } => {
                 if scope.is_none() {
                     Self::push_scoped(

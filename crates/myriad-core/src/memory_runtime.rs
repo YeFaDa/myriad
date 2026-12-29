@@ -13,17 +13,14 @@ use crate::config::MemoryConfig;
 use crate::memory::ProjectMemory;
 use crate::session::SessionMeta;
 
-pub(crate) fn spec(writable: bool, learn: bool) -> ToolSpec {
-    let mut actions = if writable {
-        vec!["index", "read", "write", "forget"]
-    } else {
-        vec!["index", "read"]
-    };
+/// Stable tool schema for `memory`. Read-only mode restrictions are enforced
+/// at dispatch time in [`MemoryRuntime::execute`] so `Plan ↔ Execute` switches
+/// never mutate the cached tool schema prefix.
+pub(crate) fn spec(learn: bool) -> ToolSpec {
+    let mut actions = vec!["index", "read", "write", "forget"];
     if learn {
         actions.push("outcomes");
-        if writable {
-            actions.push("clear_outcomes");
-        }
+        actions.push("clear_outcomes");
     }
     ToolSpec {
         name: "memory".into(),
@@ -143,6 +140,13 @@ impl MemoryRuntime {
         if let Ok(rows) = self.store.observations(Some((label, passed))) {
             self.outcomes = rows
         }
+    }
+
+    pub fn dynamic_context(&self) -> Option<String> {
+        let mut out = String::new();
+        self.append_context(&mut out);
+        let trimmed = out.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
     pub fn append_context(&self, system: &mut String) {

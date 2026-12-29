@@ -465,6 +465,7 @@ mod tests {
             temperature: None,
             reasoning_effort: Some("medium".into()),
             session_id: None,
+            cache_ttl: None,
         };
         let body = build_body(&request);
         assert_eq!(body["instructions"], "sys");

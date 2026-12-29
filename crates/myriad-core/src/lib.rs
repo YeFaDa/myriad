@@ -21,6 +21,7 @@ pub mod skills;
 pub mod stream;
 pub mod subagent;
 pub mod vault;
+pub mod watchdog;
 
 pub use agent::{Agent, AgentEvent, AgentOptions, RevertOutcome, TurnOutcome};
 pub use artifacts::ArtifactStore;

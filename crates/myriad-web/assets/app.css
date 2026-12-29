@@ -3606,6 +3606,8 @@ input::placeholder { color: var(--faint); }
   .coui-switch { outline: 1px solid ButtonText; }
   .switch-thumb { forced-color-adjust: none; background: ButtonText; }
 }
+.watchdog { color: var(--muted); font-size: 13px; }
+.watchdog button { margin-inline-start: 8px; }
 .route-step { color: var(--muted); font-size: var(--fs-label); margin: 6px 0 12px; }
 .route-step summary {
   display: flex;

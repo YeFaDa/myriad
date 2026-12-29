@@ -18,6 +18,7 @@ const EXTENSION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Build a [`ToolContext`] with configured hooks, OS sandbox, and approval policy.
 pub fn build_tool_context(config: &Config, cwd: &Path) -> anyhow::Result<ToolContext> {
     let mut ctx = ToolContext::new(cwd).with_hooks(config.hooks.hooks());
+    ctx.watchdog = config.reasoning.watchdog;
     ctx.budget = Arc::new(myriad_tools::budget::Budget::from_spec(
         &config.budget.to_spec(),
     ));

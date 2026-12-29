@@ -26,6 +26,8 @@ pub struct ChatRequest {
     pub reasoning_effort: Option<String>,
     /// Stable per-session identifier used for gateway affinity & prompt caching.
     pub session_id: Option<String>,
+    /// Optional Anthropic prompt-cache TTL (`"5m"` or `"1h"`).
+    pub cache_ttl: Option<String>,
 }
 
 /// Returns true only for OpenCode Go endpoints (`host=opencode.ai` or `*.opencode.ai`,

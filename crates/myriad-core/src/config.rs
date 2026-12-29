@@ -354,6 +354,18 @@ pub struct AgentConfig {
     pub max_tool_rounds: Option<usize>,
     /// Role profile name loaded from `profiles/<name>.md`.
     pub profile: Option<String>,
+    /// Optional Anthropic prompt-cache TTL (`"5m"` or `"1h"`).
+    pub cache_ttl: Option<String>,
+}
+
+impl AgentConfig {
+    pub fn normalized_cache_ttl(&self) -> Option<String> {
+        match self.cache_ttl.as_deref().map(str::trim) {
+            Some("1h") => Some("1h".into()),
+            Some("5m") => Some("5m".into()),
+            _ => None,
+        }
+    }
 }
 
 /// Global resource limits.
@@ -631,10 +643,17 @@ impl ApprovalConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct ReasoningConfig {
+    pub watchdog: myriad_tools::context::WatchdogConfig,
+}
+
 /// Root configuration document.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub reasoning: ReasoningConfig,
     pub agent: AgentConfig,
     pub routing: RoutingConfig,
     pub memory: MemoryConfig,

@@ -17,15 +17,21 @@ impl Agent {
             .collect();
         names.sort_by_key(|name| (self.discovered.contains(name), name.clone()));
         names.truncate(8);
-        for name in &names {
-            if !self.discovered.contains(name) {
-                self.discovered.push(name.clone())
+        if !names.is_empty() {
+            for name in &names {
+                if !self.discovered.contains(name) {
+                    self.discovered.push(name.clone())
+                }
             }
+            let discovered = self.discovered.clone();
+            let _ = self.session.update_meta(|m| {
+                m.discovered_tools = discovered;
+            });
         }
         LocalToolResult::ok(format!("Available next round: {names:?}"))
     }
 
-    pub(super) fn request_tools(&self, memory_writable: bool) -> Vec<ToolSpec> {
+    pub(super) fn request_tools(&self) -> Vec<ToolSpec> {
         let mut specs = vec![];
         let mut extensions = BTreeMap::new();
         let schema = |t: &myriad_tools::ToolSpec| ToolSpec {
@@ -34,10 +40,10 @@ impl Agent {
             input_schema: t.input_schema.clone(),
         };
         for (spec, deferred) in self.tools.catalog() {
-            if !self.tool_allowed(&spec.name) {
+            if !self.tool_schema_allowed(&spec.name) {
                 continue;
             }
-            if deferred && self.tool_allowed("ToolSearch") {
+            if deferred && self.tool_schema_allowed("ToolSearch") {
                 extensions.insert(&spec.name, spec);
             } else {
                 specs.push(schema(spec));
@@ -54,14 +60,14 @@ impl Agent {
                 }),
             });
         }
-        if self.memory.is_some() && self.tool_allowed("memory") {
+        if self.memory.is_some() && self.tool_schema_allowed("memory") {
             let learn = self.memory.as_ref().is_some_and(|m| m.learning());
-            specs.push(crate::memory_runtime::spec(memory_writable, learn));
+            specs.push(crate::memory_runtime::spec(learn));
         }
         // Model-driven context management (billion-context style)
         // is one stable meta-tool so it cannot consume several
         // provider tool slots or drift across mode allowlists.
-        if self.tool_allowed("context") {
+        if self.tool_schema_allowed("context") {
             specs.push(ToolSpec {
                 name: "context".into(),
                 description: "Manage reversible conversation context. pin/unpin protects/releases one projected message using start. action=fold replaces a projected message range with your summary; action=unfold restores a fold; action=search searches visible and folded history. Fold indices are projected indices and never split tool_call/tool_result pairs.".into(),

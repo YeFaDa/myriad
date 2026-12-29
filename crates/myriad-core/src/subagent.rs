@@ -532,14 +532,20 @@ impl Tool for SubagentTool {
 
         let role = role.or_else(|| tree.meta().agent.as_deref()?.strip_prefix("subagent:"));
         let role_label = role.unwrap_or("general").to_string();
+        // Share the exact static base prompt + project rules with the main agent
+        // so parallel subagents reuse the provider KV cache prefix.
         let mut system = SystemPrompt::new();
+        if let Some(rules) = crate::prompt::discover_project_rules(ctx.root()) {
+            system = system.project_rules(rules);
+        }
+        let mut child_suffix_parts = Vec::new();
         if let Some(role_name) = role
             && let Ok(instructions) =
                 crate::prompt::load_profile_from(&self.profile_dirs, role_name)
         {
-            system = system.role(role_name, instructions);
+            child_suffix_parts.push(format!("## Role: {role_name}\n\n{}", instructions.trim()));
         }
-        system = system.dynamic(format!(
+        child_suffix_parts.push(format!(
             "Subagent mode (read_only={read_only}). Return a concise, evidence-backed summary."
         ));
 
@@ -663,8 +669,9 @@ impl Tool for SubagentTool {
         )
         .with_session(tree);
         child.set_context_limit(resolved_slot.context_limit);
+        child.set_turn_suffix(Some(child_suffix_parts.join("\n\n")));
         if read_only {
-            child.set_allowlist(Some(vec![
+            child.set_dispatch_allowlist(Some(vec![
                 "Read".into(),
                 "Grep".into(),
                 "Symbols".into(),

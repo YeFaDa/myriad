@@ -484,11 +484,14 @@ impl DaemonState {
         options.memory = config.memory;
         options.memory.extraction = false;
         options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
+        options.cache_ttl = config.agent.normalized_cache_ttl();
         options.system = system.render();
+        let mut context = ToolContext::new(&workspace);
+        context.watchdog = config.reasoning.watchdog;
         let agent = Agent::new(
             Arc::clone(&provider),
             tools,
-            ToolContext::new(&workspace),
+            context,
             options,
         )
         .with_session(tree);
@@ -1087,10 +1090,12 @@ impl DaemonState {
                             let mut options = AgentOptions::new(&resolved_model);
                             options.system = system.render();
                             options.reasoning_effort = resolved_effort;
+                            let mut context = ToolContext::new(&ctx.worktree.path);
+                            context.watchdog = config.reasoning.watchdog;
                             let mut agent = Agent::new(
                                 provider,
                                 ToolRegistry::core(),
-                                ToolContext::new(&ctx.worktree.path),
+                                context,
                                 options,
                             );
                             if read_only {

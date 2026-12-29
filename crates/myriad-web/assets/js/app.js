@@ -3498,6 +3498,37 @@ function handleTurnEvent(turn, event) {
     case 'subagent':
       appendSubagentEvent(turn, event);
       break;
+    case 'watchdog': {
+      const { stage, message } = event.report;
+      if (stage !== 'waiting') {
+        finalizeThinkingBlock(turn.thinking);
+        clearTurnPending(turn);
+      }
+      if (!turn.watchdog) {
+        turn.watchdog = h('details', { class: 'watchdog reply-details' }, [
+          h('summary', { 'aria-live': 'polite' }),
+        ]);
+      }
+      const notice = turn.watchdog;
+      const summary = notice.firstElementChild;
+      if (summary.textContent) notice.append(h('div', { text: summary.textContent }));
+      summary.textContent = message;
+      turn.el.append(notice);
+      if (stage === 'paused' && !turn.nested) {
+        turn.el.append(h('div', { class: 'watchdog' }, [
+          h('button', {
+            type: 'button', class: 'btn small', text: 'Draft retry',
+            onclick: () => stagePrompt('Continue from the verified results. Check what already ran before taking a new step.'),
+          }),
+          h('button', {
+            type: 'button', class: 'btn small', text: 'Give guidance',
+            onclick: () => input.focus(),
+          }),
+        ]));
+      }
+      pinToBottom();
+      break;
+    }
     case 'routing':
       appendRoute(turn, event.route);
       break;

@@ -987,6 +987,7 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
     let mut options = AgentOptions::new(&config.model);
     options.memory = guard.config.memory;
     options.max_tool_rounds = guard.config.agent.max_tool_rounds.filter(|&r| r > 0);
+    options.cache_ttl = guard.config.agent.normalized_cache_ttl();
     let cached_models = config.cached_models();
     options.reasoning_effort = cached_models
         .iter()
@@ -3382,7 +3383,7 @@ async fn optimize(state: &Arc<Mutex<WebState>>) -> Response {
     let slot = orchestrator.try_lock().ok();
     let orch = slot.as_ref().and_then(|slot| slot.as_ref());
 
-    let (guardrails, compaction, folds) = match orch {
+    let (guardrails, compaction, folds, cache) = match orch {
         Some(orch) => (
             json!({
                 "max_steps": orch.guardrails().max_steps,
@@ -3391,6 +3392,7 @@ async fn optimize(state: &Arc<Mutex<WebState>>) -> Response {
             }),
             orch.agent().compaction().status(&orch.agent().history()),
             orch.agent().compaction().folds().to_vec(),
+            orch.agent().cache_diagnostics().clone(),
         ),
         None => (
             json!({
@@ -3400,6 +3402,7 @@ async fn optimize(state: &Arc<Mutex<WebState>>) -> Response {
             }),
             CompactionIndex::new().status(&[]),
             Vec::new(),
+            myriad_core::agent::CacheDiagnostics::default(),
         ),
     };
     let max_steps = guardrails["max_steps"].as_u64().unwrap_or(32) as usize;
@@ -3425,6 +3428,7 @@ async fn optimize(state: &Arc<Mutex<WebState>>) -> Response {
             "refine_prompt_patch": guard.friction.propose_profile_patch("", 1),
             "compaction": compaction,
             "folds": folds,
+            "cache": cache,
             "playbook": {
                 "active": guard.playbook.active(),
                 "versions": guard.playbook.entries().len(),

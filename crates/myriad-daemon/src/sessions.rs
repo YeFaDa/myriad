@@ -672,6 +672,7 @@ async fn build_live_session(
     let mut options = AgentOptions::new(&model);
     options.memory = config.memory;
     options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
+    options.cache_ttl = config.agent.normalized_cache_ttl();
     options.system = render_system_prompt(
         base_prompt.as_deref(),
         &config,

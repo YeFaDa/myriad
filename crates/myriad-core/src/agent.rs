@@ -95,6 +95,8 @@ pub struct AgentOptions {
     pub max_empty_continuations: usize,
     /// Optional wall-clock limit for an entire turn (`None` = unlimited).
     pub turn_timeout: Option<Duration>,
+    /// Optional Anthropic prompt-cache TTL (`"5m"` or `"1h"`).
+    pub cache_ttl: Option<String>,
     pub memory: crate::config::MemoryConfig,
 }
 
@@ -112,14 +114,60 @@ impl AgentOptions {
             max_stagnant_rounds: 3,
             max_empty_continuations: 3,
             turn_timeout: None,
+            cache_ttl: None,
             memory: Default::default(),
         }
+    }
+}
+
+/// Prefix-stability diagnostics collected across model rounds in a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CacheDiagnostics {
+    pub rounds: u64,
+    pub stable_rounds: u64,
+    pub tools_breaks: u64,
+    pub system_breaks: u64,
+    pub prefix_breaks: u64,
+    pub last_break_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheFingerprint {
+    tools_hash: u64,
+    system_hash: u64,
+    first_msg_hash: Option<u64>,
+    msg_count: usize,
+}
+
+fn hash_cache_value<T: std::hash::Hash>(value: &T) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn cache_fingerprint(
+    tools: &[ToolSpec],
+    system: Option<&str>,
+    messages: &[Message],
+) -> CacheFingerprint {
+    let tools_key: Vec<(&str, &str, String)> = tools
+        .iter()
+        .map(|t| (t.name.as_str(), t.description.as_str(), t.input_schema.to_string()))
+        .collect();
+    let first_msg_hash = messages.first().and_then(|m| serde_json::to_string(m).ok()).map(|s| hash_cache_value(&s));
+    CacheFingerprint {
+        tools_hash: hash_cache_value(&tools_key),
+        system_hash: hash_cache_value(&system),
+        first_msg_hash,
+        msg_count: messages.len(),
     }
 }
 
 /// Incremental notifications emitted during a turn.
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
+    Watchdog(crate::watchdog::Report),
     Routing(crate::routing::RouteEvent),
     TextDelta(String),
     ThinkingDelta(String),
@@ -198,6 +246,10 @@ pub struct Agent {
     artifacts: ArtifactStore,
     allowlist: Option<Vec<String>>,
     denylist: Option<Vec<String>>,
+    /// Dispatch-only allowlist (enforces mode permissions without mutating cached tool schemas).
+    dispatch_allowlist: Option<Vec<String>>,
+    /// Dispatch-only denylist (enforces mode restrictions without mutating cached tool schemas).
+    dispatch_denylist: Option<Vec<String>>,
     pub(crate) route: Option<crate::routing::Route>,
     turn_suffix: Option<String>,
     last_revert: Option<UndoSnapshot>,
@@ -208,6 +260,8 @@ pub struct Agent {
     memory: Option<crate::memory_runtime::MemoryRuntime>,
     /// Model context window in tokens, when the catalog knows it.
     context_limit: Option<u64>,
+    last_cache_fp: Option<CacheFingerprint>,
+    cache_diag: CacheDiagnostics,
     /// Live-catalog effort ladder for the current model, when known.
     /// `None` means the catalog has nothing to say (not loaded or model
     /// unlisted), so the selection is retained. `Some(levels)` is
@@ -256,6 +310,8 @@ impl Agent {
             artifacts,
             allowlist: None,
             denylist: None,
+            dispatch_allowlist: None,
+            dispatch_denylist: None,
             route: None,
             turn_suffix: None,
             last_revert: None,
@@ -263,6 +319,8 @@ impl Agent {
             compaction: CompactionIndex::new(),
             memory: None,
             context_limit: None,
+            last_cache_fp: None,
+            cache_diag: CacheDiagnostics::default(),
             effort_levels: None,
         }
     }
@@ -274,6 +332,7 @@ impl Agent {
     }
 
     pub fn inherit_worker_policy(&mut self, parent: &ToolContext) {
+        self.ctx.watchdog = parent.watchdog;
         self.ctx.budget = parent.budget.clone();
         self.ctx = self.ctx.clone().with_hooks(parent.hooks().clone());
         if let Some(policy) = parent.approval() {
@@ -314,14 +373,29 @@ impl Agent {
         self
     }
 
-    /// Restrict which tools may run and are advertised (used by Plan mode).
+    /// Restrict which tools may run and are advertised (explicit static filter).
     pub fn set_allowlist(&mut self, tools: Option<Vec<String>>) {
         self.allowlist = tools;
     }
 
-    /// Hide specific tools from schema and reject at dispatch (e.g. control tools when `/orch` is off).
+    /// Hide specific tools from schema and reject at dispatch (explicit static filter).
     pub fn set_denylist(&mut self, tools: Option<Vec<String>>) {
         self.denylist = tools;
+    }
+
+    /// Restrict which tools may execute at dispatch without altering cached tool schemas.
+    pub fn set_dispatch_allowlist(&mut self, tools: Option<Vec<String>>) {
+        self.dispatch_allowlist = tools;
+    }
+
+    /// Block specific tools at dispatch without altering cached tool schemas.
+    pub fn set_dispatch_denylist(&mut self, tools: Option<Vec<String>>) {
+        self.dispatch_denylist = tools;
+    }
+
+    /// Prefix-stability diagnostics observed across rounds in this session.
+    pub fn cache_diagnostics(&self) -> &CacheDiagnostics {
+        &self.cache_diag
     }
 
     /// Static options and guardrails configured for this agent.
@@ -519,12 +593,24 @@ impl Agent {
         self.ctx.root().ancestors().any(|p| p.join(".git").exists())
     }
 
-    fn tool_allowed(&self, name: &str) -> bool {
+    fn tool_schema_allowed(&self, name: &str) -> bool {
         self.allowlist
             .as_ref()
             .is_none_or(|tools| tools.iter().any(|t| t == name))
             && !self
                 .denylist
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|t| t == name))
+    }
+
+    fn tool_allowed(&self, name: &str) -> bool {
+        self.tool_schema_allowed(name)
+            && self
+                .dispatch_allowlist
+                .as_ref()
+                .is_none_or(|tools| tools.iter().any(|t| t == name))
+            && !self
+                .dispatch_denylist
                 .as_ref()
                 .is_some_and(|tools| tools.iter().any(|t| t == name))
     }
@@ -544,6 +630,9 @@ impl Agent {
         }
         self.sync_session_identity();
         self.compaction = session.saved_compaction().clone();
+        self.discovered = session.meta().discovered_tools.clone();
+        self.last_cache_fp = None;
+        self.cache_diag = CacheDiagnostics::default();
         self.session = session;
         self.bind_memory();
         self
@@ -559,6 +648,9 @@ impl Agent {
         self.ctx.clear_read_access();
         self.sync_session_identity();
         self.compaction = session.saved_compaction().clone();
+        self.discovered = session.meta().discovered_tools.clone();
+        self.last_cache_fp = None;
+        self.cache_diag = CacheDiagnostics::default();
         self.session = session;
         self.bind_memory();
         self.last_revert = None;
@@ -801,6 +893,11 @@ impl Agent {
         on_event: &mut impl FnMut(AgentEvent),
         progress_rx: &mut tokio::sync::mpsc::Receiver<myriad_tools::context::ToolProgress>,
     ) -> anyhow::Result<TurnOutcome> {
+        use crate::watchdog::{Detector, Report, Stage};
+        let policy = self.ctx.watchdog;
+        let mut recoveries = 0u8;
+        let mut recovering = false;
+        let mut previous_actions = std::collections::HashSet::new();
         let mut generation_ms = 0u64;
         let mut rounds = 0;
         let deadline = self
@@ -813,7 +910,7 @@ impl Agent {
             .turn_timeout
             .map(|d| format!("timeout:{}s", d.as_secs()))
             .unwrap_or_else(|| "timeout".to_string());
-        let mut last_round_sig: Option<Vec<(String, String)>> = None;
+        let mut last_round_sig = None;
         let mut repeated_rounds: usize = 0;
         let mut consecutive_error_rounds: usize = 0;
         let mut empty_continuations: usize = 0;
@@ -864,7 +961,7 @@ impl Agent {
             }
             // A cancellation that landed between rounds ends the turn before we
             // spend another provider request.
-            if rounds > 1 && self.cancel_requested() {
+            if (rounds > 1 || recovering) && self.cancel_requested() {
                 return Ok(TurnOutcome {
                     text: last_text,
                     usage: last_usage,
@@ -875,14 +972,19 @@ impl Agent {
                 });
             }
 
-            let mut system = match &self.turn_suffix {
-                Some(suffix) if !suffix.trim().is_empty() => {
-                    format!("{}\n\n{}", self.options.system.trim_end(), suffix.trim())
-                }
-                _ => self.options.system.clone(),
-            };
+            // Keep `system` completely static across rounds so the KV cache
+            // prefix (`tools -> system -> messages`) never invalidates on mode,
+            // routing, review, or memory updates. Dynamic instructions travel
+            // in an ephemeral trailing `<system-reminder>` user message instead.
+            let system = self.options.system.clone();
+            let mut reminders: Vec<String> = Vec::new();
+            if let Some(suffix) = &self.turn_suffix
+                && !suffix.trim().is_empty()
+            {
+                reminders.push(suffix.trim().to_string());
+            }
             if let Some(route) = &self.route {
-                system.push_str(&format!("\n\n<routing>{}</routing>", route.guidance()));
+                reminders.push(format!("<routing>{}</routing>", route.guidance()));
             }
             let history = self.session.active_history();
             if self
@@ -898,43 +1000,100 @@ impl Agent {
             let memory_writable = self.tool_allowed("Write");
             if self.tool_allowed("memory")
                 && let Some(memory) = &self.memory
+                && let Some(ctx_text) = memory.dynamic_context()
             {
-                memory.append_context(&mut system);
+                reminders.push(ctx_text);
+            }
+            let tools = self.request_tools();
+            let mut messages = self.compaction.project(&history);
+            let fp = cache_fingerprint(&tools, Some(system.as_str()), &messages);
+            self.cache_diag.rounds += 1;
+            if let Some(prev) = self.last_cache_fp {
+                let mut broke = false;
+                if prev.tools_hash != fp.tools_hash {
+                    self.cache_diag.tools_breaks += 1;
+                    self.cache_diag.last_break_reason = Some("tools_changed".into());
+                    broke = true;
+                } else if prev.system_hash != fp.system_hash {
+                    self.cache_diag.system_breaks += 1;
+                    self.cache_diag.last_break_reason = Some("system_changed".into());
+                    broke = true;
+                } else if prev.first_msg_hash != fp.first_msg_hash && fp.msg_count >= prev.msg_count
+                {
+                    self.cache_diag.prefix_breaks += 1;
+                    self.cache_diag.last_break_reason = Some("message_prefix_changed".into());
+                    broke = true;
+                }
+                if !broke {
+                    self.cache_diag.stable_rounds += 1;
+                }
+            }
+            self.last_cache_fp = Some(fp);
+            let mut effort = self.options.reasoning_effort.clone();
+            let mut max_tokens = self.options.max_tokens;
+            if recovering {
+                reminders.push(crate::watchdog::GUIDANCE.into());
+                if recoveries >= 2 && policy.reduce_effort {
+                    if let Some(lower) = crate::watchdog::lower_effort(
+                        &self.options.model,
+                        effort.as_deref(),
+                        self.effort_levels.as_deref(),
+                    ) {
+                        effort = Some(lower);
+                    }
+                    max_tokens = Some(max_tokens.unwrap_or(8192).min(8192));
+                }
+            }
+            if !reminders.is_empty() {
+                messages.push(Message::user(format!(
+                    "<system-reminder>\n{}\n</system-reminder>",
+                    reminders.join("\n\n")
+                )));
             }
             let request = ChatRequest {
                 model: self.options.model.clone(),
                 system: Some(system),
-                messages: self.compaction.project(&history),
-                // Plan mode hides write tools from the schema as well as
-                // rejecting them at dispatch time (defence in depth).
-                tools: self.request_tools(memory_writable),
-                max_tokens: self.options.max_tokens,
+                messages,
+                // Mode/permission restrictions are enforced at dispatch so the
+                // cached tool schema prefix stays identical across Plan/Execute.
+                tools,
+                max_tokens,
                 temperature: self.options.temperature,
-                reasoning_effort: self.options.reasoning_effort.clone(),
+                reasoning_effort: effort.clone(),
                 session_id: Some(self.session_id.clone()),
+                cache_ttl: self.options.cache_ttl.clone(),
             };
             let generation_started = Instant::now();
-            let mut timed_out_stream = false;
-            let stream = tokio::select! {
-                _ = wait_for_cancel(&mut self.cancel) => {
-                    return Ok(TurnOutcome {
-                        text: last_text,
-                        usage: last_usage,
-                        stop_reason: StopReason::Other("interrupted".into()),
-                        model: self.options.model.clone(),
-                        reasoning_effort: self.options.reasoning_effort.clone(),
-                        elapsed_ms: generation_ms
-                            .saturating_add(generation_started.elapsed().as_millis() as u64),
-                    });
+            let mut waiting = policy.enabled;
+            let warning = tokio::time::sleep(Duration::from_secs(90));
+            tokio::pin!(warning);
+            let stream = {
+                let mut opening = self.provider.stream(request);
+                loop {
+                    tokio::select! {
+                    _ = wait_for_cancel(&mut self.cancel) => {
+                        return Ok(TurnOutcome {
+                            text: last_text,
+                            usage: last_usage,
+                            stop_reason: StopReason::Other("interrupted".into()),
+                            model: self.options.model.clone(),
+                            reasoning_effort: self.options.reasoning_effort.clone(),
+                            elapsed_ms: generation_ms
+                                .saturating_add(generation_started.elapsed().as_millis() as u64),
+                        });
+                    }
+                    _ = sleep_until_deadline(deadline) => {
+                        break None;
+                    }
+                    _ = &mut warning, if waiting => {
+                        waiting = false;
+                        on_event(AgentEvent::Watchdog(Report::waiting()));
+                    }
+                    stream = &mut opening => break Some(stream?),
+                    }
                 }
-                _ = sleep_until_deadline(deadline) => {
-                    timed_out_stream = true;
-                    None
-                }
-                stream = self.provider.stream(request) => Some(stream?),
             };
             let Some(mut stream) = stream else {
-                let _ = timed_out_stream;
                 let reason = if self.ctx.budget.exhausted() {
                     "shared_budget_exhausted".into()
                 } else {
@@ -965,6 +1124,8 @@ impl Agent {
             let mut stop_reason = StopReason::EndTurn;
             let mut interrupted = false;
             let mut stream_timed_out = false;
+            let mut detector = Detector::default();
+            let mut repetition = None;
 
             loop {
                 if self.cancel_requested() {
@@ -981,6 +1142,11 @@ impl Agent {
                     _ = sleep_until_deadline(deadline) => {
                         timed_out = true;
                         None
+                    }
+                    _ = &mut warning, if waiting => {
+                        waiting = false;
+                        on_event(AgentEvent::Watchdog(Report::waiting()));
+                        continue;
                     }
                     event = stream.next() => event,
                     Some(progress) = progress_rx.recv() => {
@@ -999,12 +1165,31 @@ impl Agent {
                 let Some(event) = event else {
                     break;
                 };
-                match event? {
+                let event = event?;
+                if matches!(&event, StreamEvent::TextDelta { text } | StreamEvent::ThinkingDelta { text } if !text.is_empty())
+                    || matches!(&event, StreamEvent::ToolCallStart { .. })
+                {
+                    waiting = false;
+                }
+                match event {
                     StreamEvent::TextDelta { text: delta } => {
                         text.push_str(&delta);
                         on_event(AgentEvent::TextDelta(delta));
                     }
                     StreamEvent::ThinkingDelta { text: delta } => {
+                        if policy.enabled
+                            && let Some((confirmed, percent)) =
+                                detector.feed(&delta, policy.sensitivity)
+                        {
+                            if confirmed {
+                                repetition = Some(percent);
+                                break;
+                            }
+                            on_event(AgentEvent::Watchdog(Report::new(
+                                Stage::Observing,
+                                format!("Checking repeated reasoning ({percent}% overlap)"),
+                            )));
+                        }
                         on_event(AgentEvent::ThinkingDelta(delta));
                     }
                     StreamEvent::ThinkingSignature { .. } => {
@@ -1068,6 +1253,45 @@ impl Agent {
 
             generation_ms =
                 generation_ms.saturating_add(generation_started.elapsed().as_millis() as u64);
+
+            if !interrupted && !stream_timed_out {
+                last_usage.input_tokens += usage.input_tokens;
+                last_usage.output_tokens += usage.output_tokens;
+                last_usage.cache_read_tokens += usage.cache_read_tokens;
+                last_usage.cache_write_tokens += usage.cache_write_tokens;
+                last_usage.reasoning_tokens += usage.reasoning_tokens;
+            }
+            if let Some(percent) = repetition {
+                // Dropping this request discards incomplete signatures and tool calls.
+                // Only a pure thinking attempt can be transparently regenerated.
+                if recoveries >= policy.max_recoveries || !pending.is_empty() || !text.is_empty() {
+                    on_event(AgentEvent::Watchdog(Report::new(
+                        Stage::Paused,
+                        format!(
+                            "Paused after repeated reasoning ({percent}% overlap). Review progress and send guidance."
+                        ),
+                    )));
+                    return Ok(TurnOutcome {
+                        text: last_text,
+                        usage: last_usage,
+                        stop_reason: StopReason::Other("reasoning_paused".into()),
+                        model: self.options.model.clone(),
+                        reasoning_effort: effort,
+                        elapsed_ms: generation_ms,
+                    });
+                }
+                recoveries += 1;
+                recovering = true;
+                rounds -= 1;
+                on_event(AgentEvent::Watchdog(Report::new(
+                    Stage::Recovering,
+                    format!(
+                        "Repeated reasoning ({percent}% overlap). Retrying same model · {recoveries}/{}",
+                        policy.max_recoveries
+                    ),
+                )));
+                continue;
+            }
 
             if interrupted {
                 // Keep completed thinking blocks and streamed text, but never
@@ -1190,20 +1414,52 @@ impl Agent {
                 blocks.push(block);
             }
             blocks.extend(replay);
+            let round_sig: Vec<(String, String)> = calls
+                .iter()
+                .map(|c| (c.name.clone(), canonical_json(&c.arguments)))
+                .collect();
+
+            if policy.enabled {
+                let actions: Vec<_> = round_sig
+                    .iter()
+                    .filter(|(name, _)| name == "Subagent" || !is_parallel_read_only_tool(name))
+                    .map(hash_cache_value)
+                    .collect();
+                if recovering
+                    && actions
+                        .iter()
+                        .any(|action| previous_actions.contains(action))
+                {
+                    on_event(AgentEvent::Watchdog(Report::new(
+                        Stage::Paused,
+                        "Paused before repeating an earlier action. Check its result before continuing.",
+                    )));
+                    return Ok(TurnOutcome {
+                        text: last_text,
+                        usage: last_usage,
+                        stop_reason: StopReason::Other("reasoning_paused".into()),
+                        model: self.options.model.clone(),
+                        reasoning_effort: effort,
+                        elapsed_ms: generation_ms,
+                    });
+                }
+                previous_actions.extend(actions);
+                if recovering && (!calls.is_empty() || !text.trim().is_empty()) {
+                    on_event(AgentEvent::Watchdog(Report::new(
+                        Stage::Recovered,
+                        "Reasoning resumed",
+                    )));
+                }
+                recovering = false;
+            }
             let turn_spec = crate::orchestrator::ModelSpec::new(self.options.model.clone())
-                .with_effort(self.options.reasoning_effort.clone());
+                .with_effort(effort.clone());
             self.session
                 .append_with_model(Message::assistant(blocks), Some(turn_spec))?;
             if !last_text.is_empty() && !text.is_empty() {
                 last_text.push('\n');
             }
             last_text.push_str(&text);
-            last_usage.input_tokens += usage.input_tokens;
-            last_usage.output_tokens += usage.output_tokens;
-            last_usage.cache_read_tokens += usage.cache_read_tokens;
-            last_usage.cache_write_tokens += usage.cache_write_tokens;
-            last_usage.reasoning_tokens += usage.reasoning_tokens;
-
             if calls.is_empty() {
                 if text.trim().is_empty() {
                     empty_continuations += 1;
@@ -1228,7 +1484,7 @@ impl Agent {
                     usage: last_usage.clone(),
                     stop_reason,
                     model: self.options.model.clone(),
-                    reasoning_effort: self.options.reasoning_effort.clone(),
+                    reasoning_effort: effort,
                     elapsed_ms: generation_ms,
                 });
             }
@@ -1238,11 +1494,6 @@ impl Agent {
                 usage: last_usage.clone(),
                 elapsed_ms: generation_ms,
             });
-            let round_sig: Vec<(String, String)> = calls
-                .iter()
-                .map(|c| (c.name.clone(), canonical_json(&c.arguments)))
-                .collect();
-
             // All tool results of this round go into a single message:
             // Anthropic rejects consecutive `user` messages, so parallel
             // tool calls must not produce one message per result.
@@ -1527,15 +1778,28 @@ impl Agent {
                     elapsed_ms: generation_ms,
                 });
             }
-            if last_round_sig.as_ref() == Some(&round_sig) {
+            // A changed read result is progress. Retain the old hard limit
+            // for mutating tools even when they return varying output.
+            let observe_result = policy.enabled
+                && round_sig
+                    .iter()
+                    .all(|(name, _)| name != "Subagent" && is_parallel_read_only_tool(name));
+            let signature = (round_sig.clone(), observe_result.then_some(result_hash));
+            if last_round_sig.as_ref() == Some(&signature) {
                 repeated_rounds += 1;
             } else {
-                last_round_sig = Some(round_sig.clone());
+                last_round_sig = Some(signature);
                 repeated_rounds = 1;
             }
             if self.options.max_repeated_tool_calls > 0
                 && repeated_rounds >= self.options.max_repeated_tool_calls
             {
+                if policy.enabled {
+                    on_event(AgentEvent::Watchdog(Report::new(
+                        Stage::Paused,
+                        "Paused because tool calls and results keep repeating. Send guidance to continue.",
+                    )));
+                }
                 let first_name = round_sig
                     .first()
                     .map(|(name, _)| name.as_str())
@@ -1571,6 +1835,12 @@ impl Agent {
             if self.options.max_stagnant_rounds > 0
                 && (alternating_stagnant || consecutive_stagnant)
             {
+                if policy.enabled {
+                    on_event(AgentEvent::Watchdog(Report::new(
+                        Stage::Paused,
+                        "Paused because tool calls and results keep repeating. Send guidance to continue.",
+                    )));
+                }
                 return Ok(TurnOutcome {
                     text: last_text,
                     usage: last_usage,
@@ -1764,6 +2034,201 @@ mod tests {
         )
     }
 
+    fn looping() -> Vec<StreamEvent> {
+        vec![StreamEvent::ThinkingDelta {
+            text: "Let me reconsider this. ".repeat(220),
+        }]
+    }
+
+    fn solved() -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::TextDelta {
+                text: "done".into(),
+            },
+            StreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn watchdog_recovers_without_changing_model_history_or_static_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, requests) =
+            agent_with_requests(vec![looping(), looping(), solved()], dir.path());
+        agent.set_effort_levels(Some(vec!["medium".into(), "high".into()]));
+        agent.set_reasoning_effort(Some("high".into()));
+        agent.options.max_tool_rounds = Some(1);
+        let mut stages = vec![];
+        let out = agent
+            .run_turn("task", |e| {
+                if let AgentEvent::Watchdog(r) = e {
+                    stages.push(r.stage);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.text, "done");
+        assert_eq!(agent.history().len(), 2);
+        assert_eq!(agent.reasoning_effort(), Some("high"));
+        use crate::watchdog::Stage::*;
+        assert_eq!(stages, [Recovering, Recovering, Recovered]);
+        let req = requests.lock().unwrap();
+        assert_eq!(req.len(), 3);
+        for attempt in &req[1..] {
+            assert_eq!(attempt.model, req[0].model);
+            assert_eq!(attempt.system, req[0].system);
+            assert_eq!(attempt.tools, req[0].tools);
+            assert_eq!(attempt.session_id, req[0].session_id);
+            assert_eq!(attempt.messages[0], req[0].messages[0]);
+            assert!(format!("{:?}", attempt.messages.last()).contains("reasoning_recovery"));
+        }
+        assert_eq!(req[1].reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(req[2].reasoning_effort.as_deref(), Some("medium"));
+    }
+
+    #[tokio::test]
+    async fn watchdog_caps_retries_and_honors_disable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut agent, requests) =
+            agent_with_requests(vec![looping(), looping(), looping(), solved()], dir.path());
+        let out = agent.run_turn("task", |_| {}).await.unwrap();
+        assert_eq!(
+            out.stop_reason,
+            StopReason::Other("reasoning_paused".into())
+        );
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        assert_eq!(agent.history().len(), 1);
+        let mut events = looping();
+        events.extend(solved());
+        let mut agent = agent_with(vec![events], dir.path());
+        agent.ctx.watchdog.enabled = false;
+        let out = agent
+            .run_turn("task", |e| assert!(!matches!(e, AgentEvent::Watchdog(_))))
+            .await
+            .unwrap();
+        assert_eq!(out.text, "done");
+    }
+
+    #[tokio::test]
+    async fn watchdog_never_retries_partial_calls_or_user_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut partial = vec![StreamEvent::ToolCallStart {
+            id: "unfinished".into(),
+            name: "Write".into(),
+        }];
+        partial.extend(looping());
+        let (mut agent, requests) = agent_with_requests(vec![partial, solved()], dir.path());
+        let out = agent.run_turn("task", |_| {}).await.unwrap();
+        assert_eq!(
+            out.stop_reason,
+            StopReason::Other("reasoning_paused".into())
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(agent.history().len(), 1);
+        let (mut agent, requests) = agent_with_requests(vec![looping(), solved()], dir.path());
+        let (tx, rx) = watch::channel(0);
+        agent.set_cancel(Some(rx));
+        let out = agent
+            .run_turn("task", |e| {
+                if matches!(e, AgentEvent::Watchdog(_)) {
+                    tx.send(1).unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.stop_reason, StopReason::Other("interrupted".into()));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn watchdog_does_not_replay_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |id: &str| {
+            vec![
+                StreamEvent::ToolCallStart {
+                    id: id.into(),
+                    name: "Write".into(),
+                },
+                StreamEvent::ToolCallDelta {
+                    id: id.into(),
+                    arguments_delta: r#"{"path":"a.txt","content":"ok"}"#.into(),
+                },
+                StreamEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                    usage: Usage::default(),
+                },
+            ]
+        };
+        let mut agent = agent_with(vec![write("a"), looping(), write("b")], dir.path());
+        let mut writes = 0;
+        let out = agent
+            .run_turn("write", |e| {
+                if let AgentEvent::ToolCallFinished { .. } = e {
+                    writes += 1;
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(writes, 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "ok"
+        );
+        assert_eq!(agent.history().len(), 3);
+        assert_eq!(
+            out.stop_reason,
+            StopReason::Other("reasoning_paused".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn watchdog_allows_rerun_after_recovery_makes_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |id: &str, path: &str, content: &str| {
+            vec![
+                StreamEvent::ToolCallStart {
+                    id: id.into(),
+                    name: "Write".into(),
+                },
+                StreamEvent::ToolCallDelta {
+                    id: id.into(),
+                    arguments_delta: format!(r#"{{"path":"{path}","content":"{content}"}}"#),
+                },
+                StreamEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                    usage: Usage::default(),
+                },
+            ]
+        };
+        let done = vec![
+            StreamEvent::TextDelta {
+                text: "verified".into(),
+            },
+            StreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+            },
+        ];
+        // Round 1 writes a.txt -> Round 2 loops then recovers by writing b.txt
+        // -> Round 3 legitimately writes a.txt again (e.g. re-running a check after edit).
+        let mut agent = agent_with(
+            vec![
+                write("1", "a.txt", "v1"),
+                looping(),
+                write("2", "b.txt", "fix"),
+                write("3", "a.txt", "v1"),
+                done,
+            ],
+            dir.path(),
+        );
+        let out = agent.run_turn("fix and recheck", |_| {}).await.unwrap();
+        assert_eq!(out.stop_reason, StopReason::EndTurn);
+        assert_eq!(out.text, "verified");
+        assert!(dir.path().join("b.txt").exists());
+    }
+
     #[tokio::test]
     async fn project_memory_is_scoped_and_only_the_index_enters_the_prompt() {
         use crate::config::MemoryConfig;
@@ -1803,11 +2268,14 @@ mod tests {
         let requests = requests.lock().unwrap();
         let request = &requests[0];
         let system = request.system.as_deref().unwrap();
-        assert!(system.contains("preferred locale"));
-        assert!(!system.contains("private fact body"));
+        assert!(!system.contains("preferred locale"));
+        let reminder = format!("{:?}", request.messages.last().unwrap());
+        assert!(reminder.contains("<system-reminder>"), "{reminder}");
+        assert!(reminder.contains("preferred locale"), "{reminder}");
+        assert!(!reminder.contains("private fact body"), "{reminder}");
         assert_eq!(
             request.tools[0].input_schema["properties"]["action"]["enum"],
-            serde_json::json!(["index", "read"])
+            serde_json::json!(["index", "read", "write", "forget"])
         );
         let mut reopened = bind().unwrap();
         let read = serde_json::json!({"action":"read", "name":"language"});
@@ -1915,15 +2383,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut agent = agent_with(vec![], dir.path());
         agent.tools_mut().push(Box::new(Extension));
-        let initial = agent.request_tools(true);
+        let initial = agent.request_tools();
         assert!(initial.iter().any(|s| s.name == "ToolSearch"));
         assert!(!initial.iter().any(|s| s.name == "project__build"));
         agent.discover_tools(&serde_json::json!({"query":"compile"}));
-        let loaded = agent.request_tools(true);
+        let loaded = agent.request_tools();
         assert_eq!(&loaded[..initial.len()], initial.as_slice());
         assert_eq!(loaded.last().unwrap().name, "project__build");
         agent.set_allowlist(Some(vec!["Read".into()]));
-        assert_eq!(agent.request_tools(false).len(), 1);
+        assert_eq!(agent.request_tools().len(), 1);
+        agent.set_allowlist(None);
+        agent.set_dispatch_allowlist(Some(vec!["Read".into()]));
+        assert_eq!(agent.request_tools().len(), loaded.len());
     }
 
     struct SlowTool {

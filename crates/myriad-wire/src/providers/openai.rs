@@ -66,7 +66,7 @@ impl Provider for OpenAiCompat {
     }
 
     async fn stream(&self, request: ChatRequest) -> Result<EventStream> {
-        let body = build_body(&request);
+        let body = build_body_for(&request, &self.base_url);
         let dynamic_headers =
             crate::provider::attribution_headers(&self.base_url, request.session_id.as_deref());
         let response = self
@@ -131,8 +131,23 @@ impl Provider for OpenAiCompat {
     }
 }
 
+fn supports_prompt_cache_key(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("api.openai.com")
+            || host.to_ascii_lowercase().ends_with(".openai.com")
+    })
+}
+
 /// Build the JSON request body for a chat completion.
 pub fn build_body(request: &ChatRequest) -> Value {
+    build_body_for(request, "")
+}
+
+/// Build the JSON request body for a chat completion against `base_url`.
+pub fn build_body_for(request: &ChatRequest, base_url: &str) -> Value {
     let mut messages: Vec<Value> = Vec::new();
 
     if let Some(system) = &request.system {
@@ -141,13 +156,16 @@ pub fn build_body(request: &ChatRequest) -> Value {
 
     // DeepSeek only needs `reasoning_content` echoed back inside the current
     // user turn's tool-call loop; older turns are dropped to keep input small.
-    // A user-role message containing only tool results is still that turn.
+    // A user-role message containing only tool results (or an ephemeral
+    // `<system-reminder>`) is still part of that turn.
     let last_user = request.messages.iter().rposition(|message| {
         message.role == Role::User
-            && message
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::Text(text) if !text.is_empty()))
+            && message.content.iter().any(|block| match block {
+                ContentBlock::Text(text) => {
+                    !text.is_empty() && !text.trim_start().starts_with("<system-reminder>")
+                }
+                _ => false,
+            })
     });
 
     for (index, message) in request.messages.iter().enumerate() {
@@ -248,6 +266,14 @@ pub fn build_body(request: &ChatRequest) -> Value {
         "stream": true,
         "stream_options": { "include_usage": true },
     });
+    if supports_prompt_cache_key(base_url)
+        && let Some(sid) = request
+            .session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        body["prompt_cache_key"] = json!(sid);
+    }
     if let Some(max_tokens) = request.max_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
@@ -690,6 +716,7 @@ mod tests {
             temperature: None,
             reasoning_effort: Some("high".into()),
             session_id: None,
+            cache_ttl: None,
         };
         let body = build_body(&request);
         assert_eq!(body["messages"].as_array().unwrap().len(), 4);
@@ -777,6 +804,24 @@ mod tests {
             ..ChatRequest::default()
         };
         assert_eq!(build_body(&request)["reasoning_effort"], "max");
+    }
+
+    #[test]
+    fn prompt_cache_key_only_sent_to_openai_endpoints() {
+        let request = ChatRequest {
+            model: "gpt-4o".into(),
+            session_id: Some("sess-123".into()),
+            ..ChatRequest::default()
+        };
+        assert_eq!(
+            build_body_for(&request, "https://api.openai.com/v1")["prompt_cache_key"],
+            "sess-123"
+        );
+        assert!(
+            build_body_for(&request, "https://api.deepseek.com")
+                .get("prompt_cache_key")
+                .is_none()
+        );
     }
 
     #[test]

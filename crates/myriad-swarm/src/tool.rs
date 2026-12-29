@@ -494,16 +494,22 @@ impl SwarmTool {
         max_rounds: Option<usize>,
         timeout_secs: u64,
     ) -> Agent {
+        // Share the exact static base prompt + repo project rules across all
+        // workers (and with the main agent) to maximize KV-cache reuse.
         let mut system = SystemPrompt::new();
+        if let Some(rules) = discover_project_rules(&self.workspace) {
+            system = system.project_rules(rules);
+        }
+        let mut suffix_parts = Vec::new();
         if let Some(role_name) = role
             && let Ok(instructions) = load_profile_from(&self.profile_dirs, role_name)
         {
-            system = system.role(role_name, instructions);
+            suffix_parts.push(format!("## Role: {role_name}\n\n{}", instructions.trim()));
         }
-        if let Some(rules) = discover_project_rules(work_dir) {
-            system = system.project_rules(rules);
+        suffix_parts.push(format!("Worker directory: {}", work_dir.display()));
+        if read_only {
+            suffix_parts.push("Worker mode: read-only scout (write tools are disabled at dispatch).".into());
         }
-        system = system.dynamic(format!("Worker directory: {}", work_dir.display()));
 
         let mut options = AgentOptions::new(&slot.model);
         options.system = system.render();
@@ -526,8 +532,9 @@ impl SwarmTool {
             options,
         );
         agent.set_context_limit(slot.context_limit);
+        agent.set_turn_suffix(Some(suffix_parts.join("\n\n")));
         if read_only {
-            agent.set_allowlist(Some(vec![
+            agent.set_dispatch_allowlist(Some(vec![
                 "Read".into(),
                 "Grep".into(),
                 "Symbols".into(),
@@ -1181,9 +1188,12 @@ mod tests {
 
         let reqs = provider.requests.lock().unwrap();
         let tool_names: Vec<&str> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
-        assert!(!tool_names.contains(&"Edit"));
-        assert!(!tool_names.contains(&"Bash"));
+        // Tool schemas stay identical across scouts and full workers to share KV cache.
+        assert!(tool_names.contains(&"Edit"));
+        assert!(tool_names.contains(&"Bash"));
         assert!(tool_names.contains(&"Read"));
+        let tail = format!("{:?}", reqs[0].messages.last().unwrap());
+        assert!(tail.contains("read-only scout"), "{tail}");
     }
 
     #[test]

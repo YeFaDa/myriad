@@ -273,6 +273,8 @@ impl CompactionIndex {
         const MIN_KEEP_RECENT: usize = 2;
 
         let mut created = None;
+        let mut pass_fold_start: Option<usize> = None;
+        let mut pass_fold_id: Option<String> = None;
         // A few very large tool results can exhaust a window before there are
         // eight messages. Try smaller tails, preserving at least the last pair.
         for keep in (MIN_KEEP_RECENT..=KEEP_RECENT).rev().step_by(2) {
@@ -328,43 +330,61 @@ impl CompactionIndex {
                 }
                 continue;
             }
-            // Amortize prefix rewrites: extending an existing [0, covered)
-            // fold changes the first projected message (new id + summary),
-            // which busts the provider prompt cache. Only pay that when the
-            // uncovered growth is substantial (>= covered/2, min 8 messages)
-            // or the projection is beyond 2x budget (hard overflow). Small
-            // growth between tool rounds keeps the cached prefix intact;
-            // model-driven `fold` can still supersede explicitly.
-            if let Some(covered_end) = self
-                .folds
-                .iter()
-                .filter(|f| f.active && f.start == 0)
-                .map(|f| f.end)
-                .max()
-                && end > covered_end
-            {
-                let growth = end - covered_end;
-                let threshold = (covered_end / 2).max(8);
-                // A single large result can outweigh many ordinary messages.
-                let hard_overflow = projected_bytes > budget_bytes.saturating_mul(2)
-                    && projected_bytes_of(&messages[covered_end + 1..=end]) >= budget_bytes;
-                // Intermediate projections from this pass have not reached the
-                // provider, so there is no cached prefix to protect yet.
-                if created.is_none() && growth < threshold && !hard_overflow {
-                    return created;
+            // Append-only segmented compaction: freeze existing active fold
+            // markers so the cached message prefix stays byte-for-byte intact.
+            // Within a single `auto_fold()` call, extend the segment created
+            // in this pass rather than splitting one pass into tiny fragments.
+            // Only merge back to index 0 once more than 4 segments accumulate.
+            const MAX_ACTIVE_SEGMENTS: usize = 4;
+            let fold_start = if let Some(start) = pass_fold_start {
+                start
+            } else {
+                let active_folds: Vec<&FoldedRange> =
+                    self.folds.iter().filter(|f| f.active).collect();
+                let covered_end = active_folds.iter().map(|f| f.end).max();
+                if let Some(prev_end) = covered_end
+                    && end > prev_end
+                {
+                    let growth = end - prev_end;
+                    let threshold = (prev_end / 2).max(8);
+                    // A single large result can outweigh many ordinary messages.
+                    let hard_overflow = projected_bytes > budget_bytes.saturating_mul(2)
+                        && projected_bytes_of(&messages[prev_end + 1..=end]) >= budget_bytes;
+                    // Intermediate projections from this pass have not reached the
+                    // provider, so there is no cached prefix to protect yet.
+                    if growth < threshold && !hard_overflow {
+                        return created;
+                    }
+                    if active_folds.len() < MAX_ACTIVE_SEGMENTS && prev_end + 1 <= end {
+                        prev_end + 1
+                    } else {
+                        0
+                    }
+                } else {
+                    0
                 }
-            }
+            };
             // Re-folding a range that is already covered would only mint a new
             // id and change the request prefix, so reach further in instead.
-            if self
-                .folds
-                .iter()
-                .any(|f| f.active && f.start <= end && f.end >= end)
+            if pass_fold_id.is_none()
+                && self
+                    .folds
+                    .iter()
+                    .any(|f| f.active && f.start <= end && f.end >= end)
             {
                 continue;
             }
+            let mut fold_start = fold_start;
+            if fold_start > 0 {
+                while fold_start < end && is_tool_result_turn(&messages[fold_start]) {
+                    fold_start += 1;
+                }
+                if fold_start >= end {
+                    continue;
+                }
+            }
             let summary = {
-                let s = summarize_range(messages, 0, end);
+                let s = summarize_range(messages, fold_start, end);
                 let n = s.chars().count();
                 // A fold must be materially cheaper than the range it replaces.
                 // Keep enough evidence for continuity without allowing rich
@@ -376,9 +396,33 @@ impl CompactionIndex {
                     s
                 }
             };
-            let Ok(id) = self.fold(messages, 0, end, summary) else {
-                break;
+            let Ok(id) = self.fold(messages, fold_start, end, summary) else {
+                // Fall back to superseding from 0 only if segment boundaries cannot align.
+                if fold_start == 0 {
+                    break;
+                }
+                let fallback_summary = {
+                    let s = summarize_range(messages, 0, end);
+                    if s.chars().count() > 3000 {
+                        s.chars().take(3000).collect::<String>() + "…"
+                    } else {
+                        s
+                    }
+                };
+                let Ok(id) = self.fold(messages, 0, end, fallback_summary) else {
+                    break;
+                };
+                pass_fold_start = Some(0);
+                pass_fold_id = Some(id.clone());
+                created = Some(id);
+                projected_bytes = projected_bytes_of(&self.project(messages));
+                if projected_bytes <= budget_bytes {
+                    break;
+                }
+                continue;
             };
+            pass_fold_start = Some(fold_start);
+            pass_fold_id = Some(id.clone());
             created = Some(id);
             // Refresh the single projection after the fold changes it.
             projected_bytes = projected_bytes_of(&self.project(messages));
@@ -943,6 +987,39 @@ mod tests {
         assert!(projected.ends_with(&msgs[msgs.len() - 2..]));
         index.unfold(&id).unwrap();
         assert_eq!(index.project(&msgs), msgs);
+    }
+
+    #[test]
+    fn auto_fold_appends_segments_without_rewriting_existing_fold_marker() {
+        let mut msgs = Vec::new();
+        for i in 0..12 {
+            msgs.push(Message::user(format!("question {i} {}", "x".repeat(120))));
+            msgs.push(Message::assistant(vec![ContentBlock::text(
+                "answer ".repeat(40),
+            )]));
+        }
+
+        let mut index = CompactionIndex::new();
+        let first_id = index.auto_fold(&msgs, Some(200)).expect("first fold");
+        let first_marker = index.project(&msgs)[0].clone();
+
+        for i in 12..30 {
+            msgs.push(Message::user(format!("question {i} {}", "x".repeat(120))));
+            msgs.push(Message::assistant(vec![ContentBlock::text(
+                "answer ".repeat(40),
+            )]));
+        }
+        let second_id = index.auto_fold(&msgs, Some(200)).expect("second fold");
+        assert_ne!(first_id, second_id);
+
+        let projected = index.project(&msgs);
+        assert_eq!(
+            projected[0], first_marker,
+            "first fold marker must remain byte-for-byte frozen to preserve prompt cache"
+        );
+        let active: Vec<&FoldedRange> = index.folds().iter().filter(|f| f.active).collect();
+        assert_eq!(active.len(), 2, "{active:?}");
+        assert!(active[1].start > active[0].end, "{active:?}");
     }
 
     #[test]

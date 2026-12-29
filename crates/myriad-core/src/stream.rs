@@ -23,6 +23,9 @@ pub const DIFF_LINES: usize = 240;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TurnEvent {
+    Watchdog {
+        report: crate::watchdog::Report,
+    },
     Routing {
         route: crate::routing::RouteEvent,
     },
@@ -107,6 +110,7 @@ impl TurnEvent {
     /// Derive the UI event for one kernel event.
     pub fn from_agent(event: AgentEvent) -> Self {
         match event {
+            AgentEvent::Watchdog(report) => Self::Watchdog { report },
             AgentEvent::Routing(route) => Self::Routing { route },
             AgentEvent::TextDelta(text) => Self::Text { text },
             AgentEvent::ThinkingDelta(text) => Self::Thinking { text },

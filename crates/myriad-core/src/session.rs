@@ -58,6 +58,10 @@ pub struct SessionMeta {
     /// that is still running outside its in-memory registry.
     #[serde(default)]
     pub completed_at_ms: Option<u64>,
+    /// Deferred extension tools discovered via `ToolSearch` on this session,
+    /// persisted in discovery order so `/resume` keeps the tool schema cache intact.
+    #[serde(default)]
+    pub discovered_tools: Vec<String>,
 }
 
 /// Lightweight summary of a persisted session for UIs and `/resume`.
@@ -1156,6 +1160,7 @@ impl SessionStore {
             m.mode = src_meta.mode;
             m.swarm_active = false;
             m.workspace = src_meta.workspace;
+            m.discovered_tools = src_meta.discovered_tools;
         })?;
 
         for node in chain {

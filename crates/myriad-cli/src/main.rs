@@ -226,6 +226,7 @@ fn build_session(
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
     options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
+    options.cache_ttl = config.agent.normalized_cache_ttl();
     // Seed the catalog (shared live catalog first, then on-disk cache) so
     // context-limit folding and effort ladders work from turn 1.
     let initial_catalog = {
@@ -3053,6 +3054,7 @@ fn render_event(event: AgentEvent) {
         AgentEvent::ThinkingRedacted => {
             eprintln!("\x1b[2m[thinking omitted by provider]\x1b[0m");
         }
+        AgentEvent::Watchdog(report) => eprintln!("[watchdog] {}", report.message),
         AgentEvent::Routing(route) => eprintln!("[route] {}", route.summary()),
         AgentEvent::RoundUsage { .. } => {}
         AgentEvent::ToolCallStarted { id, name, .. } => {
@@ -3154,6 +3156,7 @@ async fn repl(workspace_arg: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     options.max_tokens = config.agent.max_tokens;
     options.temperature = config.agent.temperature;
     options.max_tool_rounds = config.agent.max_tool_rounds.filter(|&r| r > 0);
+    options.cache_ttl = config.agent.normalized_cache_ttl();
     let mut cached_catalog = provider_config.cached_models();
     let (provider, _, _) =
         provider_config.build_for_model(&model, &cached_catalog, resilience.clone())?;

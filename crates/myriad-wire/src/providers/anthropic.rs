@@ -407,8 +407,11 @@ pub fn build_body(request: &ChatRequest) -> Value {
         .collect();
 
     // Rolling prompt-cache breakpoints on up to the last 2 user turns (never
-    // on thinking/redacted_thinking). Combined with 1 system + 1 tools marker,
-    // total stays within Anthropic's 4-breakpoint cap.
+    // on thinking/redacted_thinking, and placed BEFORE trailing ephemeral
+    // `<system-reminder>` blocks so reminders can change freely without
+    // busting the cached message prefix). Combined with 1 system + 1 tools
+    // marker, total stays within Anthropic's 4-breakpoint cap.
+    let cc = cache_control(request.cache_ttl.as_deref());
     let mut message_breakpoints = 0usize;
     for msg in messages.iter_mut().rev() {
         if message_breakpoints >= 2 {
@@ -417,16 +420,29 @@ pub fn build_body(request: &ChatRequest) -> Value {
         if msg.get("role").and_then(Value::as_str) != Some("user") {
             continue;
         }
-        if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut)
-            && let Some(target) = blocks.iter_mut().rev().find(|block| {
-                matches!(
-                    block.get("type").and_then(Value::as_str),
-                    Some("text" | "tool_result")
-                )
-            })
-        {
-            target["cache_control"] = json!({ "type": "ephemeral" });
-            message_breakpoints += 1;
+        if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+            let stable_target = blocks
+                .iter()
+                .rposition(|block| match block.get("type").and_then(Value::as_str) {
+                    Some("tool_result") => true,
+                    Some("text") => !block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.trim_start().starts_with("<system-reminder>")),
+                    _ => false,
+                })
+                .or_else(|| {
+                    blocks.iter().rposition(|block| {
+                        matches!(
+                            block.get("type").and_then(Value::as_str),
+                            Some("text" | "tool_result")
+                        )
+                    })
+                });
+            if let Some(idx) = stable_target {
+                blocks[idx]["cache_control"] = cc.clone();
+                message_breakpoints += 1;
+            }
         }
     }
 
@@ -439,7 +455,7 @@ pub fn build_body(request: &ChatRequest) -> Value {
     if let Some(system) = &request.system
         && !system.is_empty()
     {
-        body["system"] = split_system_for_cache(system);
+        body["system"] = split_system_for_cache(system, request.cache_ttl.as_deref());
     }
     let mut thinking_enabled = false;
     if let Some(raw_effort) = &request.reasoning_effort {
@@ -580,16 +596,24 @@ pub fn build_body(request: &ChatRequest) -> Value {
             })
             .collect();
         if let Some(last) = tools.last_mut() {
-            last["cache_control"] = json!({ "type": "ephemeral" });
+            last["cache_control"] = cc;
         }
         body["tools"] = Value::Array(tools);
     }
     body
 }
 
+fn cache_control(ttl: Option<&str>) -> Value {
+    match ttl.map(str::trim) {
+        Some("1h") => json!({ "type": "ephemeral", "ttl": "1h" }),
+        _ => json!({ "type": "ephemeral" }),
+    }
+}
+
 /// Split a system prompt at the earliest dynamic suffix so Anthropic caches
 /// only the stable prefix (base prompt, role, skills, project rules).
-fn split_system_for_cache(system: &str) -> Value {
+fn split_system_for_cache(system: &str, ttl: Option<&str>) -> Value {
+    let cc = cache_control(ttl);
     const BOUNDARIES: &[&str] = &[
         "\n\n## Context\n",
         "\n\n<orchestrator_",
@@ -611,7 +635,7 @@ fn split_system_for_cache(system: &str) -> Value {
                 {
                     "type": "text",
                     "text": static_part,
-                    "cache_control": { "type": "ephemeral" },
+                    "cache_control": cc,
                 },
                 {
                     "type": "text",
@@ -623,7 +647,7 @@ fn split_system_for_cache(system: &str) -> Value {
     json!([{
         "type": "text",
         "text": system,
-        "cache_control": { "type": "ephemeral" },
+        "cache_control": cc,
     }])
 }
 
@@ -993,6 +1017,7 @@ mod tests {
             temperature: Some(0.2),
             reasoning_effort: Some("high".into()),
             session_id: None,
+            cache_ttl: None,
         };
         let body = build_body(&request);
         assert_eq!(body["thinking"]["type"], "adaptive");
@@ -1026,6 +1051,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             session_id: None,
+            cache_ttl: None,
         };
         let body = build_body(&request);
         let content = &body["messages"][1]["content"];
@@ -1062,6 +1088,7 @@ mod tests {
             temperature: Some(0.2),
             reasoning_effort: None,
             session_id: None,
+            cache_ttl: None,
         };
         let body = build_body(&request);
         assert_eq!(body["system"][0]["text"], "sys");
@@ -1113,6 +1140,7 @@ mod tests {
             temperature: None,
             reasoning_effort: Some("high".into()),
             session_id: None,
+            cache_ttl: None,
         };
         let body = build_body(&request);
         let messages = body["messages"].as_array().unwrap();
@@ -1538,13 +1566,48 @@ mod tests {
     }
 
     #[test]
+    fn supports_one_hour_ttl_and_places_breakpoint_before_system_reminder() {
+        let request = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            system: Some("Static base prompt.".into()),
+            cache_ttl: Some("1h".into()),
+            messages: vec![
+                Message::user("fix X"),
+                Message::user("<system-reminder>\nmode=plan\n</system-reminder>"),
+            ],
+            tools: vec![crate::protocol::ToolSpec {
+                name: "Read".into(),
+                description: "read".into(),
+                input_schema: json!({"type":"object"}),
+            }],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request);
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type":"ephemeral","ttl":"1h"})
+        );
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({"type":"ephemeral","ttl":"1h"})
+        );
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0]["cache_control"],
+            json!({"type":"ephemeral","ttl":"1h"})
+        );
+        assert!(blocks[1].get("cache_control").is_none());
+    }
+
+    #[test]
     fn splits_project_memory_and_evidence_from_cached_prefix() {
         for suffix in [
             "\nProject evidence: `cargo test` passed its two most recent runs.",
             "\n\n<project_memory>\n- test-policy\n</project_memory>",
         ] {
             let sys = format!("Static base prompt.{suffix}");
-            let parts = split_system_for_cache(&sys);
+            let parts = split_system_for_cache(&sys, None);
             let arr = parts.as_array().unwrap();
             assert_eq!(arr.len(), 2, "{sys}");
             assert_eq!(arr[0]["text"], "Static base prompt.");
