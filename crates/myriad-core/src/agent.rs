@@ -455,6 +455,10 @@ impl Agent {
         self.options.reasoning_effort.as_deref()
     }
 
+    pub(crate) fn effort_levels(&self) -> Option<&[String]> {
+        self.effort_levels.as_deref()
+    }
+
     /// Install the live-catalog ladder for the current model and immediately
     /// re-validate the current selection against it. Frontends set this from
     /// the same catalog entry that provides `context_limit`.
@@ -896,9 +900,8 @@ impl Agent {
         use crate::watchdog::{Detector, Report, Stage};
         let policy = self.ctx.watchdog;
         let mut exploration = crate::watchdog::Exploration::default();
-        let mut progress = crate::watchdog::progress::Progress::default();
+        let mut governor = crate::watchdog::progress::Governor::default();
         let evidence_root = self.ctx.root().to_owned();
-        let mut review_reads: Option<&str> = None;
         let mut recoveries = 0u8;
         let mut recovering = false;
         let mut previous_actions = std::collections::HashSet::new();
@@ -987,7 +990,9 @@ impl Agent {
             {
                 reminders.push(suffix.trim().to_string());
             }
-            if let Some(route) = &self.route {
+            if !governor.concluding()
+                && let Some(route) = &self.route
+            {
                 reminders.push(format!("<routing>{}</routing>", route.guidance()));
             }
             let history = self.session.active_history();
@@ -996,6 +1001,7 @@ impl Agent {
                 .auto_fold(&history, self.context_limit)
                 .is_some()
             {
+                governor.folds += 1;
                 self.persist_compaction()?;
                 if let Some(memory) = &mut self.memory {
                     memory.refresh();
@@ -1035,8 +1041,28 @@ impl Agent {
             self.last_cache_fp = Some(fp);
             let mut effort = self.options.reasoning_effort.clone();
             let mut max_tokens = self.options.max_tokens;
-            if let Some(hint) = review_reads.take() {
-                reminders.push(hint.into());
+            if policy.enabled && policy.reduce_effort {
+                effort = governor.effort(
+                    &self.options.model,
+                    effort.as_deref(),
+                    self.effort_levels.as_deref(),
+                    &last_usage,
+                );
+            }
+            if governor.pending.is_some() {
+                let route = self
+                    .route
+                    .as_ref()
+                    .map(|r| r.event("Execute", &self.options.model).label);
+                if let Some(report) = governor.prepare(
+                    self.options.reasoning_effort.as_deref(),
+                    effort.as_deref(),
+                    last_usage.reasoning_tokens,
+                    route.as_deref(),
+                    &mut reminders,
+                ) {
+                    on_event(AgentEvent::Watchdog(report));
+                }
             }
             if recovering {
                 reminders.push(crate::watchdog::GUIDANCE.into());
@@ -1064,6 +1090,7 @@ impl Agent {
                 // Mode/permission restrictions are enforced at dispatch so the
                 // cached tool schema prefix stays identical across Plan/Execute.
                 tools,
+                answer_only: governor.answer_only,
                 max_tokens,
                 temperature: self.options.temperature,
                 reasoning_effort: effort.clone(),
@@ -1271,7 +1298,11 @@ impl Agent {
             if let Some(percent) = repetition {
                 // Dropping this request discards incomplete signatures and tool calls.
                 // Only a pure thinking attempt can be transparently regenerated.
-                if recoveries >= policy.max_recoveries || !pending.is_empty() || !text.is_empty() {
+                if governor.answer_only
+                    || recoveries >= policy.max_recoveries
+                    || !pending.is_empty()
+                    || !text.is_empty()
+                {
                     on_event(AgentEvent::Watchdog(Report::new(
                         Stage::Paused,
                         format!(
@@ -1366,6 +1397,42 @@ impl Agent {
                     reasoning_effort: self.options.reasoning_effort.clone(),
                     elapsed_ms: generation_ms,
                 });
+            }
+
+            // Never dispatch a tool or persist an unpaired call if the backend
+            // ignores tool_choice. The final attempt is not itself retried.
+            if governor.answer_only {
+                if !pending.is_empty()
+                    || text.trim().is_empty()
+                    || stop_reason == StopReason::ToolUse
+                {
+                    on_event(AgentEvent::Watchdog(Report::new(
+                        Stage::Paused,
+                        "No usable text-only conclusion. Paused without running more tools.",
+                    )));
+                    if !text.trim().is_empty() {
+                        self.session.append_with_model(
+                            Message::assistant(vec![ContentBlock::Text(text.clone())]),
+                            Some(
+                                crate::orchestrator::ModelSpec::new(self.options.model.clone())
+                                    .with_effort(effort.clone()),
+                            ),
+                        )?;
+                        last_text.push_str(&text);
+                    }
+                    return Ok(TurnOutcome {
+                        text: last_text,
+                        usage: last_usage,
+                        stop_reason: StopReason::Other("stagnation".into()),
+                        model: self.options.model.clone(),
+                        reasoning_effort: effort,
+                        elapsed_ms: generation_ms,
+                    });
+                }
+                on_event(AgentEvent::Watchdog(Report::new(
+                    Stage::Recovered,
+                    "Answered from existing evidence",
+                )));
             }
 
             // Assemble in stream order: completed thinking/redacted blocks
@@ -1821,9 +1888,10 @@ impl Agent {
                 last_round_sig = Some(signature);
                 repeated_rounds = 1;
             }
-            if self.options.max_repeated_tool_calls > 0
-                && repeated_rounds >= self.options.max_repeated_tool_calls
-            {
+            let repeated = self.options.max_repeated_tool_calls > 0
+                && repeated_rounds >= self.options.max_repeated_tool_calls;
+            let can_conclude = track_reads && reads.len() == calls.len();
+            if repeated && !can_conclude {
                 if policy.enabled {
                     on_event(AgentEvent::Watchdog(Report::new(
                         Stage::Paused,
@@ -1862,9 +1930,9 @@ impl Agent {
                     .rev()
                     .take(self.options.max_stagnant_rounds)
                     .all(|entry| entry == &(round_sig.clone(), result_hash));
-            if self.options.max_stagnant_rounds > 0
-                && (alternating_stagnant || consecutive_stagnant)
-            {
+            let stagnant = self.options.max_stagnant_rounds > 0
+                && (alternating_stagnant || consecutive_stagnant);
+            if stagnant && !can_conclude {
                 if policy.enabled {
                     on_event(AgentEvent::Watchdog(Report::new(
                         Stage::Paused,
@@ -1885,26 +1953,7 @@ impl Agent {
                     reads.clear();
                 }
                 let exact = exploration.observe(&reads, policy.sensitivity);
-                let report = progress.review(evidence, policy.sensitivity, exact);
-                if let Some(report) = report {
-                    review_reads = Some(if report.stage == Stage::Recovering {
-                        crate::watchdog::CONCLUDE_HINT
-                    } else {
-                        crate::watchdog::EXPLORATION_HINT
-                    });
-                    let paused = report.stage == Stage::Paused;
-                    on_event(AgentEvent::Watchdog(report));
-                    if paused {
-                        return Ok(TurnOutcome {
-                            text: last_text,
-                            usage: last_usage,
-                            stop_reason: StopReason::Other("stagnation".into()),
-                            model: self.options.model.clone(),
-                            reasoning_effort: effort,
-                            elapsed_ms: generation_ms,
-                        });
-                    }
-                }
+                governor.observe(evidence, policy.sensitivity, exact, repeated || stagnant);
             }
             if all_errors {
                 consecutive_error_rounds += 1;
@@ -3342,7 +3391,7 @@ mod tests {
     async fn doom_loop_guard_stops_repeated_identical_tool_calls_with_valid_history() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
-        let scripts: Vec<_> = (0..5)
+        let mut scripts: Vec<_> = (0..3)
             .map(|i| {
                 let id = format!("c{i}");
                 vec![
@@ -3361,14 +3410,35 @@ mod tests {
                 ]
             })
             .collect();
-        let mut agent = agent_with(scripts, dir.path());
+        // Simulate a provider ignoring the no-tools control.
+        scripts.push(vec![
+            StreamEvent::ToolCallStart {
+                id: "bad".into(),
+                name: "Write".into(),
+            },
+            StreamEvent::ToolCallDelta {
+                id: "bad".into(),
+                arguments_delta: r#"{"path":"a.txt","content":"overwritten"}"#.into(),
+            },
+            StreamEvent::Done {
+                stop_reason: StopReason::ToolUse,
+                usage: Usage::default(),
+            },
+        ]);
+        scripts.push(solved());
+        let (mut agent, requests) = agent_with_requests(scripts, dir.path());
         let outcome = agent.run_turn("go", |_| {}).await.unwrap();
-        assert_eq!(
-            outcome.stop_reason,
-            StopReason::Other("doom_loop: repeated `Read` 3 times".into())
-        );
+        assert_eq!(outcome.stop_reason, StopReason::Other("stagnation".into()));
         // 1 user + 3*(assistant+tool) = 7 messages, all paired cleanly.
         assert_eq!(agent.history().len(), 7);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 4);
+        agent.run_turn("new turn", |_| {}).await.unwrap();
+        let req = requests.lock().unwrap();
+        assert!(req[3].answer_only && !req[4].answer_only);
     }
 
     #[tokio::test]
@@ -3431,7 +3501,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shifted_reads_prompt_then_conclude_then_pause_only_when_enabled() {
+    async fn shifted_reads_adjust_effort_then_answer_without_changing_the_prefix() {
         use crate::watchdog::Stage;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "value\n".repeat(60)).unwrap();
@@ -3459,6 +3529,16 @@ mod tests {
                 .collect();
             scripts.push(solved());
             let (mut agent, requests) = agent_with_requests(scripts, dir.path());
+            agent.set_effort_levels(Some(["low", "high", "max"].map(String::from).to_vec()));
+            agent.set_reasoning_effort(Some("max".into()));
+            agent.route = Some(crate::routing::Route::select(
+                "investigate",
+                "parallel",
+                false,
+                false,
+                true,
+                true,
+            ));
             if !enabled {
                 agent.ctx.watchdog.enabled = false;
             }
@@ -3471,19 +3551,46 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            assert_eq!(agent.reasoning_effort(), Some("max"));
             let req = requests.lock().unwrap();
+            assert!(req.iter().all(|r| r.session_id == req[0].session_id
+                && r.messages.first() == req[0].messages.first()));
             assert!(req.iter().all(|r| r.system == req[0].system
                 && r.tools == req[0].tools
                 && r.model == req[0].model));
             assert!(!format!("{:?}", agent.history()).contains("exploration_review"));
             if enabled {
-                assert_eq!(out.stop_reason, StopReason::Other("stagnation".into()));
-                assert_eq!(stages, [Stage::Observing, Stage::Recovering, Stage::Paused]);
-                assert_eq!(req.len(), 9);
+                assert_eq!(out.text, "done");
+                assert_eq!(
+                    stages,
+                    [
+                        Stage::Observing,
+                        Stage::Recovering,
+                        Stage::Answering,
+                        Stage::Recovered
+                    ]
+                );
+                assert_eq!(req.len(), 10);
+                assert!(req[9].answer_only);
+                assert_eq!(req[0].reasoning_effort.as_deref(), Some("max"));
+                assert_eq!(req[5].reasoning_effort.as_deref(), Some("high"));
+                assert_eq!(req[7].reasoning_effort.as_deref(), Some("low"));
+                assert!(!format!("{:?}", req[9].messages.last()).contains("<routing>"));
+                assert!(format!("{:?}", req[9].messages.last()).contains("Workflow: Parallel"));
+                assert!(
+                    format!("{:?}", req[5].messages.last())
+                        .contains("New lines in a.txt include 44")
+                );
+                assert!(req[..9].iter().all(|r| !r.answer_only));
+                assert!(format!("{:?}", req[9].messages.last()).contains("a.txt ×9"));
                 assert!(format!("{:?}", req[5].messages.last()).contains("exploration_review"));
                 assert!(format!("{:?}", req[7].messages.last()).contains("Stop searching"));
             } else {
                 assert!(stages.is_empty());
+                assert!(
+                    req.iter()
+                        .all(|r| !r.answer_only && r.reasoning_effort.as_deref() == Some("max"))
+                );
                 assert_eq!(req.len(), 10);
                 assert_eq!(out.text, "done");
             }
@@ -3540,16 +3647,17 @@ mod tests {
             .unwrap();
         assert_eq!(out.stop_reason, StopReason::Other("stagnation".into()));
         use crate::watchdog::Stage;
-        assert_eq!(stages, [Stage::Observing, Stage::Paused]);
+        assert_eq!(stages, [Stage::Observing, Stage::Answering, Stage::Paused]);
         assert_eq!(agent.history().len(), 21);
         assert!(!format!("{:?}", agent.history()).contains("exploration_review"));
         let req = requests.lock().unwrap();
-        assert_eq!(req.len(), 10);
+        assert_eq!(req.len(), 11);
+        assert!(req[10].answer_only);
         assert_eq!(
             req.iter()
                 .filter(|r| format!("{:?}", r.messages.last()).contains("exploration_review"))
                 .count(),
-            1
+            2
         );
         assert!(req.iter().all(|r| r.system == req[0].system
             && r.tools == req[0].tools
@@ -3557,7 +3665,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn alternating_stagnation_guard_stops_ababab_loop() {
+    async fn alternating_stagnation_guard_allows_one_summary() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
         std::fs::write(dir.path().join("b.txt"), "beta").unwrap();
@@ -3602,7 +3710,7 @@ mod tests {
             read_b(),
             vec![
                 StreamEvent::TextDelta {
-                    text: "unreachable".into(),
+                    text: "summary".into(),
                 },
                 StreamEvent::Done {
                     stop_reason: StopReason::EndTurn,
@@ -3612,7 +3720,7 @@ mod tests {
         ];
         let mut agent = agent_with(scripts, dir.path());
         let outcome = agent.run_turn("go", |_| {}).await.unwrap();
-        assert_eq!(outcome.stop_reason, StopReason::Other("stagnation".into()));
+        assert_eq!(outcome.text, "summary");
     }
 
     #[tokio::test]

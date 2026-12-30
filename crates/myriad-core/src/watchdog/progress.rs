@@ -11,7 +11,12 @@ const WINDOW: usize = 10;
 pub(crate) struct Evidence {
     lines: HashSet<u64>,
     reset: bool,
-    searched: bool,
+    reads: usize,
+    searches: usize,
+    files: Vec<String>,
+    first_read: Vec<(u64, usize)>,
+    edits: usize,
+    commands: usize,
 }
 
 impl Evidence {
@@ -21,11 +26,33 @@ impl Evidence {
             "Grep" => None,
             "context" | "Symbols" | "Glob" => return,
             _ => {
+                self.edits += usize::from(matches!(tool, "Write" | "Edit" | "apply_patch"));
+                self.commands += usize::from(tool == "Bash");
                 self.reset = true;
                 return;
             }
         };
-        self.searched = true;
+        if tool == "Read" {
+            self.reads += 1;
+            // Only bounded, sanitized basenames can enter an ephemeral reminder.
+            if let Some(name) = path.and_then(|p| Path::new(p).file_name()) {
+                self.files.push(
+                    name.to_string_lossy()
+                        .chars()
+                        .take(48)
+                        .map(|c| {
+                            if c.is_alphanumeric() || "._-".contains(c) {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect(),
+                );
+            }
+        } else {
+            self.searches += 1;
+        }
         for line in output.lines() {
             let entry = match path {
                 Some(file) => line
@@ -47,7 +74,11 @@ impl Evidence {
             let rel = rel.strip_prefix(".").unwrap_or(rel);
             let mut hash = DefaultHasher::new();
             (rel, number, text).hash(&mut hash);
-            self.lines.insert(hash.finish());
+            let key = hash.finish();
+            if path.is_some() && self.reads == 1 && self.first_read.len() < CAPACITY {
+                self.first_read.push((key, number));
+            }
+            self.lines.insert(key);
             if self.lines.len() > CAPACITY {
                 self.reset = true;
                 return;
@@ -57,17 +88,54 @@ impl Evidence {
 }
 
 #[derive(Default)]
-pub(crate) struct Progress {
+struct Progress {
     // Value is true after a second visit. Count each location once per batch.
     seen: HashMap<u64, bool>,
     order: VecDeque<u64>,
     recent: VecDeque<(bool, bool)>,
     level: usize,
+    reads: usize,
+    searches: usize,
+    files: HashMap<String, usize>,
+    latest: Option<(usize, usize)>,
+    new_lines: Option<String>,
 }
 
 impl Progress {
+    fn ledger(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "{} reads · {} searches · {} distinct lines retained",
+            self.reads,
+            self.searches,
+            self.seen.len()
+        )];
+        if let Some((fresh, total)) = self.latest {
+            lines.push(format!(
+                "Last batch: {fresh}/{total} new lines · {}% overlap",
+                (total - fresh) * 100 / total
+            ));
+        }
+        if let Some(sample) = &self.new_lines {
+            lines.push(sample.clone());
+        }
+        let mut files: Vec<_> = self.files.iter().collect();
+        files.sort_by_key(|(file, n)| (std::cmp::Reverse(**n), *file));
+        if !files.is_empty() {
+            lines.push(format!(
+                "Most read: {}",
+                files
+                    .iter()
+                    .take(4)
+                    .map(|(file, n)| format!("{file} ×{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        lines
+    }
+
     // Exact repeats and overlapping reads share one escalation sequence.
-    pub fn review(
+    fn review(
         &mut self,
         batch: Evidence,
         sensitivity: Sensitivity,
@@ -91,7 +159,31 @@ impl Progress {
             *self = Self::default();
             return None;
         }
-        if !batch.searched {
+        self.reads += batch.reads;
+        self.searches += batch.searches;
+        self.new_lines = None;
+        if self.level > 0 || !self.recent.is_empty() {
+            if let Some(file) = batch.files.first() {
+                let sample: Vec<_> = batch
+                    .first_read
+                    .iter()
+                    .filter(|(key, _)| !self.seen.contains_key(key))
+                    .take(6)
+                    .map(|(_, n)| n.to_string())
+                    .collect();
+                if !sample.is_empty() {
+                    self.new_lines =
+                        Some(format!("New lines in {file} include {}", sample.join(", ")));
+                }
+            }
+        }
+        for file in batch.files {
+            if self.files.len() < 64 || self.files.contains_key(&file) {
+                *self.files.entry(file).or_default() += 1;
+            }
+        }
+        self.latest = None;
+        if batch.reads + batch.searches == 0 {
             return None;
         }
         let total = batch.lines.len();
@@ -114,6 +206,7 @@ impl Progress {
         while self.order.len() > CAPACITY {
             self.seen.remove(&self.order.pop_front().unwrap());
         }
+        self.latest = Some((fresh, total));
         let low = fresh * 3 <= total;
         if self.recent.len() == WINDOW {
             self.recent.pop_front();
@@ -158,6 +251,141 @@ impl Progress {
     }
 }
 
+/// One governor per agent turn. The route, user settings and cached history
+/// remain immutable; only the next request's controls and suffix can change.
+#[derive(Default)]
+pub(crate) struct Governor {
+    progress: Progress,
+    depth: usize,
+    pub folds: usize,
+    pub answer_only: bool,
+    pub pending: Option<Report>,
+    edits: usize,
+    commands: usize,
+}
+
+impl Governor {
+    pub fn observe(
+        &mut self,
+        batch: Evidence,
+        sensitivity: Sensitivity,
+        exact: Option<Report>,
+        hard_stop: bool,
+    ) {
+        self.edits += batch.edits;
+        self.commands += batch.commands;
+        let reset = batch.reset;
+        let before = self.progress.level;
+        let report = self.progress.review(batch, sensitivity, exact);
+        if hard_stop || report.as_ref().is_some_and(|r| r.stage == Stage::Paused) {
+            self.answer_only = true;
+            self.depth = 3;
+            self.pending = Some(Report::new(
+                Stage::Answering,
+                "Preparing an answer · tools off",
+            ));
+        } else if let Some(report) = report {
+            self.depth = if report.stage == Stage::Recovering {
+                2
+            } else {
+                1
+            };
+            self.pending = Some(report);
+        } else if self.depth > 0
+            && self.progress.level == 0
+            && (reset || before > 0 || self.progress.latest.is_some())
+        {
+            self.depth = 0;
+            self.pending = Some(Report::new(Stage::Recovered, "Exploration resumed"));
+        }
+    }
+
+    pub fn concluding(&self) -> bool {
+        self.depth >= 2
+    }
+
+    pub fn effort(
+        &self,
+        model: &str,
+        requested: Option<&str>,
+        levels: Option<&[String]>,
+        usage: &myriad_wire::Usage,
+    ) -> Option<String> {
+        let mut effort = requested.map(str::to_owned);
+        // Cost alone never triggers intervention. Only after persistent
+        // overlap can a reasoning-heavy turn or repeated folds skip a rung.
+        let costly = self.folds >= 2
+            || (usage.reasoning_tokens >= 8192
+                && usage.reasoning_tokens >= usage.output_tokens.saturating_mul(3) / 4);
+        for _ in 0..self.depth + usize::from(self.concluding() && costly) {
+            let Some(next) = super::lower_effort(model, effort.as_deref(), levels) else {
+                break;
+            };
+            effort = Some(next);
+        }
+        effort
+    }
+
+    pub fn prepare(
+        &mut self,
+        requested: Option<&str>,
+        effort: Option<&str>,
+        reasoning_tokens: u64,
+        route: Option<&str>,
+        reminders: &mut Vec<String>,
+    ) -> Option<Report> {
+        let mut report = self.pending.take()?;
+        let mut details = if self.progress.reads + self.progress.searches > 0 {
+            self.progress.ledger()
+        } else {
+            Vec::new()
+        };
+        details.push(format!(
+            "Turn: {} edit calls · {} shell calls",
+            self.edits, self.commands
+        ));
+        details.push(format!(
+            "{reasoning_tokens} reported reasoning tokens · {} automatic folds",
+            self.folds
+        ));
+        if let Some(route) = route {
+            details.push(format!("Workflow: {route}"));
+        }
+        let hint = match report.stage {
+            Stage::Answering => Some(super::ANSWER_HINT),
+            Stage::Recovering => Some(super::CONCLUDE_HINT),
+            Stage::Observing => Some(super::EXPLORATION_HINT),
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            reminders.push(format!(
+                "{hint}\n<evidence_ledger>\n{}\n</evidence_ledger>",
+                details.join("\n")
+            ));
+        }
+        if matches!(report.stage, Stage::Observing | Stage::Recovering) {
+            details.push(report.message);
+            report.message = if report.stage == Stage::Observing {
+                "Reviewing repeated exploration"
+            } else {
+                "Consolidating evidence"
+            }
+            .into();
+        }
+        if let Some(current) = effort {
+            if let Some(original) = requested.filter(|v| *v != current) {
+                report
+                    .message
+                    .push_str(&format!(" · {original} → {current}"));
+            } else {
+                report.message.push_str(&format!(" · {current}"));
+            }
+        }
+        report.details = details;
+        Some(report)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,7 +413,7 @@ mod tests {
             (trace.lines().count(), trace.split_whitespace().count()),
             (57, 93)
         );
-        let mut detector = Progress::default();
+        let mut detector = Governor::default();
         let mut events = Vec::new();
         for (index, row) in trace.lines().enumerate() {
             let mut batch = Evidence::default();
@@ -219,8 +447,16 @@ mod tests {
                     batch.record(root, tool, &json!({"action":token}), "");
                 }
             }
-            if let Some(report) = detector.review(batch, Sensitivity::default(), None) {
+            if matches!(index, 21 | 26 | 46) {
+                detector.folds += 1;
+            }
+            detector.observe(batch, Sensitivity::default(), None, false);
+            if let Some(report) = detector.pending.take() {
                 events.push((index + 1, report.stage));
+            }
+            if detector.answer_only {
+                assert_eq!(detector.folds, 2);
+                break;
             }
         }
         // Rounds 20, 22, 23, 25 are the first four low-novelty batches.
@@ -231,8 +467,79 @@ mod tests {
             [
                 (25, Stage::Observing),
                 (28, Stage::Recovering),
-                (30, Stage::Paused)
+                (30, Stage::Answering)
             ]
+        );
+    }
+
+    #[test]
+    fn cost_only_modulates_stalled_turns_and_progress_restores_effort() {
+        let mut governor = Governor::default();
+        let levels = ["low", "medium", "high", "max"].map(String::from);
+        let costly = myriad_wire::Usage {
+            reasoning_tokens: 12000,
+            output_tokens: 13000,
+            ..Default::default()
+        };
+        let effort = |g: &Governor, usage: &myriad_wire::Usage| {
+            g.effort("test", Some("max"), Some(&levels), usage).unwrap()
+        };
+        assert_eq!(effort(&governor, &costly), "max");
+        for start in 1..=7 {
+            let mut batch = Evidence::default();
+            read(&mut batch, "file", start, 50, "test");
+            governor.observe(batch, Sensitivity::Balanced, None, false);
+        }
+        assert_eq!(effort(&governor, &Default::default()), "medium");
+        assert_eq!(effort(&governor, &costly), "low");
+        assert_eq!(
+            governor
+                .effort("unknown", Some("max"), None, &costly)
+                .as_deref(),
+            Some("max")
+        );
+        governor.folds = 2;
+        assert_eq!(effort(&governor, &Default::default()), "low");
+        for start in [100, 200] {
+            let mut batch = Evidence::default();
+            read(&mut batch, "file", start, 50, "test");
+            governor.observe(batch, Sensitivity::Balanced, None, false);
+        }
+        assert_eq!(effort(&governor, &costly), "max");
+        assert_eq!(governor.pending.unwrap().stage, Stage::Recovered);
+    }
+
+    #[test]
+    fn recovery_after_edit_omits_zeroed_read_ledger() {
+        let mut governor = Governor::default();
+        for start in 1..=7 {
+            let mut batch = Evidence::default();
+            read(&mut batch, "file", start, 50, "test");
+            governor.observe(batch, Sensitivity::Balanced, None, false);
+        }
+        let mut edit = Evidence::default();
+        edit.record(Path::new("/repo"), "Edit", &json!({}), "");
+        governor.observe(edit, Sensitivity::Balanced, None, false);
+        let mut reminders = Vec::new();
+        let report = governor
+            .prepare(Some("high"), Some("high"), 0, None, &mut reminders)
+            .unwrap();
+        assert_eq!(report.stage, Stage::Recovered);
+        assert!(
+            !report
+                .details
+                .iter()
+                .any(|d| d.contains("0 reads · 0 searches")),
+            "{:?}",
+            report.details
+        );
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|d| d == "Turn: 1 edit calls · 0 shell calls"),
+            "{:?}",
+            report.details
         );
     }
 

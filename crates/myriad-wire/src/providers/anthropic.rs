@@ -584,6 +584,9 @@ pub fn build_body(request: &ChatRequest) -> Value {
         body["temperature"] = json!(temperature);
     }
     if !request.tools.is_empty() {
+        if request.answer_only {
+            body["tool_choice"] = json!({"type":"none"});
+        }
         let mut tools: Vec<Value> = request
             .tools
             .iter()
@@ -1017,6 +1020,7 @@ mod tests {
             temperature: Some(0.2),
             reasoning_effort: Some("high".into()),
             session_id: None,
+            answer_only: false,
             cache_ttl: None,
         };
         let body = build_body(&request);
@@ -1051,6 +1055,7 @@ mod tests {
             temperature: None,
             reasoning_effort: None,
             session_id: None,
+            answer_only: false,
             cache_ttl: None,
         };
         let body = build_body(&request);
@@ -1088,6 +1093,7 @@ mod tests {
             temperature: Some(0.2),
             reasoning_effort: None,
             session_id: None,
+            answer_only: false,
             cache_ttl: None,
         };
         let body = build_body(&request);
@@ -1140,6 +1146,7 @@ mod tests {
             temperature: None,
             reasoning_effort: Some("high".into()),
             session_id: None,
+            answer_only: false,
             cache_ttl: None,
         };
         let body = build_body(&request);

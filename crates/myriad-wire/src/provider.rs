@@ -20,6 +20,8 @@ pub struct ChatRequest {
     pub system: Option<String>,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
+    /// Request a text-only conclusion without removing cached tool definitions.
+    pub answer_only: bool,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     /// Optional thinking / reasoning effort (`off`, `low`, `medium`, `high`, `max`).

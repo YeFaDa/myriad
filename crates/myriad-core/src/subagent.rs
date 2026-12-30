@@ -668,6 +668,7 @@ impl Tool for SubagentTool {
             options,
         )
         .with_session(tree);
+        child.set_effort_levels(resolved_slot.effort_levels);
         child.set_context_limit(resolved_slot.context_limit);
         child.set_turn_suffix(Some(child_suffix_parts.join("\n\n")));
         if read_only {

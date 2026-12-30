@@ -79,7 +79,7 @@ const SLASH_COMMANDS = [
   { cmd: '/agent', desc: 'Switch primary agent: /agent <name>', fill: '/agent ' },
   { cmd: '/plan', desc: 'Investigate read-only, then propose a plan', fill: '/plan ' },
   { cmd: '/execute', desc: 'Approve the plan and switch to execute mode', run: () => setMode('execute') },
-  { cmd: '/model', desc: 'Hot-swap the active model', fill: '/model ' },
+  { cmd: '/model', desc: 'Set the active model and optional reasoning effort', fill: '/model ' },
   { cmd: '/models', desc: 'Open the live model catalog', run: () => openModelPicker(true) },
   { cmd: '/compact', desc: 'Fold the oldest half of the conversation', run: () => compactOldest() },
   { cmd: '/refine-prompt', desc: 'Open Prompt Optimize & telemetry', run: () => showOptimize() },
@@ -939,6 +939,12 @@ function renderTitlebar() {
     orchSlots.hidden = !orchOn;
   }
 
+  for (const key of ['model', 'planner', 'executor']) {
+    const badge = $('#' + key + '-effort');
+    const level = status?.[key + '_effort'];
+    badge.hidden = !level;
+    badge.textContent = EFFORT_LABELS[level] || level || '';
+  }
   if (orchOn) {
     const slots = $('#orch-slots');
     if (slots) {
@@ -985,6 +991,7 @@ function renderTitlebar() {
 }
 
 async function setOrch(enabled) {
+  if (modelChanges) await modelWrite;
   const button = $('#btn-orch');
   if (state.orchPending || enabled === Boolean(state.status?.orch_enabled)) return;
   if (button.disabled) return toast('Orch is unavailable in the current session mode', 'info');
@@ -1062,6 +1069,7 @@ function wireOrchSwitch(button) {
 }
 
 async function setAgent(name) {
+  if (modelChanges) await modelWrite;
   try {
     const res = await api.orch({ agent: name });
     toast(res?.message || `agent → ${name}`, 'ok');
@@ -1072,6 +1080,7 @@ async function setAgent(name) {
 }
 
 async function setMode(mode) {
+  if (modelChanges) await modelWrite;
   try {
     await api.orch({ mode });
     toast(mode === 'plan' ? 'Plan mode — read-only tools' : 'Execute mode — plan approved', 'ok');
@@ -1081,56 +1090,88 @@ async function setMode(mode) {
   }
 }
 
-/** Provider recorded for the currently targeted slot, when the server sent one. */
-function targetProvider() {
-  return state.pickerTarget === 'planner'
-    ? state.status?.planner_provider || null
-    : state.pickerTarget === 'executor'
-      ? state.status?.executor_provider || null
-      : state.status?.model_provider || null;
+function activeTarget() {
+  return state.status?.orch_enabled ? (state.status.mode === 'plan' ? 'planner' : 'executor') : 'active';
 }
 
-/**
- * Structured model spec for the orchestrator setters: `{provider?, model,
- * reasoning_effort?}`. The provider travels as its own field (never encoded
- * into the model id) and is only included when requested and recorded.
- */
-function slotSpec(model, effort = '', preserveProvider = false) {
-  const provider = preserveProvider ? targetProvider() : null;
-  return {
-    ...(provider ? { provider } : {}),
-    model,
-    ...(effort ? { reasoning_effort: effort } : {}),
-  };
+function slotKey(target) {
+  return target === 'active' ? 'model' : target;
 }
 
-/** Slot-aware payload for the orchestrator model setters. */
-function modelBody(spec) {
-  return state.pickerTarget === 'planner'
-    ? { planner: spec }
-    : state.pickerTarget === 'executor'
-      ? { executor: spec }
-      : { model: spec };
+// Serialize writes. Capture the role at input time, not when the server replies.
+// Polls started before an acknowledgement cannot overwrite it.
+let modelWrite = Promise.resolve();
+let modelChanges = 0;
+const pendingSelections = new Map();
+
+function saveSelection(target, spec) {
+  const key = slotKey(target);
+  const session = state.status?.session_id;
+  pendingSelections.set(key, spec);
+  modelChanges++;
+  modelWrite = modelWrite.then(async () => {
+    try {
+      if (session !== state.status?.session_id) return;
+      const result = await api.orch({ [key]: spec });
+      if (session !== state.status?.session_id) return;
+      ++statusRequest;
+      statusInFlight = false;
+      Object.assign(state.status, result);
+      renderTitlebar();
+      if (modelChanges === 1 && spec.reasoning_effort && result[key + '_effort'] !== spec.reasoning_effort) {
+        toast('Effort unavailable for this model. Using the provider default.', 'info');
+      }
+    } catch (error) {
+      reportError(error);
+      await refreshStatus(true);
+    } finally {
+      if (pendingSelections.get(key) === spec) pendingSelections.delete(key);
+      modelChanges--;
+      if (!modelChanges && !$('#model-pop').hidden) {
+        const focused = document.activeElement?.matches('.coui-slider-input');
+        if (!$('.coui-slider[data-dragging="true"]')) {
+          renderModelList();
+          if (focused) $('#effort-row input')?.focus({ preventScroll: true });
+        }
+      }
+    }
+  });
+  return modelWrite;
 }
 
-async function setModel(id) {
-  // Keep the explicit choice (including Auto) when re-selecting the same model.
-  // A different model starts at its highest catalog-advertised reasoning level.
-  const sameModel = id === targetModel();
-  const previous = sameModel ? targetEffort() : '';
-  const levels = effortsFor(id);
-  const effort = sameModel
-    ? previous
-    : (levels.at(-1) || '');
-  const payload = slotSpec(id, effort, false);
-  try {
-    const result = await api.orch(modelBody(payload));
-    toast(result?.message || `model → ${id}${effort ? ` (${effort})` : ''}`, 'ok');
-    await Promise.all([refreshStatus(), refreshSessions()]);
-    renderModelList();
-  } catch (error) {
-    reportError(error);
+function setModel(id, target = state.pickerTarget, requested, provider) {
+  const key = slotKey(target);
+  const currentProvider = state.status?.[key + '_provider'];
+  const same = id === state.status?.[key] && (!provider || provider === currentProvider);
+  let effort = requested;
+  if (effort === undefined) {
+    const pending = pendingSelections.get(key);
+    if (pending?.model === id && (!provider || pending.provider === provider)) return modelWrite;
+    if (same) effort = state.status?.[key + '_effort'];
+    else if (!provider) effort = effortsFor(id, target).at(-1);
   }
+  return saveSelection(target, {
+    model: id,
+    provider: provider || (same && currentProvider) || undefined,
+    reasoning_effort: effort || null,
+  });
+}
+
+function modelCommand(argument, target) {
+  const [raw, effort, extra] = argument.trim().split(/\s+/);
+  if (!raw) return openModelPicker(false, target);
+  const slash = raw.indexOf('/');
+  const qualified = slash > 0 && !state.models.some(m => m.id === raw);
+  const id = qualified ? raw.slice(slash + 1) : raw;
+  const provider = qualified ? raw.slice(0, slash) : undefined;
+  const requested = effort?.toLowerCase();
+  const levels = qualified ? [] : effortsFor(id, target);
+  const auto = requested === 'auto' || requested === 'default';
+  if (!id || extra || (requested && !auto &&
+      (!normalizeEfforts([requested]).length || (levels.length && !levels.includes(requested))))) {
+    return toast('Choose a model and an advertised effort or Auto', 'error');
+  }
+  return setModel(id, target, auto ? null : requested, provider);
 }
 
 // -------------------------------------------------------------- model picker
@@ -1141,11 +1182,7 @@ function openModelPicker(refresh, target = null) {
     state.pickerTarget = target;
     pop.hidden = false;
   } else {
-    state.pickerTarget = state.status?.orch_enabled
-      ? state.status?.mode === 'plan'
-        ? 'planner'
-        : 'executor'
-      : 'active';
+    state.pickerTarget = activeTarget();
     pop.hidden = !pop.hidden;
   }
   const open = !pop.hidden;
@@ -1272,8 +1309,9 @@ function normalizeEfforts(efforts) {
   const seen = new Set();
   const out = [];
   for (const raw of efforts || []) {
-    const effort = String(raw).trim().toLowerCase();
-    if (/^[a-z0-9][a-z0-9_.-]{0,31}$/.test(effort) && !seen.has(effort)) {
+    if (typeof raw !== 'string') continue;
+    const effort = raw.trim().toLowerCase();
+    if (/^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$/.test(effort) && !seen.has(effort)) {
       seen.add(effort);
       out.push(effort);
     }
@@ -1283,26 +1321,18 @@ function normalizeEfforts(efforts) {
 
 /** Model id the picker is currently pointed at. */
 function targetModel() {
-  return state.pickerTarget === 'planner'
-    ? state.status?.planner
-    : state.pickerTarget === 'executor'
-      ? state.status?.executor
-      : state.status?.model;
+  return state.status?.[slotKey(state.pickerTarget)];
 }
 
-/** Effort currently applied to the targeted slot (empty means auto). */
 function targetEffort() {
-  const effort =
-    state.pickerTarget === 'planner'
-      ? state.status?.planner_effort
-      : state.pickerTarget === 'executor'
-        ? state.status?.executor_effort
-        : state.status?.model_effort;
-  return effort || '';
+  return state.status?.[slotKey(state.pickerTarget) + '_effort'] || '';
 }
 
 /** Levels advertised by a model id, in catalog order. */
-function effortsFor(model) {
+function effortsFor(model, target = state.pickerTarget) {
+  const key = slotKey(target);
+  const levels = state.status?.[key + '_levels'];
+  if (model === state.status?.[key] && Array.isArray(levels)) return normalizeEfforts(levels);
   const entry = state.models.find((item) => item.id === model);
   return entry ? normalizeEfforts(entry.reasoning_efforts) : [];
 }
@@ -1313,6 +1343,8 @@ function renderEffortRow() {
   const model = targetModel();
   const levels = effortsFor(model);
   const active = targetEffort();
+  const target = state.pickerTarget;
+  let lastChoice = active;
   // No capabilities → no knob. Hiding is the honest state; a greyed ladder
   // would imply the model has levels it does not accept.
   row.hidden = levels.length === 0;
@@ -1395,8 +1427,9 @@ function renderEffortRow() {
     const chosen = stops[idx];
     if (!chosen) return;
     syncVisual(idx);
-    if (chosen.value !== active) {
-      void applyEffort(chosen.value);
+    if (chosen.value !== lastChoice) {
+      lastChoice = chosen.value;
+      void setModel(model, target, chosen.value);
     }
   });
 
@@ -1411,22 +1444,6 @@ function renderEffortRow() {
       h('span', { text: stops[stops.length - 1].label }),
     ]),
   );
-}
-
-/** Apply an effort level to whichever slot the picker targets. */
-async function applyEffort(level) {
-  const model = targetModel();
-  if (!model || model === '-') return;
-  const payload = slotSpec(model, level, true);
-  try {
-    const result = await api.orch(modelBody(payload));
-    toast(result?.message || `effort → ${level || 'auto'}`, 'ok');
-    await Promise.all([refreshStatus(), refreshSessions()]);
-    renderEffortRow();
-    renderModelList();
-  } catch (error) {
-    reportError(error);
-  }
 }
 
 function renderModelList() {
@@ -1492,9 +1509,9 @@ function renderModelList() {
     foot.hidden = !state.modelsError;
     foot.textContent = state.modelsError || '';
   }
+  renderEffortRow();
   const rule = $('#model-rule');
   if (rule) rule.hidden = !models.length || $('#effort-row')?.hidden !== false;
-  renderEffortRow();
 }
 
 async function loadModels() {
@@ -3556,7 +3573,7 @@ function handleTurnEvent(turn, event) {
       appendSubagentEvent(turn, event);
       break;
     case 'watchdog': {
-      const { stage, message } = event.report;
+      const { stage, message, details = [] } = event.report;
       if (stage !== 'waiting') {
         finalizeThinkingBlock(turn.thinking);
         clearTurnPending(turn);
@@ -3568,8 +3585,18 @@ function handleTurnEvent(turn, event) {
       }
       const notice = turn.watchdog;
       const summary = notice.firstElementChild;
-      if (summary.textContent) notice.append(h('div', { text: summary.textContent }));
+      notice.dataset.stage = stage;
+      if (summary.textContent && notice.dataset.hasDetails !== 'true') {
+        notice.append(h('div', { class: 'watchdog-step', text: summary.textContent }));
+      }
       summary.textContent = message;
+      notice.dataset.hasDetails = String(details.length > 0);
+      if (details.length) {
+        notice.append(h('div', { class: 'watchdog-step' }, [
+          h('strong', { text: message }),
+          ...details.map(text => h('div', { text })),
+        ]));
+      }
       turn.el.append(notice);
       if (stage === 'paused' && !turn.nested) {
         turn.el.append(h('div', { class: 'watchdog' }, [
@@ -3704,6 +3731,7 @@ function connectGlobalEvents() {
 }
 
 async function sendMessage(text, images = []) {
+  if (modelChanges) await modelWrite;
   const interrupt = state.busy || state.status?.busy === true;
   const epoch = ++state.turnEpoch;
   clearTimeout(state.cancelFallback);
@@ -4090,7 +4118,7 @@ async function submit() {
     return revertToTurn({ node_id: argument });
   }
   if (head === '/unrevert' || head === '/redo') return unrevertLast();
-  if (head === '/model') return argument ? setModel(argument) : openModelPicker(false);
+  if (head === '/model') return modelCommand(argument, activeTarget());
   if (head === '/rename') {
     if (!argument) return toast('Usage: /rename <title>', 'error');
     return renameSession(state.sessions.session_id, argument);
@@ -4110,13 +4138,10 @@ async function submit() {
       );
     }
     if (argument === 'on' || argument === 'off') return setOrch(argument === 'on');
-    if (argument.startsWith('planner ')) {
-      const spec = argument.slice(8).trim();
-      return spec ? api.orch({ planner: spec }).then(() => refreshStatus()) : openModelPicker(false, 'planner');
-    }
-    if (argument.startsWith('executor ')) {
-      const spec = argument.slice(9).trim();
-      return spec ? api.orch({ executor: spec }).then(() => refreshStatus()) : openModelPicker(false, 'executor');
+    for (const role of ['planner', 'executor']) {
+      if (argument === role || argument.startsWith(role + ' ')) {
+        return modelCommand(argument.slice(role.length), role);
+      }
     }
   }
   const override = routeOverride && text && !text.startsWith('/') ? routeOverride : '';
@@ -4231,6 +4256,7 @@ function isCurrentSessionEmpty() {
 }
 
 async function newSession(workspace = undefined) {
+  if (modelChanges) await modelWrite;
   const currentWs = state.sessions?.active_workspace ?? state.status?.session_workspace ?? null;
   const targetWs = workspace === undefined ? currentWs : workspace;
   if (isCurrentSessionEmpty() && targetWs === currentWs) {
@@ -4253,6 +4279,7 @@ async function newSession(workspace = undefined) {
 }
 
 async function resumeSession(sessionId) {
+  if (modelChanges) await modelWrite;
   if (!sessionId || sessionId === state.sessions.session_id) return;
   try {
     const data = await api.sessionResume(sessionId);
@@ -4458,7 +4485,13 @@ async function refreshStatus(force = false) {
     const wasBusy = state.status?.busy === true;
     const status = await api.status();
     if (request !== statusRequest) return;
+    const key = slotKey(state.pickerTarget);
+    const changed = ['', '_effort', '_provider', '_levels'].some(suffix =>
+      JSON.stringify(state.status?.[key + suffix]) !== JSON.stringify(status[key + suffix]));
     state.status = status;
+    if (changed && !modelChanges && !$('#model-pop').hidden && !$('.coui-slider[data-dragging="true"]')) {
+      renderModelList();
+    }
     if (wasBusy && state.status?.busy !== true && state.tab === 'review' && state.sessionDiffError) {
       refreshSessionDiff();
     }

@@ -263,6 +263,13 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect, hits: &mut HitMap) 
             {
                 ranges.push((start, start + 1, HitAction::ToggleTool(item_idx)));
             }
+            if !app.verbose && matches!(item, Item::Watchdog { .. }) {
+                ranges.push((
+                    start,
+                    start + item_lines.len(),
+                    HitAction::ToggleWatchdog(item_idx),
+                ));
+            }
             if !app.verbose && matches!(item, Item::Route { .. }) {
                 ranges.push((
                     start,
@@ -358,6 +365,18 @@ pub fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 fn single_item_lines(app: &App, item: &Item, top_level: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     match item {
+        Item::Watchdog { report, expanded } => {
+            let open = app.verbose || *expanded;
+            lines.push(Line::from(vec![
+                Span::styled(if open { "▾ " } else { "▸ " }, theme::dim()),
+                Span::styled(report.message.clone(), theme::accent()),
+            ]));
+            if open {
+                for detail in &report.details {
+                    lines.push(Line::styled(format!("  {detail}"), theme::muted()));
+                }
+            }
+        }
         Item::Route { route, expanded } => {
             let open = app.verbose || *expanded;
             lines.push(Line::from(vec![
@@ -2949,6 +2968,21 @@ mod tests {
         let text = buffer_text(&app, 80, 24);
         assert!(text.contains("/model"), "{text}");
         assert!(text.contains("/mode"), "{text}");
+    }
+
+    #[test]
+    fn watchdog_ledger_expands_on_demand() {
+        use myriad_core::watchdog::{Report, Stage};
+        let mut app = App::new("/ws", "m");
+        let mut report = Report::new(Stage::Answering, "Preparing an answer · tools off");
+        report.details.push("9 reads · 5 searches".into());
+        app.ingest(crate::UiEvent::Turn(
+            myriad_core::stream::TurnEvent::Watchdog { report },
+        ));
+        let compact = buffer_text(&app, 70, 16);
+        assert!(compact.contains("tools off") && !compact.contains("9 reads"));
+        app.handle_hit(HitAction::ToggleWatchdog(0));
+        assert!(buffer_text(&app, 70, 16).contains("9 reads"));
     }
 
     #[test]

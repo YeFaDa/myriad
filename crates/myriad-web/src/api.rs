@@ -323,50 +323,29 @@ async fn status(state: &Arc<Mutex<WebState>>) -> Response {
         }),
     };
 
-    Response::json(
-        "200 OK",
-        json!({
-            "workspace": workspace,
-            "session_workspace": session_workspace,
-            "active_project_name": active_project_name,
-            "event_cursor": event_cursor,
-            "socket": socket_path.display().to_string(),
-            "daemon": daemon_info,
-            "version": env!("CARGO_PKG_VERSION"),
-            "busy": busy,
-            "configured": snapshot.configured,
-            "orch_enabled": snapshot.orch_enabled,
-            "mode": snapshot.mode,
-            "planner": snapshot.planner,
-            "planner_provider": snapshot.planner_provider,
-            "executor": snapshot.executor,
-            "executor_provider": snapshot.executor_provider,
-            "last_plan": snapshot.last_plan,
-            "steps": snapshot.steps,
-            "max_steps": snapshot.max_steps,
-            "max_consecutive_failures": snapshot.max_consecutive_failures,
-            "model": snapshot.model,
-            "model_provider": snapshot.model_provider,
-            "model_effort": snapshot.model_effort,
-            "planner_effort": snapshot.planner_effort,
-            "executor_effort": snapshot.executor_effort,
-            "context_limit": context_limit,
-            "context_tokens": snapshot.context_tokens,
-            "context_breakdown": snapshot.context_breakdown,
-            "session_id": snapshot.session_id,
-            "session_title": snapshot.session_title,
-            "messages": snapshot.messages,
-            "nodes": snapshot.nodes,
-            "has_plan": snapshot.has_plan,
-            "agent": active_agent,
-            "agents": agents,
-            "swarm_active": swarm_active,
-            "provider": provider_url,
-            "total_tokens": total_tokens,
-            "vault_providers": vault_providers,
-            "active_playbook": active_playbook,
-        }),
-    )
+    let mut payload = json!(snapshot);
+    let extra = json!({
+        "workspace": workspace,
+        "session_workspace": session_workspace,
+        "active_project_name": active_project_name,
+        "event_cursor": event_cursor,
+        "socket": socket_path.display().to_string(),
+        "daemon": daemon_info,
+        "version": env!("CARGO_PKG_VERSION"),
+        "busy": busy,
+        "context_limit": context_limit,
+        "agent": active_agent,
+        "agents": agents,
+        "swarm_active": swarm_active,
+        "provider": provider_url,
+        "total_tokens": total_tokens,
+        "vault_providers": vault_providers,
+        "active_playbook": active_playbook,
+    });
+    if let (Value::Object(fields), Value::Object(extra)) = (&mut payload, extra) {
+        fields.extend(extra);
+    }
+    Response::json("200 OK", payload)
 }
 
 async fn models(state: &Arc<Mutex<WebState>>) -> Response {
@@ -733,18 +712,6 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
                 orch.executor_slot().display_label()
             ));
         } else {
-            if payload.get("model").is_none()
-                && let Some(spec) = saved.model.as_ref()
-                && let Ok(restored) = resolve_web_slot(
-                    &guard.config,
-                    guard.provider_config.as_ref(),
-                    &guard.catalog,
-                    &guard.resilience,
-                    spec,
-                )
-            {
-                orch.set_active_slot(restored);
-            }
             message = Some("Orchestrator disabled — single-model mode".to_string());
         }
         saved.enabled = enabled;
@@ -869,41 +836,14 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
             orch.agent().scratch_dir(),
         );
         orch.agent_mut().set_system(sys);
-        let agent_changed_name = Some(def.name.clone());
         message = Some(format!("agent → {}", def.name));
-        drop(slot);
         guard.active_agent = idx;
-        let mut slot = orchestrator.lock().await;
-        if let Some(orch) = slot.as_mut() {
-            let _ = orch.sync_session_meta(agent_changed_name.as_deref(), None);
-            let snapshot = OrchSnapshot::of(Some(orch));
-            drop(slot);
-            guard.store_snapshot(snapshot.clone());
-            return Response::json(
-                "200 OK",
-                json!({
-                    "ok": true,
-                    "message": message,
-                    "orch_enabled": snapshot.orch_enabled,
-                    "mode": snapshot.mode,
-                    "model": snapshot.model,
-                    "model_provider": snapshot.model_provider,
-                    "model_effort": snapshot.model_effort,
-                    "planner": snapshot.planner,
-                    "planner_provider": snapshot.planner_provider,
-                    "planner_effort": snapshot.planner_effort,
-                    "executor": snapshot.executor,
-                    "executor_provider": snapshot.executor_provider,
-                    "executor_effort": snapshot.executor_effort,
-                    "agent": guard.active_agent_name(),
-                }),
-            );
-        }
-        return Response::error("503 Service Unavailable", "no provider configured");
     }
 
     let active_agent = guard.active_agent_name();
-    let _ = orch.sync_session_meta(Some(&active_agent), None);
+    if let Err(error) = orch.sync_session_meta(Some(&active_agent), None) {
+        return Response::error("500 Internal Server Error", error.to_string());
+    }
     let snapshot = OrchSnapshot::of(Some(orch));
     drop(slot);
     guard.store_snapshot(snapshot.clone());
@@ -917,12 +857,16 @@ async fn orch(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
             "model": snapshot.model,
             "model_provider": snapshot.model_provider,
             "model_effort": snapshot.model_effort,
+            "model_levels": snapshot.model_levels,
             "planner": snapshot.planner,
             "planner_provider": snapshot.planner_provider,
             "planner_effort": snapshot.planner_effort,
+            "planner_levels": snapshot.planner_levels,
             "executor": snapshot.executor,
             "executor_provider": snapshot.executor_provider,
             "executor_effort": snapshot.executor_effort,
+            "executor_levels": snapshot.executor_levels,
+            "context_limit": snapshot.context_limit,
             "agent": active_agent,
         }),
     )
@@ -1048,8 +992,7 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
     {
         orchestrator.set_executor(slot);
     }
-    if !orchestrator.is_enabled()
-        && let Some(spec) = saved.model.as_ref()
+    if let Some(spec) = saved.model.as_ref()
         && let Ok(slot) = resolve_web_slot(
             &guard.config,
             guard.provider_config.as_ref(),
@@ -1058,7 +1001,7 @@ async fn auth(request: &Request, state: &Arc<Mutex<WebState>>) -> Response {
             spec,
         )
     {
-        orchestrator.set_active_slot(slot);
+        orchestrator.set_single_slot(slot);
     }
     apply_web_catalog_limits(
         &mut orchestrator,
@@ -1866,8 +1809,7 @@ async fn session_new(request: &Request, state: &Arc<Mutex<WebState>>) -> Respons
     {
         orch.set_executor(slot);
     }
-    if !orch.is_enabled()
-        && let Some(spec) = saved.model.as_ref()
+    if let Some(spec) = saved.model.as_ref()
         && let Ok(slot) = resolve_web_slot(
             &guard.config,
             guard.provider_config.as_ref(),
@@ -1876,7 +1818,7 @@ async fn session_new(request: &Request, state: &Arc<Mutex<WebState>>) -> Respons
             spec,
         )
     {
-        orch.set_active_slot(slot);
+        orch.set_single_slot(slot);
     }
     apply_web_catalog_limits(
         orch,
@@ -1976,8 +1918,7 @@ async fn session_resume(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
     {
         orch.set_executor(s);
     }
-    if !orch.is_enabled()
-        && let Some(spec) = meta.model.as_ref()
+    if let Some(spec) = meta.model.as_ref()
         && let Ok(s) = resolve_web_slot(
             &guard.config,
             guard.provider_config.as_ref(),
@@ -1986,7 +1927,7 @@ async fn session_resume(request: &Request, state: &Arc<Mutex<WebState>>) -> Resp
             spec,
         )
     {
-        orch.set_active_slot(s);
+        orch.set_single_slot(s);
     }
     apply_web_catalog_limits(
         orch,

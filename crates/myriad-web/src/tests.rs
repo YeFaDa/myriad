@@ -1548,6 +1548,67 @@ async fn session_diff_rejects_traversal_and_foreign_backups_and_counts_full_chan
 }
 
 #[tokio::test]
+async fn reopening_dual_model_session_preserves_independent_efforts_and_auto() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = myriad_core::session::SessionStore::new(dir.path().join("sessions"));
+    let mut tree = store.new_session_in(Some(dir.path())).unwrap();
+    tree.flush_meta().unwrap();
+    let id = tree.meta().id.clone();
+    let mut orch = orchestrator(vec![], dir.path());
+    orch.replace_session(tree);
+    let state = state(dir.path(), Some(orch));
+    {
+        let mut guard = state.lock().await;
+        guard.provider_config = Some(myriad_core::config::ProviderConfig {
+            kind: myriad_core::config::ProviderKind::OpenAi,
+            base_url: "https://api.example.com".into(),
+            api_key_env: "PATH".into(),
+            model: "same".into(),
+            headers: Default::default(),
+        });
+        guard.catalog = vec![
+            myriad_wire::ModelInfo::new("same").with_reasoning_efforts(["low", "high", "max"]),
+        ];
+    }
+    let configure = |payload| call("POST", "/api/orch", payload, &state);
+    let (_, _, single) =
+        configure(json!({"model":{"model":"same","reasoning_effort":"high"}})).await;
+    assert_eq!(single["model_effort"], "high");
+    assert!(single.get("context_limit").is_some(), "{single}");
+    let (_, _, dual) = configure(json!({"enabled":true,
+        "planner":{"model":"same","reasoning_effort":"low"},
+        "executor":{"model":"same","reasoning_effort":null}}))
+    .await;
+    assert_eq!(dual["planner_levels"], json!(["low", "high", "max"]));
+    assert_eq!(dual["planner_effort"], "low");
+    let (_, _, exec) = configure(json!({"mode":"execute"})).await;
+    assert!(exec["model_effort"].is_null());
+    let disk = store.open_readonly(&id).unwrap();
+    let meta = disk.meta();
+    assert_eq!(
+        meta.model.as_ref().unwrap().reasoning_effort.as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        meta.planner.as_ref().unwrap().reasoning_effort.as_deref(),
+        Some("low")
+    );
+    assert_eq!(meta.executor.as_ref().unwrap().reasoning_effort, None);
+    let (status, _, resumed) = call(
+        "POST",
+        "/api/session/resume",
+        json!({"session_id":id}),
+        &state,
+    )
+    .await;
+    assert_eq!(status, "200 OK", "{resumed}");
+    assert_eq!(resumed["model_effort"], "low");
+    let (_, _, restored) = configure(json!({"enabled":false})).await;
+    assert_eq!(restored["model_effort"], "high");
+    assert!(restored["executor_effort"].is_null());
+}
+
+#[tokio::test]
 async fn single_model_switch_records_model_and_effort_in_session_meta() {
     let dir = tempfile::tempdir().unwrap();
     let orch = orchestrator(vec![], dir.path());

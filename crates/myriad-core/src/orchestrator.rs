@@ -235,6 +235,8 @@ pub struct ModelSlot {
     pub provider_name: Option<String>,
     pub model: String,
     pub reasoning_effort: Option<String>,
+    /// Runtime capabilities belong to the provider/model pair, not the session.
+    pub effort_levels: Option<Vec<String>>,
     /// Context window from the live catalog, when known. Workers and subagents
     /// inherit this so their compaction is not silently disabled.
     pub context_limit: Option<u64>,
@@ -247,6 +249,7 @@ impl ModelSlot {
             provider_name: None,
             model: model.into(),
             reasoning_effort: None,
+            effort_levels: None,
             context_limit: None,
         }
     }
@@ -260,6 +263,19 @@ impl ModelSlot {
     pub fn with_provider_name(mut self, provider_name: Option<String>) -> Self {
         self.provider_name = provider_name;
         self
+    }
+
+    pub fn with_effort_levels(mut self, levels: Option<Vec<String>>) -> Self {
+        self.effort_levels = levels;
+        self
+    }
+
+    fn activate(&self, agent: &mut Agent) {
+        agent.set_provider(self.provider.clone());
+        agent.set_model(self.model.clone());
+        agent.set_effort_levels(self.effort_levels.clone());
+        agent.set_reasoning_effort(self.reasoning_effort.clone());
+        agent.set_context_limit(self.context_limit);
     }
 
     pub fn with_context_limit(mut self, context_limit: Option<u64>) -> Self {
@@ -349,6 +365,7 @@ pub struct Orchestrator {
     adaptive: bool,
     budget_spec: myriad_tools::budget::BudgetSpec,
     agent: Agent,
+    single: ModelSlot,
     enabled: bool,
     mode: Mode,
     guardrails: Guardrails,
@@ -372,13 +389,16 @@ impl Orchestrator {
         agent.tools_mut().push(Box::new(EnterPlanMode));
         agent.tools_mut().push(Box::new(ExitPlanMode));
         let slot = ModelSlot::new(agent.provider().clone(), agent.model())
-            .with_effort(agent.reasoning_effort().map(str::to_string));
+            .with_effort(agent.reasoning_effort().map(str::to_string))
+            .with_effort_levels(agent.effort_levels().map(<[String]>::to_vec))
+            .with_context_limit(agent.context_limit());
         let active_slot = Arc::new(RwLock::new(slot.clone()));
         let mut orchestrator = Self {
             restore_route: None,
             adaptive: true,
             budget_spec: myriad_tools::budget::BudgetSpec::default(),
             agent,
+            single: slot.clone(),
             enabled: true,
             mode: Mode::Execute,
             guardrails,
@@ -426,8 +446,7 @@ impl Orchestrator {
 
     /// Enable or disable dual-model orchestration (`false` = normal single-model Agent).
     pub fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self.apply_mode();
+        self.set_enabled(enabled);
         self
     }
 
@@ -436,6 +455,9 @@ impl Orchestrator {
     /// be resumed against whichever provider happens to be selected later.
     pub fn with_provider_name(mut self, provider_name: impl Into<String>) -> Self {
         let provider_name = provider_name.into();
+        if self.single.provider_name.is_none() && self.single.model == self.agent.model() {
+            self.single.provider_name = Some(provider_name.clone());
+        }
         if self.planner.provider_name.is_none() && self.planner.model == self.agent.model() {
             self.planner.provider_name = Some(provider_name.clone());
         }
@@ -456,7 +478,11 @@ impl Orchestrator {
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
+        let leaving_roles = self.enabled && !enabled;
         self.enabled = enabled;
+        if leaving_roles {
+            self.set_single_slot(self.single.clone());
+        }
         if enabled {
             self.steps = 0;
             self.consecutive_failures = 0;
@@ -532,8 +558,9 @@ impl Orchestrator {
             let levels = myriad_wire::models::resolve_reasoning_efforts(model, None);
             (!levels.is_empty()).then_some(levels)
         };
-        self.agent.set_effort_levels(levels);
+        self.agent.set_effort_levels(levels.clone());
         let mut live = self.active_slot.write().unwrap();
+        live.effort_levels = levels;
         live.reasoning_effort = self.agent.reasoning_effort().map(str::to_owned);
         live.context_limit = self.agent.context_limit();
         if self.enabled && !self.free_mode {
@@ -541,6 +568,8 @@ impl Orchestrator {
                 Mode::Plan => self.planner = live.clone(),
                 Mode::Execute => self.executor = live.clone(),
             }
+        } else if !self.enabled || self.single.spec() == live.spec() {
+            self.single = live.clone();
         }
     }
 
@@ -555,11 +584,15 @@ impl Orchestrator {
             }
             self.apply_mode();
         } else {
-            self.agent.set_provider(slot.provider.clone());
-            self.agent.set_model(slot.model.clone());
-            self.agent
-                .set_reasoning_effort(slot.reasoning_effort.clone());
-            self.agent.set_context_limit(slot.context_limit);
+            self.set_single_slot(slot);
+        }
+    }
+
+    /// Restore the standalone selection even when a role currently owns the agent.
+    pub fn set_single_slot(&mut self, slot: ModelSlot) {
+        self.single = slot.clone();
+        if !self.enabled || self.free_mode {
+            slot.activate(&mut self.agent);
             *self.active_slot.write().unwrap() = slot;
         }
     }
@@ -655,16 +688,7 @@ impl Orchestrator {
         self.free_mode = false;
         self.apply_mode();
         if !self.enabled {
-            let prev_provider = self
-                .active_slot
-                .read()
-                .ok()
-                .filter(|s| s.model == self.agent.model())
-                .and_then(|s| s.provider_name.clone());
-            let slot = ModelSlot::new(self.agent.provider().clone(), self.agent.model())
-                .with_effort(self.agent.reasoning_effort().map(str::to_string))
-                .with_provider_name(prev_provider);
-            *self.active_slot.write().unwrap() = slot;
+            self.set_single_slot(self.single.clone());
         }
     }
 
@@ -674,20 +698,21 @@ impl Orchestrator {
         agent_name: Option<&str>,
         swarm_active: Option<bool>,
     ) -> anyhow::Result<()> {
-        let orch_enabled = self.enabled;
-        let planner = Some(self.planner.spec());
-        let executor = Some(self.executor.spec());
-        let active_provider_name = self
-            .active_slot
-            .read()
-            .ok()
-            .and_then(|slot| slot.provider_name.clone());
-        let model = Some(
-            ModelSpec::new(self.agent.model())
-                .with_provider(active_provider_name)
-                .with_effort(self.agent.reasoning_effort().map(str::to_string)),
+        // Temporary routing and role changes must never become the user's
+        // standalone selection, including a checkpoint taken mid-handoff.
+        let temporary = self.restore_route.as_ref();
+        let orch_enabled = self.enabled && temporary.is_none();
+        let planner = Some(temporary.map_or(&self.planner, |r| &r.planner).spec());
+        let executor = Some(temporary.map_or(&self.executor, |r| &r.executor).spec());
+        let model = Some(self.single.spec());
+        let mode = Some(
+            if temporary.is_some() {
+                Mode::Execute
+            } else {
+                self.mode
+            }
+            .to_string(),
         );
-        let mode = Some(self.mode.to_string());
         let agent_owned = agent_name.map(str::to_string);
         self.agent.session_mut().update_meta(|meta| {
             meta.orch_enabled = orch_enabled;
@@ -743,11 +768,7 @@ impl Orchestrator {
             // Model/effort follow the active slot; only the *tool policy*
             // and instructions differ from preset modes.
             let slot = self.active_slot.read().unwrap().clone();
-            self.agent.set_provider(slot.provider.clone());
-            self.agent.set_model(slot.model.clone());
-            self.agent
-                .set_reasoning_effort(slot.reasoning_effort.clone());
-            self.agent.set_context_limit(slot.context_limit);
+            slot.activate(&mut self.agent);
             *self.active_slot.write().unwrap() = slot;
             self.agent.set_dispatch_allowlist(Some(
                 [
@@ -810,11 +831,7 @@ impl Orchestrator {
                 self.plan_mode_flag.store(true, Ordering::SeqCst);
                 let mut allowed = self.guardrails.read_only_tools.clone();
                 allowed.push(EXIT_PLAN_MODE.to_string());
-                self.agent.set_provider(self.planner.provider.clone());
-                self.agent.set_model(self.planner.model.clone());
-                self.agent
-                    .set_reasoning_effort(self.planner.reasoning_effort.clone());
-                self.agent.set_context_limit(self.planner.context_limit);
+                self.planner.activate(&mut self.agent);
                 *self.active_slot.write().unwrap() = self.planner.clone();
                 self.agent.set_dispatch_allowlist(Some(allowed));
                 self.agent.set_dispatch_denylist(None);
@@ -844,11 +861,7 @@ impl Orchestrator {
             }
             Mode::Execute => {
                 self.plan_mode_flag.store(false, Ordering::SeqCst);
-                self.agent.set_provider(self.executor.provider.clone());
-                self.agent.set_model(self.executor.model.clone());
-                self.agent
-                    .set_reasoning_effort(self.executor.reasoning_effort.clone());
-                self.agent.set_context_limit(self.executor.context_limit);
+                self.executor.activate(&mut self.agent);
                 *self.active_slot.write().unwrap() = self.executor.clone();
                 self.agent.set_dispatch_allowlist(None);
                 self.agent
@@ -971,6 +984,7 @@ impl Orchestrator {
         let mut tool_steps = 0usize;
         let mut tool_failures = 0usize;
         let mut interrupted_tool = false;
+        let mut concluding = false;
         let mut pending_mode: Option<Mode> = None;
         let mut pending_plan: Option<String> = None;
         let mut pending_reason: Option<String> = None;
@@ -979,6 +993,11 @@ impl Orchestrator {
             let agent = &mut self.agent;
             agent
                 .run_turn_with_blocks(blocks, |event| {
+                    if let AgentEvent::Watchdog(report) = &event
+                        && report.stage == crate::watchdog::Stage::Answering
+                    {
+                        concluding = true;
+                    }
                     if let AgentEvent::ToolCallFinished { name, result, .. } = &event {
                         tool_steps += 1;
                         if is_interrupted_tool_result(result) {
@@ -1014,7 +1033,11 @@ impl Orchestrator {
             self.pending_review_note = None;
         }
 
-        // A watchdog pause must not trigger another model slot or automatic handoff.
+        // A watchdog conclusion or pause must not trigger another slot or handoff.
+        if concluding {
+            self.last_handoff = None;
+            return result.map_err(OrchestratorError::Agent);
+        }
         if let Ok(outcome) = &result
             && matches!(&outcome.stop_reason, myriad_wire::StopReason::Other(reason)
                 if reason == "reasoning_paused" || reason == "stagnation" || reason.starts_with("doom_loop:"))
@@ -1369,6 +1392,47 @@ mod tests {
     }
 
     #[test]
+    fn standalone_effort_survives_role_switches_and_temporary_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
+        let mut orch = orchestrator_with(provider.clone(), dir.path(), Guardrails::default())
+            .with_enabled(false);
+        let slot = |effort: &str| {
+            ModelSlot::new(provider.clone(), "same")
+                .with_effort(Some(effort.into()))
+                .with_effort_levels(Some(vec![effort.to_owned()]))
+        };
+        orch.set_active_slot(slot("high"));
+        orch.set_planner(slot("low"));
+        orch.set_executor(slot("max"));
+        orch.set_enabled(true);
+        orch.set_mode(Mode::Plan);
+        assert_eq!(orch.agent().reasoning_effort(), Some("low"));
+        orch.set_mode(Mode::Execute);
+        assert_eq!(orch.agent().reasoning_effort(), Some("max"));
+        orch.sync_session_meta(None, None).unwrap();
+        assert_eq!(
+            orch.agent().session().meta().model,
+            Some(slot("high").spec())
+        );
+        orch.set_enabled(false);
+        assert_eq!(orch.agent().reasoning_effort(), Some("high"));
+        assert_eq!(
+            orch.agent().effort_levels(),
+            slot("high").effort_levels.as_deref()
+        );
+        orch.begin_goal("/route plan check");
+        assert!(orch.is_enabled());
+        orch.sync_session_meta(None, None).unwrap();
+        let meta = orch.agent().session().meta();
+        assert!(!meta.orch_enabled);
+        assert_eq!(meta.planner, Some(slot("low").spec()));
+        assert_eq!(meta.executor, Some(slot("max").spec()));
+        orch.finish_user_turn();
+        assert_eq!(orch.agent().reasoning_effort(), Some("high"));
+    }
+
+    #[test]
     fn adaptive_scope_restores_slot_and_respects_explicit_plan() {
         let dir = tempfile::tempdir().unwrap();
         let mut orch = orchestrator_with(
@@ -1414,6 +1478,42 @@ mod tests {
                 usage: Usage::default(),
             },
         ]
+    }
+
+    #[tokio::test]
+    async fn answer_only_cancels_pending_handoff_and_keeps_planner() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "verified").unwrap();
+        let planner = Arc::new(ScriptedProvider::new(
+            "planner",
+            vec![
+                tool_round("exit", EXIT_PLAN_MODE, r#"{"plan":"check a"}"#),
+                tool_round("r1", "Read", r#"{"path":"a"}"#),
+                tool_round("r2", "Read", r#"{"path":"a"}"#),
+                tool_round("r3", "Read", r#"{"path":"a"}"#),
+                text_round("verified a"),
+            ],
+        ));
+        let executor = Arc::new(ScriptedProvider::new("executor", vec![]));
+        let mut orch = orchestrator_with(planner.clone(), dir.path(), Guardrails::default())
+            .with_roles(
+                ModelSlot::new(planner, "planner"),
+                ModelSlot::new(executor, "executor"),
+            );
+        orch.begin_user_turn();
+        let mut answering = false;
+        let out = orch
+            .turn("check a", |event| {
+                if let AgentEvent::Watchdog(r) = event {
+                    answering |= r.stage == crate::watchdog::Stage::Answering;
+                }
+            })
+            .await
+            .unwrap();
+        assert!(answering);
+        assert_eq!(out.text, "verified a");
+        assert_eq!(orch.agent().model(), "planner");
+        assert_eq!(orch.continuation(0, None), None);
     }
 
     #[tokio::test]

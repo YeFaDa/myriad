@@ -514,11 +514,10 @@ impl DaemonState {
         {
             orch.set_executor(slot);
         }
-        if !orch.is_enabled()
-            && let Some(spec) = meta.model.as_ref()
+        if let Some(spec) = meta.model.as_ref()
             && let Ok(slot) = resolve_slot(&config, &pcfg, &resilience, spec)
         {
-            orch.set_active_slot(slot);
+            orch.set_single_slot(slot);
         }
         apply_catalog_limits_for_active_slot(&mut orch, &config, &pcfg);
 
@@ -1017,7 +1016,7 @@ impl DaemonState {
                             message: e.to_string(),
                         })?;
                     let resilience = config.limits.resilience();
-                    let (provider, resolved_model, resolved_effort) = match model_spec {
+                    let (provider, resolved_model, resolved_effort, levels) = match model_spec {
                         Some(spec) => {
                             let target_pcfg = match spec.provider.as_deref() {
                                 Some(pname) => config
@@ -1044,7 +1043,11 @@ impl DaemonState {
                                     code: -32000,
                                     message: e.to_string(),
                                 })?;
-                            (Arc::from(prov), spec.model, validated)
+                            let levels = catalog
+                                .iter()
+                                .find(|m| m.id == spec.model)
+                                .map(|m| m.normalized_reasoning_efforts());
+                            (Arc::from(prov), spec.model, validated, levels)
                         }
                         None => {
                             let prov: Arc<dyn Provider> =
@@ -1065,7 +1068,11 @@ impl DaemonState {
                                 &catalog,
                                 &fallback_model,
                             );
-                            (prov, fallback_model, validated)
+                            let levels = catalog
+                                .iter()
+                                .find(|m| m.id == fallback_model)
+                                .map(|m| m.normalized_reasoning_efforts());
+                            (prov, fallback_model, validated, levels)
                         }
                     };
                     let profile_dir = Config::default_path()
@@ -1092,12 +1099,9 @@ impl DaemonState {
                             options.reasoning_effort = resolved_effort;
                             let mut context = ToolContext::new(&ctx.worktree.path);
                             context.watchdog = config.reasoning.watchdog;
-                            let mut agent = Agent::new(
-                                provider,
-                                ToolRegistry::core(),
-                                context,
-                                options,
-                            );
+                            let mut agent =
+                                Agent::new(provider, ToolRegistry::core(), context, options);
+                            agent.set_effort_levels(levels);
                             if read_only {
                                 agent.set_allowlist(Some(vec![
                                     "Read".into(),

@@ -10,10 +10,12 @@ temperature = 0.2
 # profile = "coder"      # loads profiles/coder.md into the system prompt
 
 [reasoning.watchdog]
+# Track overlapping reads across folds. When exploration stalls, give the
+# same model one final answer-only request within the existing turn budget.
 enabled = true
 sensitivity = "balanced" # conservative | balanced | aggressive
-max_recoveries = 2       # same model only, 0 pauses immediately
-reduce_effort = true     # second recovery, only if supported
+max_recoveries = 2       # repetitive thinking only, 0 pauses immediately
+reduce_effort = true     # temporary steps down the supported effort ladder
 
 [routing]
 adaptive = true          # auto-route complex/parallel tasks in single-model Execute mode (env: MYRIAD_ADAPTIVE)

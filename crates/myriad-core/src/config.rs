@@ -712,6 +712,14 @@ impl Config {
         mut target: ModelSpec,
         requested: Option<&str>,
     ) -> ModelSpec {
+        // The picker transports IDs through the same command path as /model.
+        // A gateway may advertise a literal slash in a model ID.
+        if target.provider.is_some() {
+            let id = target.label();
+            if live.iter().any(|m| m.id == id) {
+                target = ModelSpec::new(id);
+            }
+        }
         let same = target.model == previous.model
             && target
                 .provider
@@ -763,6 +771,7 @@ impl Config {
         Ok(ModelSlot::new(std::sync::Arc::from(backend), spec.model)
             .with_provider_name(name)
             .with_effort(spec.reasoning_effort)
+            .with_effort_levels(info.map(ModelInfo::normalized_reasoning_efforts))
             .with_context_limit(info.and_then(|m| m.context_limit)))
     }
 
@@ -932,6 +941,21 @@ token_budget = 100000
         let resilience = config.limits.resilience();
         assert!(resilience.limiter.is_some());
         assert!(resilience.budget.is_some());
+    }
+
+    #[test]
+    fn picker_preserves_literal_catalog_ids_with_slashes() {
+        let catalog = [ModelInfo::new("owner/model").with_reasoning_efforts(["low", "high"])];
+        let chosen = Config::default().select_model(
+            &ProviderConfig::preset("opencode-go").unwrap(),
+            &catalog,
+            &ModelSpec::new("other"),
+            ModelSpec::parse("owner/model").unwrap(),
+            Some("low"),
+        );
+        assert_eq!(chosen.model, "owner/model");
+        assert_eq!(chosen.provider, None);
+        assert_eq!(chosen.reasoning_effort.as_deref(), Some("low"));
     }
 
     #[test]

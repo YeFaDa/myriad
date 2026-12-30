@@ -223,6 +223,9 @@ pub fn build_body(request: &ChatRequest) -> Value {
         body["systemInstruction"] = json!({"parts":system});
     }
     if !request.tools.is_empty() {
+        if request.answer_only {
+            body["toolConfig"] = json!({"functionCallingConfig":{"mode":"NONE"}});
+        }
         let declarations: Vec<_> = request.tools.iter().map(|tool| json!({
             "name":tool.name, "description":tool.description, "parametersJsonSchema":tool.input_schema
         })).collect();

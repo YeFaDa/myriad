@@ -222,6 +222,9 @@ pub fn build_body(request: &ChatRequest) -> Value {
         }
     }
     if !request.tools.is_empty() {
+        if request.answer_only {
+            body["tool_choice"] = json!("none");
+        }
         body["tools"] = Value::Array(
             request
                 .tools
@@ -465,6 +468,7 @@ mod tests {
             temperature: None,
             reasoning_effort: Some("medium".into()),
             session_id: None,
+            answer_only: false,
             cache_ttl: None,
         };
         let body = build_body(&request);

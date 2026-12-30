@@ -284,8 +284,7 @@ fn build_session(
         })
         .unwrap_or_else(|| orchestrator.executor_slot().clone());
     orchestrator = orchestrator.with_roles(planner_slot, executor_slot);
-    if !orchestrator.is_enabled()
-        && let Some(spec) = saved_orch.model.as_ref()
+    if let Some(spec) = saved_orch.model.as_ref()
         && let Ok(slot) = resolve_model_slot(
             config,
             &provider_config,
@@ -294,7 +293,7 @@ fn build_session(
             spec,
         )
     {
-        orchestrator.set_active_slot(slot);
+        orchestrator.set_single_slot(slot);
     }
     apply_catalog_limits_for_active(
         &mut orchestrator,
@@ -839,10 +838,8 @@ impl Driver {
         if let Some(slot) = executor_slot {
             orch.set_executor(slot);
         }
-        if !orch.is_enabled()
-            && let Some(slot) = single_slot
-        {
-            orch.set_active_slot(slot);
+        if let Some(slot) = single_slot {
+            orch.set_single_slot(slot);
         }
         apply_catalog_limits_for_active(orch, &self.config, pcfg, &cat_snap);
         let mut items = session_to_transcript(orch.agent().session());
@@ -1782,15 +1779,8 @@ impl Driver {
                     orch.set_enabled(false);
                     saved.enabled = false;
                     let _ = saved.save_default();
-                    if let Some(spec) = saved.model.as_ref() {
-                        let cat_snap = catalog.lock().unwrap().clone();
-                        if let Ok(slot) =
-                            resolve_model_slot(config, pcfg, &cat_snap, resilience, spec)
-                        {
-                            orch.set_active_slot(slot);
-                            apply_catalog_limits_for_active(orch, config, pcfg, &cat_snap);
-                        }
-                    }
+                    let cat_snap = catalog.lock().unwrap().clone();
+                    apply_catalog_limits_for_active(orch, config, pcfg, &cat_snap);
                     let _ = orch.sync_session_meta(Some(&active_agent), None);
                     status(events, orch, false);
                     notice(
@@ -2969,11 +2959,10 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
             {
                 orch.set_executor(slot);
             }
-            if !orch.is_enabled()
-                && let Some(spec) = meta.model.as_ref()
+            if let Some(spec) = meta.model.as_ref()
                 && let Ok(slot) = resolve_model_slot(&config, pcfg, &cat_snap, &resilience, spec)
             {
-                orch.set_active_slot(slot);
+                orch.set_single_slot(slot);
             }
             apply_catalog_limits_for_active(orch, &config, pcfg, &cat_snap);
         }

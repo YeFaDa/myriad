@@ -531,6 +531,7 @@ impl SwarmTool {
             worker_ctx,
             options,
         );
+        agent.set_effort_levels(slot.effort_levels.clone());
         agent.set_context_limit(slot.context_limit);
         agent.set_turn_suffix(Some(suffix_parts.join("\n\n")));
         if read_only {
@@ -726,6 +727,7 @@ impl SwarmTool {
                     let mut agent =
                         Agent::new(slot.provider, ToolRegistry::core(), worker_ctx, options);
                     agent.inherit_worker_policy(&parent);
+                    agent.set_effort_levels(slot.effort_levels);
                     agent.set_context_limit(context_limit);
                     let result =
                         std::panic::AssertUnwindSafe(AgentWorker::new(agent).run(ctx, prompt))

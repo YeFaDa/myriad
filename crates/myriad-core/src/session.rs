@@ -35,6 +35,8 @@ pub struct SessionMeta {
     pub updated_at_ms: u64,
     #[serde(default)]
     pub agent: Option<String>,
+    /// Standalone selection, retained independently of planner/executor roles.
+    /// Per-request model and effort overrides are recorded on assistant nodes.
     #[serde(default)]
     pub model: Option<crate::orchestrator::ModelSpec>,
     #[serde(default)]

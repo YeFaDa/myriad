@@ -1866,6 +1866,14 @@ input::placeholder { color: var(--faint); }
 /* Hover is the shared state mask (::after) — repainting the fill would flatten
    the pill back onto the composer it is supposed to float above. */
 .model-btn:hover { color: var(--text); }
+.model-effort {
+  flex: none;
+  max-width: 7ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--accent-text);
+  font-size: var(--fs-caption);
+}
 .model-btn .model-id {
   font-family: var(--mono);
   font-size: var(--fs-control);
@@ -2786,6 +2794,14 @@ input::placeholder { color: var(--faint); }
   .composer-wrap { padding: 6px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
   .composer-controls { overflow-x: auto; scrollbar-width: none; }
   .composer-controls::-webkit-scrollbar { display: none; }
+  /* Anchor menus to the composer outside the scrolling controls' clip. */
+  #model-picker, #agent-picker { position: static; flex: none; }
+  #model-pop, #agent-pop {
+    left: 0;
+    width: 100%;
+    max-height: min(430px, 100dvh - var(--composer-h, 136px) - var(--titlebar-total) - 16px);
+  }
+  #model-picker .slot-btn { max-width: 142px; }
   .menu { width: min(280px, calc(100vw - 28px)); }
   .toasts {
     right: 12px;
@@ -3622,6 +3638,16 @@ input::placeholder { color: var(--faint); }
   .switch-thumb { forced-color-adjust: none; background: ButtonText; }
 }
 .watchdog { color: var(--muted); font-size: 13px; }
+.watchdog[data-stage="answering"] > summary { color: var(--accent-text); }
+.watchdog[data-stage="paused"] > summary { color: var(--err); }
+.watchdog-step {
+  margin: 6px 0;
+  padding: 4px 12px;
+  border-inline-start: 2px solid var(--line);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.watchdog-step strong { color: var(--text); font-weight: 500; }
 .watchdog button { margin-inline-start: 8px; }
 .route-step { color: var(--muted); font-size: var(--fs-label); margin: 6px 0 12px; }
 .route-step summary {

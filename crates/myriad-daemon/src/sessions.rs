@@ -716,23 +716,21 @@ async fn build_live_session(
             }
         }
     }
-    if !orch.is_enabled() {
-        if let Some(spec) = meta.model.as_ref() {
-            match resolve_slot(&config, &provider_config, &resilience, spec) {
-                Ok(slot) => orch.set_active_slot(slot),
-                Err(error) => {
-                    eprintln!(
-                        "warn: failed to resolve model spec `{}` for session `{session_id}`: {error}",
-                        spec.label()
-                    );
-                    unresolved.model = Some(spec.clone());
-                }
+    if let Some(spec) = meta.model.as_ref() {
+        match resolve_slot(&config, &provider_config, &resilience, spec) {
+            Ok(slot) => orch.set_single_slot(slot),
+            Err(error) => {
+                eprintln!(
+                    "warn: failed to resolve model spec `{}` for session `{session_id}`: {error}",
+                    spec.label()
+                );
+                unresolved.model = Some(spec.clone());
             }
-        } else if let Some(spec) = SavedOrchConfig::load_default().model.as_ref()
-            && let Ok(slot) = resolve_slot(&config, &provider_config, &resilience, spec)
-        {
-            orch.set_active_slot(slot);
         }
+    } else if let Some(spec) = SavedOrchConfig::load_default().model.as_ref()
+        && let Ok(slot) = resolve_slot(&config, &provider_config, &resilience, spec)
+    {
+        orch.set_single_slot(slot);
     }
     apply_catalog_limits_for_active_slot(&mut orch, &config, &provider_config);
     let (background_tx, background_rx) =

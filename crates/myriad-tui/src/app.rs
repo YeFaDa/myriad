@@ -218,6 +218,10 @@ pub enum ToolState {
 /// One entry of the transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
+    Watchdog {
+        report: myriad_core::watchdog::Report,
+        expanded: bool,
+    },
     Route {
         route: myriad_core::routing::RouteEvent,
         expanded: bool,
@@ -712,6 +716,7 @@ pub enum HitAction {
     IncludeFile,
     StartPlan,
     ToggleTool(usize),
+    ToggleWatchdog(usize),
     ToggleRoute(usize),
     PickRoute,
     ChooseRoute(usize),
@@ -1744,7 +1749,23 @@ impl App {
                 } else {
                     NoticeLevel::Info
                 };
-                Self::push_scoped(items, Item::Notice { level, text: report.message });
+                if report.details.is_empty() {
+                    Self::push_scoped(
+                        items,
+                        Item::Notice {
+                            level,
+                            text: report.message,
+                        },
+                    );
+                } else {
+                    Self::push_scoped(
+                        items,
+                        Item::Watchdog {
+                            report,
+                            expanded: false,
+                        },
+                    );
+                }
             }
             TurnEvent::Routing { route } => {
                 if scope.is_none() {
@@ -2143,44 +2164,32 @@ impl App {
         levels
     }
 
-    /// A model transition starts at the target model's highest advertised level;
-    /// movement within the same model preserves the user's explicit choice.
+    /// Returning to the configured model restores that slot's selection,
+    /// including Auto. Only a genuinely different model starts at the last rung.
     fn switch_picker_effort(
         &self,
-        query: &str,
-        old_selected: usize,
-        selected: usize,
+        target: PickerTarget,
+        old: (&str, usize),
+        new: (&str, usize),
         effort_index: usize,
         previous_levels: &[String],
     ) -> usize {
+        let (query, selected) = new;
         let models = self.model_picker_matches_for(query);
-        if models.get(old_selected) == models.get(selected) {
-            self.reconcile_picker_effort(query, selected, effort_index, previous_levels)
-        } else {
-            self.picker_effort_levels(query, selected)
-                .len()
-                .saturating_sub(1)
+        if self.model_picker_matches_for(old.0).get(old.1) == models.get(selected) {
+            return self.reconcile_picker_effort(query, selected, effort_index, previous_levels);
         }
-    }
-
-    fn switch_picker_effort_between(
-        &self,
-        old_query: &str,
-        old_selected: usize,
-        query: &str,
-        selected: usize,
-        effort_index: usize,
-        previous_levels: &[String],
-    ) -> usize {
-        if self.model_picker_matches_for(old_query).get(old_selected)
-            == self.model_picker_matches_for(query).get(selected)
-        {
-            self.reconcile_picker_effort(query, selected, effort_index, previous_levels)
-        } else {
-            self.picker_effort_levels(query, selected)
-                .len()
-                .saturating_sub(1)
+        let (slot, _) = self.target_slot_selection(target);
+        if models.get(selected).is_some_and(|id| {
+            id == slot
+                || (!models.iter().any(|m| m == slot)
+                    && id.rsplit_once('/').is_some_and(|(_, name)| name == slot))
+        }) {
+            return self.picker_selection_for(target, query, selected).1;
         }
+        self.picker_effort_levels(query, selected)
+            .len()
+            .saturating_sub(1)
     }
 
     /// Keep the highlighted effort when refreshing the catalog for the same
@@ -2206,23 +2215,22 @@ impl App {
     /// for the new selection exactly like typed/backspace edits do.
     /// Returns `false` when no model picker is open.
     pub fn paste_into_picker(&mut self, text: &str) -> bool {
-        let (query_snapshot, selected_snapshot, effort_snapshot) = match &self.modal {
+        let (query_snapshot, selected_snapshot, effort_snapshot, target) = match &self.modal {
             Some(Modal::ModelPicker {
                 query,
                 selected,
                 effort_index,
-                ..
-            }) => (query.clone(), *selected, *effort_index),
+                target,
+            }) => (query.clone(), *selected, *effort_index, *target),
             _ => return false,
         };
         let previous_levels = self.picker_effort_levels(&query_snapshot, selected_snapshot);
         let new_query = format!("{query_snapshot}{text}");
         let new_selected = 0;
-        let reconciled = self.switch_picker_effort_between(
-            &query_snapshot,
-            selected_snapshot,
-            &new_query,
-            new_selected,
+        let reconciled = self.switch_picker_effort(
+            target,
+            (&query_snapshot, selected_snapshot),
+            (&new_query, new_selected),
             effort_snapshot,
             &previous_levels,
         );
@@ -2909,6 +2917,12 @@ impl App {
                 self.scroll = 0;
                 None
             }
+            HitAction::ToggleWatchdog(index) => {
+                if let Some(Item::Watchdog { expanded, .. }) = self.items.get_mut(index) {
+                    *expanded = !*expanded;
+                }
+                None
+            }
             HitAction::ToggleRoute(index) => {
                 if let Some(Item::Route { expanded, .. }) = self.items.get_mut(index) {
                     *expanded = !*expanded;
@@ -3030,13 +3044,13 @@ impl App {
                         query,
                         selected,
                         effort_index,
-                        ..
+                        target,
                     }) => {
                         let previous_levels = self.picker_effort_levels(query, *selected);
                         Some(self.switch_picker_effort(
-                            query,
-                            *selected,
-                            idx,
+                            *target,
+                            (query, *selected),
+                            (query, idx),
                             *effort_index,
                             &previous_levels,
                         ))
@@ -3392,9 +3406,9 @@ impl App {
                         selected = (selected as isize - 1).rem_euclid(len as isize) as usize;
                     }
                     effort_index = self.switch_picker_effort(
-                        &query,
-                        old_selected,
-                        selected,
+                        target,
+                        (&query, old_selected),
+                        (&query, selected),
                         effort_index,
                         &previous_levels,
                     );
@@ -3414,9 +3428,9 @@ impl App {
                         selected = (selected + 1) % len;
                     }
                     effort_index = self.switch_picker_effort(
-                        &query,
-                        old_selected,
-                        selected,
+                        target,
+                        (&query, old_selected),
+                        (&query, selected),
                         effort_index,
                         &previous_levels,
                     );
@@ -3434,11 +3448,10 @@ impl App {
                     let previous_levels = self.picker_effort_levels(&query, selected);
                     query.pop();
                     selected = 0;
-                    effort_index = self.switch_picker_effort_between(
-                        &old_query,
-                        old_selected,
-                        &query,
-                        selected,
+                    effort_index = self.switch_picker_effort(
+                        target,
+                        (&old_query, old_selected),
+                        (&query, selected),
                         effort_index,
                         &previous_levels,
                     );
@@ -3456,11 +3469,10 @@ impl App {
                     let previous_levels = self.picker_effort_levels(&query, selected);
                     query = String::new();
                     selected = 0;
-                    effort_index = self.switch_picker_effort_between(
-                        &old_query,
-                        old_selected,
-                        &query,
-                        selected,
+                    effort_index = self.switch_picker_effort(
+                        target,
+                        (&old_query, old_selected),
+                        (&query, selected),
                         effort_index,
                         &previous_levels,
                     );
@@ -3478,11 +3490,10 @@ impl App {
                     let previous_levels = self.picker_effort_levels(&query, selected);
                     query.push(ch);
                     selected = 0;
-                    effort_index = self.switch_picker_effort_between(
-                        &old_query,
-                        old_selected,
-                        &query,
-                        selected,
+                    effort_index = self.switch_picker_effort(
+                        target,
+                        (&old_query, old_selected),
+                        (&query, selected),
                         effort_index,
                         &previous_levels,
                     );
@@ -4889,6 +4900,29 @@ mod tests {
         });
         assert_eq!(app.session_id, "parent-1");
         assert!(app.viewing_subagent.is_none());
+    }
+
+    #[test]
+    fn browsing_away_and_back_restores_slot_effort() {
+        for effort in [None, Some("low".to_owned())] {
+            let mut app = app();
+            app.model = "a".into();
+            app.effort = effort.clone();
+            app.set_model_catalog(vec![
+                ModelInfo::new("a").with_reasoning_efforts(["low", "high"]),
+                ModelInfo::new("b").with_reasoning_efforts(["low", "max"]),
+            ]);
+            app.open_model_picker_for(PickerTarget::Active);
+            app.handle_key(UiKey::Down);
+            app.handle_key(UiKey::Up);
+            assert_eq!(
+                app.handle_key(UiKey::Enter),
+                Some(Effect::SelectModel {
+                    model: "a".into(),
+                    effort
+                })
+            );
+        }
     }
 
     #[test]

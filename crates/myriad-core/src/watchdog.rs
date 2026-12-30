@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 pub enum Stage {
     Observing,
     Recovering,
+    Answering,
     Recovered,
     Paused,
     Waiting,
@@ -18,6 +19,8 @@ pub enum Stage {
 pub struct Report {
     pub stage: Stage,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
 }
 
 impl Report {
@@ -32,6 +35,7 @@ impl Report {
         Self {
             stage,
             message: message.into(),
+            details: Vec::new(),
         }
     }
 }
@@ -121,6 +125,8 @@ impl Detector {
         notice
     }
 }
+
+pub const ANSWER_HINT: &str = "<exploration_review>Final response only. Tools and delegation are unavailable. Answer the user's original request from verified results. Distinguish completed work from open questions. If blocked, report the specific missing evidence. Do not claim unverified success.</exploration_review>";
 
 pub const CONCLUDE_HINT: &str = "<exploration_review>Exploration still overlaps prior results. Stop searching and give the user a supported answer now. State remaining uncertainty or ask a focused question if needed.</exploration_review>";
 
