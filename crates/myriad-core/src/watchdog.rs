@@ -1,4 +1,5 @@
 //! Per-generation text and per-turn exploration detectors. No provider tokens or raw text retained.
+pub(crate) mod progress;
 use myriad_tools::context::Sensitivity;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -121,7 +122,9 @@ impl Detector {
     }
 }
 
-pub const EXPLORATION_HINT: &str = "<exploration_review>Recent reads and searches returned the same results. Use the evidence already collected. Answer now, ask for missing information, or check one genuinely new hypothesis. Do not repeat unchanged queries.</exploration_review>";
+pub const CONCLUDE_HINT: &str = "<exploration_review>Exploration still overlaps prior results. Stop searching and give the user a supported answer now. State remaining uncertainty or ask a focused question if needed.</exploration_review>";
+
+pub const EXPLORATION_HINT: &str = "<exploration_review>Recent reads and searches largely overlap earlier evidence. Use the evidence already collected. Answer now, ask for missing information, or check one genuinely new hypothesis. Do not repeat unchanged queries.</exploration_review>";
 
 /// Track the latest result per query, independent of batch order, call IDs,
 /// and short reasoning blocks between calls. Retain only bounded fingerprints.

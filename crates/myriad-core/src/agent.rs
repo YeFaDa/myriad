@@ -896,7 +896,9 @@ impl Agent {
         use crate::watchdog::{Detector, Report, Stage};
         let policy = self.ctx.watchdog;
         let mut exploration = crate::watchdog::Exploration::default();
-        let mut review_reads = false;
+        let mut progress = crate::watchdog::progress::Progress::default();
+        let evidence_root = self.ctx.root().to_owned();
+        let mut review_reads: Option<&str> = None;
         let mut recoveries = 0u8;
         let mut recovering = false;
         let mut previous_actions = std::collections::HashSet::new();
@@ -1033,8 +1035,8 @@ impl Agent {
             self.last_cache_fp = Some(fp);
             let mut effort = self.options.reasoning_effort.clone();
             let mut max_tokens = self.options.max_tokens;
-            if std::mem::take(&mut review_reads) {
-                reminders.push(crate::watchdog::EXPLORATION_HINT.into());
+            if let Some(hint) = review_reads.take() {
+                reminders.push(hint.into());
             }
             if recovering {
                 reminders.push(crate::watchdog::GUIDANCE.into());
@@ -1527,8 +1529,9 @@ impl Agent {
                 });
             }
             let mut result_blocks = Vec::new();
-            let track_reads = policy.enabled
-                && self.options.max_stagnant_rounds > 0
+            let track_progress = policy.enabled && self.options.max_stagnant_rounds > 0;
+            let mut evidence = crate::watchdog::progress::Evidence::default();
+            let track_reads = track_progress
                 && calls
                     .iter()
                     .all(|c| matches!(c.name.as_str(), "Read" | "Grep" | "Glob" | "Symbols"));
@@ -1536,6 +1539,10 @@ impl Agent {
             // path each time, even when their contents are identical.
             let mut reads = Vec::new();
             let mut record_read = |index: usize, result: &LocalToolResult| {
+                if track_progress && !result.is_error {
+                    let call = &calls[index];
+                    evidence.record(&evidence_root, &call.name, &call.arguments, &result.content);
+                }
                 if track_reads && !result.is_error {
                     reads.push((
                         hash_cache_value(&round_sig[index]),
@@ -1877,7 +1884,14 @@ impl Agent {
                 if reads.len() != calls.len() {
                     reads.clear();
                 }
-                if let Some(report) = exploration.observe(&reads, policy.sensitivity) {
+                let exact = exploration.observe(&reads, policy.sensitivity);
+                let report = progress.review(evidence, policy.sensitivity, exact);
+                if let Some(report) = report {
+                    review_reads = Some(if report.stage == Stage::Recovering {
+                        crate::watchdog::CONCLUDE_HINT
+                    } else {
+                        crate::watchdog::EXPLORATION_HINT
+                    });
                     let paused = report.stage == Stage::Paused;
                     on_event(AgentEvent::Watchdog(report));
                     if paused {
@@ -1890,7 +1904,6 @@ impl Agent {
                             elapsed_ms: generation_ms,
                         });
                     }
-                    review_reads = true;
                 }
             }
             if all_errors {
@@ -3415,6 +3428,66 @@ mod tests {
         );
         let outcome = agent.run_turn("go", |_| {}).await.unwrap();
         assert_eq!(outcome.stop_reason, StopReason::Other("timeout:0s".into()));
+    }
+
+    #[tokio::test]
+    async fn shifted_reads_prompt_then_conclude_then_pause_only_when_enabled() {
+        use crate::watchdog::Stage;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "value\n".repeat(60)).unwrap();
+        for enabled in [true, false] {
+            let mut scripts: Vec<_> = (1..=9)
+                .map(|offset| {
+                    let id = format!("read-{offset}");
+                    vec![
+                        StreamEvent::ToolCallStart {
+                            id: id.clone(),
+                            name: "Read".into(),
+                        },
+                        StreamEvent::ToolCallDelta {
+                            id,
+                            arguments_delta:
+                                serde_json::json!({"path":"a.txt","offset":offset,"limit":40})
+                                    .to_string(),
+                        },
+                        StreamEvent::Done {
+                            stop_reason: StopReason::ToolUse,
+                            usage: Usage::default(),
+                        },
+                    ]
+                })
+                .collect();
+            scripts.push(solved());
+            let (mut agent, requests) = agent_with_requests(scripts, dir.path());
+            if !enabled {
+                agent.ctx.watchdog.enabled = false;
+            }
+            let mut stages = Vec::new();
+            let out = agent
+                .run_turn("investigate", |event| {
+                    if let AgentEvent::Watchdog(report) = event {
+                        stages.push(report.stage);
+                    }
+                })
+                .await
+                .unwrap();
+            let req = requests.lock().unwrap();
+            assert!(req.iter().all(|r| r.system == req[0].system
+                && r.tools == req[0].tools
+                && r.model == req[0].model));
+            assert!(!format!("{:?}", agent.history()).contains("exploration_review"));
+            if enabled {
+                assert_eq!(out.stop_reason, StopReason::Other("stagnation".into()));
+                assert_eq!(stages, [Stage::Observing, Stage::Recovering, Stage::Paused]);
+                assert_eq!(req.len(), 9);
+                assert!(format!("{:?}", req[5].messages.last()).contains("exploration_review"));
+                assert!(format!("{:?}", req[7].messages.last()).contains("Stop searching"));
+            } else {
+                assert!(stages.is_empty());
+                assert_eq!(req.len(), 10);
+                assert_eq!(out.text, "done");
+            }
+        }
     }
 
     #[tokio::test]
