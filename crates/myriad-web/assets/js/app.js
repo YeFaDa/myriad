@@ -752,6 +752,7 @@ function syncLayout() {
 }
 
 function toggleRail() {
+  closeSessionMenu();
   if (narrowRail.matches) {
     const open = app.classList.toggle('rail-open');
     app.classList.remove('inspector-open');
@@ -763,6 +764,7 @@ function toggleRail() {
 }
 
 function toggleInspector(force) {
+  closeSessionMenu();
   if (narrowInspector.matches) {
     const open =
       force === undefined
@@ -781,6 +783,7 @@ function toggleInspector(force) {
 /** Escape closes exactly one layer, topmost first, and reports whether it found
  *  one — otherwise a menu left open would also abort the turn behind it. */
 function dismissTopLayer() {
+  if (sessionMenuAnchor) return closeSessionMenu(true), true;
   if (!$('#vault-provider-pop')?.hidden) return closeVaultProviderPicker(), true;
   if (!$('#project-modal')?.hidden) return closeProjectModal(), true;
   if (!$('#optimize-modal').hidden) return closeOptimizeModal(), true;
@@ -1519,6 +1522,75 @@ async function loadModels() {
 
 let sessionsSig = null;
 
+let sessionMenuAnchor = null;
+
+function closeSessionMenu(restoreFocus = false) {
+  if (!sessionMenuAnchor) return;
+  $('#session-menu').remove();
+  const anchor = sessionMenuAnchor;
+  sessionMenuAnchor = null;
+  if (restoreFocus) anchor.focus({ preventScroll: true });
+  anchor.setAttribute('aria-expanded', 'false');
+}
+
+function toggleSessionMenu(anchor, session) {
+  const wasOpen = sessionMenuAnchor === anchor;
+  closeSessionMenu();
+  if (wasOpen) return;
+  sessionMenuAnchor = anchor;
+  anchor.setAttribute('aria-expanded', 'true');
+  const menu = h('div', {
+    id: 'session-menu', class: 'menu', role: 'menu',
+    'aria-label': `Actions for ${session.title || session.id}`,
+  });
+  const action = (label, icon, onclick, danger = false) => h('button', {
+    type: 'button', role: 'menuitem', tabindex: '-1',
+    class: `menu-row${danger ? ' danger' : ''}`, onclick,
+  }, [h('i', { html: icon, 'aria-hidden': 'true' }), h('span', { text: label })]);
+
+  function confirmDelete() {
+    menu.replaceChildren(
+      action('Confirm delete', ICON.trash, () => {
+        closeSessionMenu(true);
+        deleteSession(session.id);
+      }, true),
+      action('Cancel', ICON.close, () => closeSessionMenu(true)),
+    );
+    menu.lastElementChild.focus({ preventScroll: true });
+  }
+  menu.append(
+    action('Rename', ICON.edit, () => {
+      closeSessionMenu(true);
+      promptRenameSession(session);
+    }),
+    action('Delete', ICON.trash, confirmDelete, true),
+  );
+  menu.onkeydown = (event) => {
+    if (event.key === 'Tab') return closeSessionMenu(true);
+    const items = $$('.menu-row', menu);
+    const index = items.indexOf(document.activeElement);
+    const next = {
+      ArrowDown: (index + 1) % items.length,
+      ArrowUp: (index + items.length - 1) % items.length,
+      Home: 0,
+      End: items.length - 1,
+    }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    items[next].focus({ preventScroll: true });
+  };
+
+  // Mount outside the scrolling, blurred rail so the glass can sample the page.
+  document.body.append(menu);
+  const rect = anchor.getBoundingClientRect();
+  const above = rect.bottom + menu.offsetHeight + 16 > innerHeight && rect.top > innerHeight / 2;
+  const top = above ? rect.top - menu.offsetHeight - 6 : rect.bottom + 6;
+  menu.style.top = `${Math.max(8, Math.min(top, innerHeight - menu.offsetHeight - 8))}px`;
+  menu.style.left = `${Math.max(8, Math.min(rect.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 8))}px`;
+  menu.style.transformOrigin = above ? 'bottom right' : 'top right';
+  menu.firstElementChild.focus({ preventScroll: true });
+}
+
 function buildSessionRow(s, activeId) {
   const isActive = s.id === activeId;
   const age = drafts.has(s.id) ? 'Draft' : formatAge(s.updated_at_ms);
@@ -1547,26 +1619,10 @@ function buildSessionRow(s, activeId) {
       ),
       h('div', { class: 'session-actions' }, [
         h('button', {
-          class: 'icon-btn tiny',
-          type: 'button',
-          title: 'Rename session',
-          'aria-label': `Rename ${label}`,
-          html: ICON.edit,
-          onclick: (e) => {
-            e.stopPropagation();
-            promptRenameSession(s);
-          },
-        }),
-        h('button', {
-          class: 'icon-btn tiny',
-          type: 'button',
-          title: 'Delete session',
-          'aria-label': `Delete ${label}`,
-          html: ICON.trash,
-          onclick: (e) => {
-            e.stopPropagation();
-            deleteSession(s.id);
-          },
+          class: 'icon-btn tiny', type: 'button', title: 'Session actions',
+          'aria-label': `Actions for ${label}`, 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+          html: ICON.more,
+          onclick: (event) => toggleSessionMenu(event.currentTarget, s),
         }),
       ]),
     ],
@@ -1640,6 +1696,7 @@ function renderSessions() {
     ]),
   ]);
   if (sig === sessionsSig && list.firstChild) return;
+  closeSessionMenu();
   sessionsSig = sig;
 
   const standaloneSection = h('section', { class: 'rail-section', 'aria-label': 'Sessions' }, [
@@ -4539,6 +4596,15 @@ async function refreshAll() {
 // ------------------------------------------------------------------- wiring
 
 function wire() {
+  const dismissSessionMenuOutside = (event) => {
+    if (sessionMenuAnchor && !sessionMenuAnchor.contains(event.target) && !$('#session-menu').contains(event.target)) {
+      closeSessionMenu();
+    }
+  };
+  document.addEventListener('pointerdown', dismissSessionMenuOutside);
+  document.addEventListener('focusin', dismissSessionMenuOutside);
+  window.addEventListener('resize', () => closeSessionMenu());
+  $('.rail').addEventListener('scroll', () => closeSessionMenu());
   // Icons come from the COUI-Kit set, so every glyph has the same optical
   // weight as the controls it sits in — no mixed line-icon vocabularies.
   $('#btn-rail').innerHTML = ICON.rail;

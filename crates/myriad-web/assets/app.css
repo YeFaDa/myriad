@@ -183,8 +183,8 @@
   --segment-thumb: #ffffffb2;
   --chip-fill: #0000000a;
 
-  /* Sunlit sand canvas + frosted sea-glass pebble luminance ladder */
-  --bg: #eef0f3;
+  /* Mist-grey canvas beneath the frosted surfaces. */
+  --bg: #e5e8ee;
   --ambient-1: rgba(26, 140, 255, 0.20);
   --ambient-2: rgba(150, 110, 230, 0.14);
   --ambient-3: rgba(255, 238, 200, 0.34);
@@ -3179,7 +3179,7 @@ input::placeholder { color: var(--faint); }
 
 /* ------------------------------------------------ row actions (fork / revert)
    Hover-revealed actions are capsules, not bordered mini-buttons. */
-.session-row { cursor: pointer; min-height: 30px; padding: 4px 8px; gap: 7px; border-radius: var(--r-s); }
+.session-row { cursor: pointer; min-height: 32px; padding: 4px 8px; gap: 7px; border-radius: var(--r-s); }
 .session-row .dot-status { width: 6px; height: 6px; }
 .session-open {
   display: flex;
@@ -3223,8 +3223,23 @@ input::placeholder { color: var(--faint); }
   gap: 2px;
   flex: none;
 }
+#session-menu {
+  position: fixed;
+  bottom: auto;
+  width: min(200px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  z-index: var(--z-popover-top);
+}
+#session-menu .menu-row { grid-template-columns: 20px 1fr; }
+#session-menu .menu-row i { display: flex; }
+#session-menu .menu-row svg { width: 20px; height: 20px; fill: currentColor; }
+#session-menu .danger { color: var(--err); }
+#session-menu .danger:hover { background: var(--err-soft); }
+.session-row:has([aria-expanded="true"]) .session-actions,
 .session-row:hover .session-actions,
 .session-row:focus-within .session-actions { display: inline-flex; }
+.session-row:has([aria-expanded="true"]) .session-age,
 .session-row:hover .session-age,
 .session-row:focus-within .session-age { display: none; }
 .icon-btn.tiny { width: 24px; height: 24px; }
@@ -3692,7 +3707,7 @@ input::placeholder { color: var(--faint); }
   #transcript .turn-actions { opacity: 1; }
 }
 body:has(#transcript > .turn) { background: #171718; }
-[data-theme="light"] body:has(#transcript > .turn) { background: #fff; }
+[data-theme="light"] body:has(#transcript > .turn) { background: var(--bg); }
 #transcript .route-entry {
   display: grid;
   gap: 2px;
